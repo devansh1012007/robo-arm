@@ -18,7 +18,7 @@ separate baseline, not a delta against PyBullet results; see
 
 | Verified on 2027-01-02 in this sandbox (Debian 13, x86_64, no root) | Not verified here |
 | --- | --- |
-| Version matrix below; offscreen `-h` launch; ZeroMQ connect and stepping; RGB, depth and coded-handle capture; engine switch between MuJoCo and Bullet; IK moves; grasp, carry and release. | Other operating systems or builds; GUI start; `-H`; auto-run/quit flags; the ODE and Newton engines; POV-Ray and OpenGL3 renderers; the CLI and evaluation commands on Coppelia (the backend module and the `--sim-backend` wiring land in separate pull requests and were not exercised in this sandbox). |
+| Version matrix below; offscreen `-h` launch; ZeroMQ connect and stepping; RGB, depth and coded-handle capture; engine switch between MuJoCo and Bullet; IK moves; grasp, carry and release; perspective camera calibration against the PyBullet camera matrices (scorecard row 6b). | Other operating systems or builds; GUI start; `-H`; auto-run/quit flags; the ODE and Newton engines; POV-Ray and OpenGL3 renderers; the CLI and evaluation commands on Coppelia (the backend module and the `--sim-backend` wiring land in separate pull requests and were not exercised in this sandbox). |
 
 Treat everything in the right-hand column as unverified until you have run it
 yourself. Labels: **[verified]** = exercised in this sandbox on 2027-01-02,
@@ -98,8 +98,10 @@ Why this form:
 - Other command-line flags (auto-run, auto-quit) were not exercised here.
 
 The application must stay alive for the whole session, so run it in a
-dedicated terminal or as a dedicated background task. Background form, which
-records the process id so that only this process is ever stopped:
+dedicated terminal or as a dedicated background task. Background form
+[unverified: derived from the verified foreground command; the sandbox launch
+helper's Xvfb form was not used for the spike], which records the process id
+so that only this process is ever stopped:
 
 ```sh
 CS="${COPPELIASIM_DIR:-$HOME/CoppeliaSim_Edu_V4_10_0_rev0_Ubuntu22_04}"
@@ -126,12 +128,12 @@ tail -20 /tmp/coppelia-zmq.log
 ```
 
 The port opens only after the application has finished starting; repeat the
-check until it reports open (the project's launch helper waits up to 60 s). No
+check until it reports open (a sandbox launch helper that is not committed waits up to 60 s). No
 firewall rule is needed because everything stays on loopback, and the port
 should not be exposed.
 
 Then confirm the application version and the stepping API from Python. This
-is the connection sequence the spike used:
+combines the connection steps the spike scripts used:
 
 ```python
 import socket
@@ -184,16 +186,21 @@ ROBOARM_COPPELIA_TEST=1 .venv/bin/python -m unittest tests.test_coppelia_live -v
 `--sim-backend` defaults to `pybullet`. The live tests are opt-in: they run
 only when `ROBOARM_COPPELIA_TEST=1` is set and a running application passes
 the capture health check; otherwise they skip. The default test suite never
-needs a running application.
+needs a running application. The spec (§7.13) describes an OR rule (the module
+auto-skips unless `ROBOARM_COPPELIA_TEST=1` is set or a reachable instance is
+found) and a single `tests/test_coppelia_sim.py`; the implementation plan
+splits the tests into always-run `tests/test_coppelia_sim.py` (fake client) and
+opt-in `tests/test_coppelia_live.py` with the AND rule above. Confirm the spec
+is updated in that pull request.
 
-## Select the engine
+## Select the engine [unverified: needs the backend wiring pull request]
 
 The engine is chosen per run through an environment variable that the wiring
 pull request reads when a simulator is built:
 
 | Variable | Values | Default |
 | --- | --- | --- |
-| `ROBOARM_COPPELIA_ENGINE` | `MuJoCo`, `Bullet`, `ODE`, `Newton` | `MuJoCo` |
+| `ROBOARM_COPPELIA_ENGINE` | `mujoco`, `bullet`, `ode`, `newton` (lower-cased before lookup) | `mujoco` |
 | `ROBOARM_COPPELIA_HOST` | host name | `127.0.0.1` |
 | `ROBOARM_COPPELIA_PORT` | TCP port | `23000` |
 | `ROBOARM_COPPELIA_TEST` | `1` enables the live tests | unset |
@@ -202,30 +209,76 @@ Only MuJoCo and Bullet were exercised on 2027-01-02. Example: the same
 scripted catalog under both verified engines.
 
 ```sh
-ROBOARM_COPPELIA_ENGINE=MuJoCo .venv/bin/python -m benchmarks.evaluation --sim-backend coppeliasim
-ROBOARM_COPPELIA_ENGINE=Bullet .venv/bin/python -m benchmarks.evaluation --sim-backend coppeliasim
+ROBOARM_COPPELIA_ENGINE=mujoco .venv/bin/python -m benchmarks.evaluation --sim-backend coppeliasim
+ROBOARM_COPPELIA_ENGINE=bullet .venv/bin/python -m benchmarks.evaluation --sim-backend coppeliasim
 ```
 
 Under the hood the backend sets the engine while the simulation is stopped
 and reads it back: `sim.setInt32Param(sim.intparam_dynamic_engine, eng)` with
 `eng = {"mujoco": 4, "bullet": 0, "ode": 1, "newton": 3}[ENGINE]`. The engine
 values are raw integers because they are not exposed in the remote `sim`
-namespace. Every report and manifest records the engine next to the
-simulator and version.
+namespace. Every report and manifest must record the engine next to the
+simulator and version once the wiring pull request lands.
+
+## Camera calibration [verified 2027-01-02, scorecard row 6b]
+
+A later calibration spike (`scratch/spike/spike_06_camera.py`, recon note 07)
+measured a perspective vision sensor against the PyBullet camera matrices that
+`roboarm/camera.py` builds. The spike script is not committed; the facts:
+
+- **Perspective needs options 2.** `sim.createVisionSensor(0, ...)` (the first
+  spike's form) creates an orthographic sensor: the third float parameter is
+  read back as `visionfloatparam_ortho_size`. `createVisionSensor(2, ...)`
+  creates a perspective sensor; `intParams` needs 6 and `floatParams` 11
+  entries.
+- **The perspective angle is the field of view of the larger resolution
+  axis**, not the vertical one. A PyBullet vertical field of view `F` on
+  320 x 240 needs `angle = 2*atan(tan(F/2)*4/3)`: 75.178 degrees for the
+  60 degree workspace camera and 91.309 degrees for the 75 degree wrist
+  camera. Passing the vertical value gives a wrong lens (a 56 degree vertical
+  lens instead of 60 produced table-plane errors up to 20 mm).
+- **Workspace pose**: position (0.45, 0, 1.45), quaternion xyzw (0, 1, 0, 0),
+  the same rotation as Euler [0, pi, 0] or [pi, 0, pi]. RGB, depth and coded
+  buffers all arrive bottom-up, so flip rows (`[::-1]`) on each.
+- **Wrist pose**: parent the sensor to the hand once
+  (`sim.setObjectParent(sensor, hand, False)`) with local position
+  (0.05, 0, -0.105) and quaternion (0, 0, -0.7071, 0.7071), that is Euler
+  [0, 0, -pi/2]. The optical axis then equals the hand +Z axis to 1e-15 and
+  the sensor follows the hand without per-capture pose calls.
+- **Two-sensor strategy**: two co-located sensors per view, one in normal
+  render mode and one in coded mode 2, give identical RGB and depth frames
+  and cost 7.2 ms per full RGB + depth + segmentation capture at 320 x 240
+  (median 7.21 ms, p95 7.78 ms; 0.1-0.5 ms faster than switching one sensor's
+  render mode every capture). Read depth right after handling the normal
+  sensor: the depth buffer after a coded handle is not the normal depth (up
+  to 21 mm off at object edges).
+- **Calibration errors**: unprojecting the flipped depth with the formulas in
+  `roboarm/perception.py` gives a table-plane error of at most 0.001 mm over
+  22 688 pixels and a cube-centre error of 0.07 cm for both cubes (tolerances
+  3 mm and 1 cm). The numpy `lookAt` and `perspective` matrices equal the
+  PyBullet matrices to 2.3e-7.
+- **Captures need a running simulation**: `handleVisionSensor` while stopped
+  returns without error and renders nothing. Guard captures with
+  `sim.getSimulationState() & sim.simulation_advancing`.
 
 ## Troubleshooting
 
 All rows except two come from behaviour observed in this sandbox; the rows on
 the stepping counter and on plain `Exception` errors come from the client and
-add-on source code.
+add-on source code. The rows on the joint force pin and on the angle-first
+`floatParams` list are copied from the Phase-0 scorecard; their raw logs are
+not part of the bundle.
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | The Python client hangs forever on its first call | The remote API port is closed (application not started, still starting, or dead). Client 2.0.4 has no receive timeout. | Check the port with `(echo > /dev/tcp/127.0.0.1/23000)`, do a 2 s TCP connect before building the client, and set `client.socket.RCVTIMEO`. |
 | Objects vanish after `stopSimulation` | Objects created while a simulation is running disappear when it stops. | Create the scene while stopped, then `startSimulation()`; rebuild after every stop. |
-| Joint targets are ignored; one joint stays frozen with its force pinned at −120 N·m | The native Panda model's child script `/Franka/Script` overrides external joint targets. | Remove it right after loading the model: `sim.removeObjects([sim.getObject("/Franka/Script")])`. Position control then tracks the target with the default gains. |
+| Joint targets are ignored; one joint stays frozen with its force pinned at −120 N·m [scorecard only] | The native Panda model's child script `/Franka/Script` overrides external joint targets. | Remove it right after loading the model: `sim.removeObjects([sim.getObject("/Franka/Script")])`. Position control then tracks the target with the default gains. |
 | `sim.setObjectParent` fails with `Exception: 354: ... one of the function's argument type is not correct.` | The native `FrankaEmikaPanda.ttm` has seven revolute joints and no hand shape or fingers, so a lookup for a "hand" object returns nothing. | Attach at the flange force sensor `/Franka/connection` and build the gripper in code. |
-| Depth is one value everywhere | `createVisionSensor` takes `floatParams` in the order `[near, far, perspective_angle, ...]`; an angle-first list silently swaps the clipping planes, and the clipping setters have no effect afterwards. | Create the sensor with the verified order, for example `sim.createVisionSensor(0, [320, 240, 0, 0, 0, 0], [0.05, 2.0, math.radians(60), 0, 0, 0, 0, 0, 0, 0, 0], None)`, and read metres with `sim.getVisionSensorDepth(h, 1)`; without the `1` the values are normalized to 0..1. |
+| Depth is one value everywhere | [scorecard only] `createVisionSensor` takes `floatParams` in the order `[near, far, perspective_angle, ...]`; an angle-first list silently swaps the clipping planes, and the clipping setters have no effect afterwards. | Create the sensor with the verified order and options `2` (perspective), for example `sim.createVisionSensor(2, [320, 240, 0, 0, 0, 0], [0.05, 2.0, math.radians(75.178), 0, 0, 0, 0, 0, 0, 0, 0], None)` for a 60 degree vertical field of view on 320 x 240 (see "Camera calibration"), and read metres with `sim.getVisionSensorDepth(h, 1)`; without the `1` the values are normalized to 0..1. |
+| The image does not scale with distance, or the cube covers the same pixels from any height | The sensor was created with options `0`, which is orthographic; the third float parameter is then the orthographic view size, not an angle. | Create the sensor with options `2` (perspective) and the larger-axis angle from "Camera calibration". |
+| Depth differs by up to 21 mm at object edges, or the image decodes to handle ids | The depth or RGB was read after a coded-render handle; the buffer then still holds the coded render. | Handle the sensor in normal mode (render mode 0) immediately before reading RGB and depth, every capture; with two co-located sensors read the normal sensor's depth first. |
+| Captures return stale, identical frames and no error | `handleVisionSensor` while the simulation is stopped renders nothing and returns without error. | Start the simulation first and guard captures with `sim.getSimulationState() & sim.simulation_advancing`. |
 | Depth or image buffers do not change between reads | The sensor was not rendered explicitly before the read. | Call `sim.setExplicitHandling(h, 1)` once, then `sim.handleVisionSensor(h)` before every read. |
 | Images are upside down | Buffers are returned bottom-up: row 0 is the bottom row. With sensor Euler angles `[pi, 0, 0]`, image right is sensor -X and image up is sensor +Y. | Flip rows (`[::-1]`) for RGB, depth and segmentation alike so the channels stay pixel-aligned. Background depth equals the far clip (2.0 with the verified sensor). |
 | The coded image decodes to the same handles as the colour image, or `handleVisionSensor` reports an empty handle packet | OpenGL3 coded render modes 9 (`oglimg`) and 10 (`codedimg`) did not render in offscreen mode. | Use legacy colour-coded render mode 2: `sim.setObjectInt32Parameter(h, sim.visionintparam_render_mode, 2)`, then decode each pixel as `r + g*256 + b*65536`. Background decodes to 16777215, which equals RoboArm's `BACKGROUND_SEGMENTATION_ID`. |
@@ -237,6 +290,8 @@ add-on source code.
 | Remote errors arrive as plain `Exception` with server text, for example `Object does not exist. (in function 'sim.getObject')` | The client raises the Lua error string unchanged. | Treat it as a simulator error; check that every handle was created while stopped and still exists. |
 | The GUI cannot start for lack of `libxkbcommon-x11` | The default `xcb` Qt platform needs that library, which was not installable without root in this sandbox. | Use `QT_QPA_PLATFORM=offscreen ./coppeliaSim.sh -h`. |
 | `-H` is rejected | No `libcoppeliaSimHeadless.so` in this build. | Use `-h` with the offscreen platform. |
+| Client raises errors or refuses calls after an upgrade | client and add-on versions differ | pin `coppeliasim-zmqremoteapi-client==2.0.4` for the 4.10 application |
+| Handles or objects accumulate across episodes | not measured in Phase-0; the backend removes the handles it created on close | run the two-episode leak check from the backend tests |
 
 ## Licensing
 

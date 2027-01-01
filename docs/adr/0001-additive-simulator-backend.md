@@ -50,7 +50,8 @@ for every entry point.
 4. **Explicit selection.** `--sim-backend {pybullet,coppeliasim}` (default
    `pybullet`) and the matching `ROBOARM_SIM_BACKEND` setting choose the
    backend; `ROBOARM_COPPELIA_ENGINE` chooses the CoppeliaSim physics engine
-   (`MuJoCo` by default, also `Bullet`, `ODE`, `Newton`).
+   (`mujoco` by default, also `bullet`, `ode`, `newton`; the value is
+   lower-cased before lookup).
 5. **Additive camera contract.** `CameraInfo.segmentation_scheme` names the
    mask semantics: `pybullet_body_link` (default, current behaviour) or
    `coded_handle`, where the mask carries CoppeliaSim object handles and
@@ -65,13 +66,19 @@ for every entry point.
    no velocity is ever zeroed.
 7. **Versioned reporting.** Every report and manifest records the simulator,
    its version, the physics engine and, for CoppeliaSim, the remote API client
-   version. CoppeliaSim results are a separate baseline and are never ranked
-   against PyBullet results without the parity caveat.
+   version. These fields arrive with the backend wiring pull requests; until
+   then manifests record the Python, numpy and pybullet versions under
+   `versions`. CoppeliaSim results are a separate baseline and are never
+   ranked against PyBullet results without the parity caveat.
 8. **Licensing and CI.** No CoppeliaSim binary and no Edu-authored `.ttt`
    scene is committed; the scene is built in code at run time. No public CI
    job runs CoppeliaSim; its live tests are opt-in through
    `ROBOARM_COPPELIA_TEST=1`, and the module's unit tests run against a fake
    remote client.
+
+Implementation status at 0df4595: decisions 1 (default factory only), 3 and 5
+landed in PR #2; decisions 2, 4, 6, 7 and 8 and the backend selector land
+with the backend and wiring pull requests.
 
 ## Consequences
 
@@ -97,9 +104,9 @@ for every entry point.
   render modes do not work in that mode; objects created during a running
   simulation vanish when it stops, so scenes are built while stopped and
   rebuilt per episode.
-- **Licensing.** The Edu edition is accepted for local research only. Any
-  commercial or redistributed use needs a Pro licence, and CoppeliaSim cannot
-  become a public CI dependency under this decision.
+- **Licensing.** The Edu edition is accepted for local research only. Revisit
+  a Pro licence before any commercial or redistributed use; CoppeliaSim
+  cannot become a public CI dependency under this decision.
 
 ## Alternatives rejected
 
