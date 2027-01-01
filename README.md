@@ -36,10 +36,10 @@ mirrors the PyBullet `TableSim` surface (same workspace, `execute` semantics and
 strings, RGB + metric depth + segmentation frames, `read_state()`). It stays out of the default
 path and out of CI. To try it locally: install the ZMQ remote API client with
 `.venv/bin/pip install -r requirements-coppelia.txt`, start CoppeliaSim Edu 4.10.0 rev0 with its
-ZMQ remote API add-on (headless recipe and the setup guide are documented in the upcoming
-`docs/COPPELIASIM_SETUP.md`), then run `.venv/bin/python -m benchmarks.coppelia_smoke`, pass
-`sim_factory` to `roboarm.evaluation.evaluate_scenario`, or run the opt-in live tests with
-`ROBOARM_COPPELIA_TEST=1 .venv/bin/python -m unittest tests.test_coppelia_live`.
+ZMQ remote API add-on (see the [setup guide](docs/COPPELIASIM_SETUP.md)), then run
+`.venv/bin/python -m benchmarks.coppelia_smoke`, select the backend with `--sim-backend
+coppeliasim` (`ROBOARM_COPPELIA_ENGINE=mujoco|bullet` picks the physics engine), or run the
+opt-in live tests with `ROBOARM_COPPELIA_TEST=1 .venv/bin/python -m unittest tests.test_coppelia_live`.
 
 ## Run logs and artifacts
 
