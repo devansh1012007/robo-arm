@@ -13,6 +13,7 @@ from .constants import (
     WORKSPACE_ORIGIN_M,
     WORKSPACE_WIDTH_CM,
 )
+from .state import ObjectState, SimState
 from .types import Action, ActionResult
 
 
@@ -51,6 +52,9 @@ class TableSim:
     move_stall_cm = 0.1        # <0.1 cm improvement over a block/round = stalled
     min_tip_clearance_cm = 0.2
     move_orientation_tolerance_deg = 10.0
+    backend = "pybullet"        # SimState.backend label for this simulator backend
+    physics_engine = "Bullet"   # SimState.physics_engine label
+    time_step_s = 1 / 240       # seconds per physics step (the rate __init__ gives Bullet)
 
     def __init__(self, objects=None, *, gui: bool = False):
         try:
@@ -99,6 +103,11 @@ class TableSim:
             table_z_m=self.table_z,
             workspace_origin_m=WORKSPACE_ORIGIN_M,
         )
+        # Physics-step clock. Initialised after _reset_arm() so a freshly built
+        # sim reports 0: the reset's 60 steps go straight to p.stepSimulation,
+        # never through _step, and are deliberately excluded from the count.
+        self.step_count = 0
+        self._time_step = self.time_step_s
 
     @classmethod
     def from_scenario(cls, scenario, *, gui: bool = False):
@@ -292,6 +301,58 @@ class TableSim:
     def _step(self, count):
         for _ in range(count):
             self.p.stepSimulation(physicsClientId=self.client)
+        self.step_count += count
+
+    def read_state(self) -> SimState:
+        """Backend-neutral snapshot of the simulator state (see roboarm.state).
+
+        Every value is JSON-plain: floats, ints, strs, bools and tuples of
+        them. PyBullet keeps no simulated clock, so ``sim_time_s`` is derived
+        as ``step_count * time_step``. Poses and velocities are world-frame.
+        """
+        p = self.p
+        link_state = p.getLinkState(self.robot, self.ee_link, computeForwardKinematics=True,
+                                    physicsClientId=self.client)
+        held_id = self.held.body_id if self.held is not None else None
+        objects = []
+        for obj in self.objects:
+            position, quaternion = self.get_body_pose(obj.body_id)
+            linear, angular = self.get_body_velocity(obj.body_id)
+            objects.append(ObjectState(
+                int(obj.body_id), obj.object_id, obj.color, position, quaternion, linear, angular,
+                obj.body_id == held_id,
+            ))
+        return SimState(
+            backend=self.backend,
+            physics_engine=self.physics_engine,
+            sim_time_s=self.step_count * self._time_step,
+            step_count=self.step_count,
+            joint_positions_rad=tuple(
+                float(p.getJointState(self.robot, j, physicsClientId=self.client)[0])
+                for j in self.arm_joints),
+            finger_positions=tuple(
+                float(p.getJointState(self.robot, j, physicsClientId=self.client)[0])
+                for j in self.gripper_joints),
+            ee_position_m=tuple(float(v) for v in link_state[4]),
+            ee_quaternion_xyzw=tuple(float(v) for v in link_state[5]),
+            objects=tuple(objects),
+            held_id=held_id,
+        )
+
+    def get_body_pose(self, body_id: int) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+        """World-frame ``(position_m, quaternion_xyzw)`` of a rigid body as plain floats."""
+        position, quaternion = self.p.getBasePositionAndOrientation(body_id, physicsClientId=self.client)
+        return tuple(float(v) for v in position), tuple(float(v) for v in quaternion)
+
+    def get_body_velocity(self, body_id: int) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        """World-frame ``(linear_m_s, angular_rad_s)`` of a rigid body as plain floats."""
+        linear, angular = self.p.getBaseVelocity(body_id, physicsClientId=self.client)
+        return tuple(float(v) for v in linear), tuple(float(v) for v in angular)
+
+    @property
+    def grasp_constraint_active(self) -> bool:
+        """True while the gripper holds an object through the grasp constraint."""
+        return self._grasp_constraint is not None
 
     def close(self):
         if self.p.isConnected(self.client):
