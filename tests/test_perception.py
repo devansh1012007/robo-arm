@@ -1,5 +1,6 @@
 """Wrist-fusion and estimate-semantics tests for roboarm.perception (#18/#19)."""
 import unittest
+from dataclasses import FrozenInstanceError, fields, replace
 
 import numpy as np
 
@@ -217,6 +218,86 @@ class SyntheticPerceptionTests(unittest.TestCase):
         self.assertEqual(estimate.bbox_px, (0, 0, 7, 7))
 
 
+def _coded_frame(blocks=(), instance_colors=(), *, size=40, auxiliary_frames=(), frame_id=1):
+    """Synthetic coded-handle frame: same pixels as ``_frame``, but identity
+    and colour come from ``instance_colors`` instead of rendered colour."""
+    frame = _frame(blocks, size=size, auxiliary_frames=auxiliary_frames, frame_id=frame_id)
+    camera = replace(frame.camera, segmentation_scheme="coded_handle",
+                     instance_colors=tuple(instance_colors))
+    return replace(frame, camera=camera)
+
+
+class CodedHandlePerceptionTests(unittest.TestCase):
+    def test_identity_and_colour_come_from_the_handle_map(self):
+        frame = _coded_frame(
+            ((5, slice(2, 14), slice(2, 14), _BLUE), (7, slice(20, 30), slice(0, 10), (235, 45, 40))),
+            instance_colors=((5, "blue"), (7, "red")),
+        )
+        by_id = {o.segmentation_id: o for o in perceive(frame).objects}
+        self.assertEqual(sorted(by_id), [5, 7])
+        self.assertEqual([(by_id[5].object_id, by_id[5].color), (by_id[7].object_id, by_id[7].color)],
+                         [("body-5", "blue"), ("body-7", "red")])
+        self.assertEqual((by_id[5].visible_px, by_id[5].bbox_px, by_id[5].source_frame),
+                         (144, (2, 2, 13, 13), "primary"))
+
+    def test_ids_missing_from_the_map_are_dropped(self):
+        # Robot, table, and floor appear in the mask but not in the map.
+        frame = _coded_frame(
+            ((5, slice(0, 10), slice(0, 10), _BLUE), (9, slice(20, 30), slice(20, 30), _GREY)),
+            instance_colors=((5, "blue"),),
+        )
+        self.assertEqual([o.segmentation_id for o in perceive(frame).objects], [5])
+
+    def test_rgb_gate_is_not_applied(self):
+        # Far from every palette colour: dropped by the default scheme, kept here.
+        blocks = ((5, slice(0, 10), slice(0, 10), _GREY),)
+        self.assertEqual(perceive(_frame(blocks)).objects, ())
+        estimate, = perceive(_coded_frame(blocks, ((5, "yellow"),))).objects
+        self.assertEqual((estimate.segmentation_id, estimate.color), (5, "yellow"))
+
+    def test_background_skip_and_depth_validity_are_unchanged(self):
+        # The map even lists the background id; the explicit skip still wins.
+        frame = _coded_frame(
+            ((5, slice(0, 10), slice(0, 10), _BLUE),
+             (BACKGROUND_SEGMENTATION_ID, slice(10, 20), slice(0, 10), _BLUE)),
+            instance_colors=((5, "blue"), (BACKGROUND_SEGMENTATION_ID, "red")),
+        )
+        frame.depth_m[5:10, :] = 2.0
+        frame.depth_m[0:5, 6:10] = 2.0
+        estimate, = perceive(frame).objects
+        self.assertEqual((estimate.segmentation_id, estimate.visible_px, estimate.depth_valid),
+                         (5, 30, False))
+
+    def test_tiny_instances_still_need_min_valid_pixels(self):
+        frame = _coded_frame(((5, slice(0, 2), slice(0, 2), _BLUE),), instance_colors=((5, "blue"),))
+        self.assertEqual(perceive(frame).objects, ())
+
+    def test_unknown_scheme_raises_even_for_a_background_only_frame(self):
+        camera = replace(_camera(), segmentation_scheme="color_key")
+        with self.assertRaisesRegex(ValueError, "unknown segmentation_scheme: 'color_key'"):
+            perceive(replace(_frame(((5, slice(0, 6), slice(0, 6), _BLUE),)), camera=camera))
+        with self.assertRaisesRegex(ValueError, "unknown segmentation_scheme: 'color_key'"):
+            perceive(replace(_frame(), camera=camera))
+
+
+class CameraInfoSchemeTests(unittest.TestCase):
+    def test_positional_constructor_keeps_pybullet_defaults(self):
+        info = _camera()
+        self.assertEqual((info.segmentation_scheme, info.instance_colors),
+                         ("pybullet_body_link", ()))
+        self.assertEqual([field.name for field in fields(CameraInfo)][-2:],
+                         ["segmentation_scheme", "instance_colors"])
+
+    def test_new_fields_keep_camera_info_frozen_and_hashable(self):
+        info = replace(_camera(), segmentation_scheme="coded_handle",
+                       instance_colors=((5, "blue"), (7, "red")))
+        self.assertEqual(hash(info), hash(replace(info)))
+        self.assertEqual(len({info, replace(info), _camera()}), 2)
+        self.assertNotEqual(info, _camera())
+        with self.assertRaises(FrozenInstanceError):
+            info.segmentation_scheme = "pybullet_body_link"
+
+
 class CloseApproachFusionTests(unittest.TestCase):
     def setUp(self):
         self.sim = TableSim()
@@ -317,6 +398,9 @@ class RenderedColourCalibrationTests(unittest.TestCase):
         for info in (self.sim.camera.info, self.sim.wrist_camera.info):
             self.assertEqual(info.table_z_m, TABLE_Z_M)
             self.assertEqual(info.workspace_origin_m, WORKSPACE_ORIGIN_M)
+            # The PyBullet camera uses the default scheme with no handle map.
+            self.assertEqual((info.segmentation_scheme, info.instance_colors),
+                             ("pybullet_body_link", ()))
         self.assertEqual(TableSim.table_z, TABLE_Z_M)
         self.assertEqual((TableSim.width_cm, TableSim.height_cm),
                          (WORKSPACE_WIDTH_CM, WORKSPACE_HEIGHT_CM))

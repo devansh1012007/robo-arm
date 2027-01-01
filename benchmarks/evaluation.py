@@ -11,7 +11,7 @@ from dataclasses import asdict
 import json
 import math
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Callable, Iterable
 
 from roboarm.evaluation import TaskOutcome, evaluate_scenario
 from roboarm.scenarios import scenario_names
@@ -50,12 +50,16 @@ def _as_nonempty_tuple(values: Iterable, label: str) -> tuple:
 
 
 def evaluate_matrix(scenarios: Iterable[str], seeds: Iterable[int], *,
-                    variation_cm: float = 0.0, max_actions: int = 6) -> EvaluationReport:
+                    variation_cm: float = 0.0, max_actions: int = 6,
+                    sim_factory: Callable[..., Any] | None = None) -> EvaluationReport:
     """Run every scenario/seed pair and return per-task and overall rates.
 
     Episodes are ordered by the caller's scenario order, then seed order. A
     failed episode remains in ``episodes`` and in the denominator; there is no
     filtering for timeout, rejected action, or unreachable target.
+    A caller-supplied ``sim_factory`` is forwarded to every
+    :func:`evaluate_scenario` call; ``None`` (the default) keeps the default
+    PyBullet simulator and the call shape earlier releases used.
     """
     scenario_list = _as_nonempty_tuple(scenarios, "scenarios")
     seed_list = _as_nonempty_tuple(seeds, "seeds")
@@ -77,8 +81,13 @@ def evaluate_matrix(scenarios: Iterable[str], seeds: Iterable[int], *,
     if isinstance(max_actions, bool) or not isinstance(max_actions, int) or max_actions < 1:
         raise ValueError("max_actions must be a positive integer")
 
+    # The default path keeps its historical ``evaluate_scenario`` call shape so
+    # strict-signature stand-ins patched over ``evaluate_scenario`` keep
+    # working; a caller-supplied factory is forwarded explicitly.
+    factory_kwargs = {} if sim_factory is None else {"sim_factory": sim_factory}
     episodes = tuple(
-        evaluate_scenario(name, seed=seed, variation_cm=variation_cm, max_actions=max_actions)
+        evaluate_scenario(name, seed=seed, variation_cm=variation_cm, max_actions=max_actions,
+                          **factory_kwargs)
         for name in scenario_list
         for seed in seed_list
     )

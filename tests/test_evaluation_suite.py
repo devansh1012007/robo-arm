@@ -49,8 +49,10 @@ class EvaluationSuiteTests(unittest.TestCase):
             evaluate_scenario("two_object_sort", max_actions=0)
 
     def test_rejected_and_invisible_paths_keep_accurate_traces(self):
-        with patch("roboarm.evaluation.TableSim.execute", return_value=ActionResult(False, "blocked")):
+        with patch("roboarm.evaluation.TableSim.execute", return_value=ActionResult(False, "blocked")) as execute:
             rejected = evaluate_scenario("two_object_sort")
+        # The patched method on the default PyBullet path was the one used.
+        execute.assert_called_once()
         self.assertEqual(len(rejected.trace), 1)
         self.assertFalse(rejected.trace[0].accepted)
         self.assertEqual(rejected.trace[0].detail, "blocked")

@@ -19,6 +19,13 @@ class CameraInfo:
     fov_deg: float
     table_z_m: float
     workspace_origin_m: tuple[float, float]
+    # Additive backend fields; defaults keep the PyBullet TinyRenderer behaviour
+    # and the 11-argument positional constructor.  ``instance_colors`` maps
+    # instance id -> colour name for schemes whose renderer does not paint
+    # objects in the calibrated colours (coded-handle masks); it is a tuple of
+    # pairs so the frozen dataclass stays hashable.
+    segmentation_scheme: str = "pybullet_body_link"
+    instance_colors: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True)
