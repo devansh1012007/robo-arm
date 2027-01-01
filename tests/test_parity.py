@@ -260,20 +260,25 @@ def _is_exempt_settled_bystander_xy(violation, fixture):
             and violation.object_id is not None and violation.object_id != fixture.outcome.target_id)
 
 
-def _gated_deltas(report, target_id):
-    """Maximum per-kind delta over the gated comparisons only: every state and
-    object except the exempted settled-bystander XY (see ``_assert_agreement``)."""
-    def gated(state):
-        if state.label != "settled":
-            return state.objects
-        return tuple(error for error in state.objects if error.object_id == target_id)
+def _is_exempt_measure(state, error, target_id):
+    """Whether ``error`` (one object at one compared state) is the exempted measure:
+    the XY of a non-target object at the settle.  The same object's Z and
+    orientation at the settle, and everything at every other state, are gated."""
+    return state.label == "settled" and error.object_id != target_id
 
+
+def _gated_deltas(report, target_id):
+    """Maximum per-kind delta over the gated measures only.  Only the exempted
+    measure (settled-bystander XY, see ``_assert_agreement``) is left out of
+    the XY maximum, so a gated Z or orientation error on a settled bystander
+    shows up in the Z/angle maxima exactly as the gate sees it."""
     states = _compared_states(report)
-    objects = [error for state in states for error in gated(state)]
+    errors = [(state, error) for state in states for error in state.objects]
     return {
-        "max_object_xy_cm": max((error.xy_cm for error in objects), default=0.0),
-        "max_object_z_cm": max((error.z_cm for error in objects), default=0.0),
-        "max_object_angle_deg": max((error.angle_deg for error in objects), default=0.0),
+        "max_object_xy_cm": max((error.xy_cm for state, error in errors
+                                 if not _is_exempt_measure(state, error, target_id)), default=0.0),
+        "max_object_z_cm": max((error.z_cm for _state, error in errors), default=0.0),
+        "max_object_angle_deg": max((error.angle_deg for _state, error in errors), default=0.0),
         "ee_position_cm": max(state.ee_position_cm for state in states),
         "ee_orientation_deg": max(state.ee_orientation_deg for state in states),
     }
@@ -1234,38 +1239,51 @@ class FixtureGateTests(unittest.TestCase):
         self.assertTrue(self.fixture.outcome.success)
 
     def gate(self, candidate):
-        """Run the fixture gate on ``candidate`` and return ``(report, output)``."""
+        """Run the fixture gate on ``candidate``; return ``(report, printed
+        output, failure)`` with ``failure`` the ``AssertionError`` it raised, if any."""
         report = parity.compare_traces(self.fixture, candidate)
         output = io.StringIO()
+        failure = None
         with redirect_stdout(output):
-            _assert_agreement(self, "fake-0", self.fixture, candidate, report)
-        return report, output.getvalue()
+            try:
+                _assert_agreement(self, "fake-0", self.fixture, candidate, report)
+            except AssertionError as exc:
+                failure = exc
+        return report, output.getvalue(), failure
 
     def assert_gated(self, candidate, *messages):
-        with self.assertRaises(AssertionError) as caught:
-            self.gate(candidate)
+        _report, _output, failure = self.gate(candidate)
+        self.assertIsNotNone(failure, "the gate accepted a trace it should have refused")
         for message in messages:
-            self.assertIn(message, str(caught.exception))
+            self.assertIn(message, str(failure))
 
     def test_settled_bystander_xy_is_reported_but_not_gated(self):
         candidate = replace(self.fixture, settled=_with_object(self.fixture.settled, self.bystander, dx_cm=6.0))
-        report, output = self.gate(candidate)
+        report, output, failure = self.gate(candidate)
+        self.assertIsNone(failure)
         # ``compare_traces`` itself stays strict: the violation is there ...
         self.assertEqual([(v.kind, v.state, v.object_id) for v in report.violations],
                          [("object_xy", "settled", self.bystander)])
         # ... the gate exempts exactly that one and prints it on the single summary line.
         self.assertEqual(len(output.strip().splitlines()), 1)
-        self.assertIn(f"gated max object XY 0.0000 cm", output)
+        self.assertIn("gated max object XY 0.0000 cm, Z 0.0000 cm, angle 0.0000 deg", output)
         self.assertIn(f"exempted settled-bystander XY (reported, not gated): {self.bystander} 6.000 cm", output)
         self.assertIn("frame hashes identical", output)
 
     def test_settled_bystander_z_is_a_violation(self):
         candidate = replace(self.fixture, settled=_with_object(self.fixture.settled, self.bystander, dz_cm=5.0))
         self.assert_gated(candidate, f"settled {self.bystander}: Z error 5.000 cm exceeds 1.0 cm")
+        # The summary line counts it as gated (not as an exempted bystander delta).
+        _report, output, _failure = self.gate(candidate)
+        self.assertIn("gated max object XY 0.0000 cm, Z 5.0000 cm, angle 0.0000 deg", output)
+        self.assertIn("exempted settled-bystander XY (reported, not gated): none", output)
 
     def test_settled_bystander_orientation_is_a_violation(self):
         candidate = replace(self.fixture, settled=_with_object(self.fixture.settled, self.bystander, yaw_deg=15.0))
         self.assert_gated(candidate, f"settled {self.bystander}: orientation error 15.00 deg exceeds 12.0 deg")
+        _report, output, _failure = self.gate(candidate)
+        self.assertIn("gated max object XY 0.0000 cm, Z 0.0000 cm, angle 15.0000 deg", output)
+        self.assertIn("exempted settled-bystander XY (reported, not gated): none", output)
 
     def test_bystander_xy_before_the_settle_is_a_violation(self):
         candidate = _after_perturbed(self.fixture, 2, self.bystander, dx_cm=6.0)
