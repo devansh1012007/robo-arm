@@ -122,6 +122,19 @@ Input/output artifacts can contain prompts and provider responses. Keep them
 local and do not commit them. These trials use synthetic scenes and should not
 include personal data.
 
+### Simulator / engine version dimension
+
+Every result row and manifest must carry the simulator, its version, the
+physics engine, and the remote API client version (none for PyBullet), next to
+the oracle and schema versions; these fields arrive with the backend wiring
+pull requests, and until then manifests record the Python, numpy and pybullet
+versions under `versions`. The 2026-12-31 baseline below is
+PyBullet 3.2.7 with Bullet. CoppeliaSim runs (4.10.0 rev0 with MuJoCo 3.2.6 or
+Bullet) are a separate baseline and must not be ranked against it without the
+parity caveat. The methodology is in
+[`SIM_BACKEND_COMPARISON.md`](SIM_BACKEND_COMPARISON.md); setup is in
+[`COPPELIASIM_SETUP.md`](COPPELIASIM_SETUP.md).
+
 ## 2026-12-31 image-conditioned full-suite results (20 s/attempt policy)
 
 This section is historical, not a current-policy score: no full-suite
