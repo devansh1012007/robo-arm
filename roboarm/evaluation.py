@@ -7,8 +7,12 @@ from dataclasses import dataclass
 from .backends import default_sim_factory
 from .perception import perceive
 from .scenarios import evaluate_placement, make_scenario, scenario_names
-# No longer constructed here directly, but the module-level name must stay:
-# tests patch ``roboarm.evaluation.TableSim.execute`` through it.
+# Construction goes through ``backends.default_sim_factory`` (call-time
+# lookup), so the default simulator is no longer built through this name.  It
+# stays because the suite patches class attributes through it
+# (``patch("roboarm.evaluation.TableSim.execute")``).  Replacing the whole
+# name (``patch("roboarm.evaluation.TableSim", FakeSim)``) redirects nothing
+# any more: pass ``sim_factory`` or patch ``TableSim.from_scenario`` instead.
 from .sim import TableSim
 from .types import Action, ActionResult
 
@@ -71,7 +75,7 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
     if max_actions < 1:
         raise ValueError("max_actions must be positive")
     scene = make_scenario(name, seed, variation_cm)
-    sim = (sim_factory or default_sim_factory)(scene, gui=gui)
+    sim = (default_sim_factory if sim_factory is None else sim_factory)(scene, gui=gui)
     try:
         target = next(obj for obj in sim.objects if obj.object_id == scene.target_id)
         obs = perceive(sim.capture())

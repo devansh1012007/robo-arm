@@ -1,7 +1,7 @@
 """Single source of truth for table/workspace geometry and scene colours.
 
 Leaf module: imported by sim/camera/perception/scenarios/verification/
-intent/harness and benchmark smoke; imports nothing from roboarm, so it
+intent/harness/types and benchmark smoke; imports nothing from roboarm, so it
 cannot create cycles. Model/provider policy stays in settings.py;
 data-contract dataclasses stay in types.py.
 """

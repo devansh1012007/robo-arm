@@ -20,14 +20,19 @@ class BenchmarkEvaluationTests(unittest.TestCase):
     def test_matrix_preserves_order_and_counts_every_failure(self):
         names = ("two_object_sort", "dense_cluster")
         seeds = (7, 9)
+        forwarded = []
 
-        def run_one(name, *, seed, variation_cm, max_actions):
+        def run_one(name, *, seed, variation_cm, max_actions, sim_factory=None):
+            forwarded.append(sim_factory)
             success = (name, seed) in {(names[0], seeds[0]), (names[1], seeds[0])}
             return outcome(name, seed, success, "ok" if success else "reach failure")
 
         with patch("benchmarks.evaluation.evaluate_scenario", side_effect=run_one):
             report = evaluate_matrix(names, seeds, variation_cm=2, max_actions=6)
 
+        # Every episode reaches the stand-in with no factory on the default
+        # path, matching ``run_catalog``'s forwarding of ``sim_factory``.
+        self.assertEqual(forwarded, [None, None, None, None])
         self.assertEqual([(item.scenario, item.seed) for item in report.episodes],
                          [(name, seed) for name in names for seed in seeds])
         self.assertEqual((report.episode_count, report.success_count, report.failure_count), (4, 2, 2))
