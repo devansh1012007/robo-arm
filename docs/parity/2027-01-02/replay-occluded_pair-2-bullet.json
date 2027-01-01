@@ -1,0 +1,61 @@
+{
+ "schema_version": 1,
+ "origin": "replay",
+ "recorded_at": "2027-01-01T21:23:50+00:00",
+ "scenario": "occluded_pair",
+ "seed": 2,
+ "variation_cm": 2.0,
+ "max_actions": 6,
+ "environment": {"sim_backend": "coppeliasim", "simulator_version": null, "physics_engine": "bullet", "remote_api_version": "2.0.4", "numpy": "2.6.0", "pybullet": "3.2.7"},
+ "states": [
+  {
+   "backend": "coppeliasim",
+   "physics_engine": "bullet",
+   "sim_time_s": 0.0,
+   "step_count": 0,
+   "joint_positions_rad": [0.0, -0.46911273212722193, -0.0001983624685699681, -2.1145463053850206, -6.485755517537939e-06, 1.7984343026735696, 0.652448743361755],
+   "finger_positions": [0.03928180336741027, 0.03924209580292755],
+   "ee_position_m": [0.47997400455194106, -0.4001499150360026, 1.0647762612175],
+   "ee_quaternion_xyzw": [0.9443773929875565, -0.3198351061195825, 0.07243551688299803, -0.02469697150248756],
+   "objects": [
+    {"body_id": 178, "object_id": "blue-cube", "color": "blue", "position_m": [0.44082999999999994, -0.011079999999999979, 0.6549999996737459], "quaternion_xyzw": [7.888057009973837e-19, 6.779304147937506e-19, 0.0, 1.0], "linear_velocity": [0.0, 0.0, 1.9575221443801638e-08], "angular_velocity": [0.0, -0.0, 0.0], "held": false},
+    {"body_id": 179, "object_id": "yellow-cube", "color": "yellow", "position_m": [0.50461, -0.006919999999999982, 0.6549999996737459], "quaternion_xyzw": [1.6331193019861201e-18, 3.7740435150882733e-19, 0.0, 1.0], "linear_velocity": [0.0, 0.0, 1.9575221443801638e-08], "angular_velocity": [0.0, -0.0, 0.0], "held": false},
+    {"body_id": 180, "object_id": "red-cube", "color": "red", "position_m": [0.6435, 0.17082999999999998, 0.65], "quaternion_xyzw": [1.391570411030772e-18, -2.2236321338415913e-18, 8.756470414633302e-35, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [-0.0, -0.0, 0.0], "held": false}
+   ],
+   "held_id": null
+  },
+  {
+   "backend": "coppeliasim",
+   "physics_engine": "bullet",
+   "sim_time_s": 3.000000000000056,
+   "step_count": 720,
+   "joint_positions_rad": [-1.1999365972280547, -1.7656211356323794, 1.262331801952283, -2.181866141546692, 1.5681419061154838, 1.19653114267325, 2.897249227866637],
+   "finger_positions": [0.03999766656444498, 0.03999999999960607],
+   "ee_position_m": [0.45257962799394374, -0.08866068620016536, 0.7744684439286461],
+   "ee_quaternion_xyzw": [-0.017872966453368586, 0.9998063693866475, 0.0060439278328033, -0.005590325607624272],
+   "objects": [
+    {"body_id": 178, "object_id": "blue-cube", "color": "blue", "position_m": [0.44082999999999994, -0.011079999999999979, 0.6549999999999998], "quaternion_xyzw": [4.199744942502758e-18, 1.7917570800082207e-18, 0.0, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [0.0, -0.0, 0.0], "held": false},
+    {"body_id": 179, "object_id": "yellow-cube", "color": "yellow", "position_m": [0.50461, -0.006919999999999982, 0.6549999999999998], "quaternion_xyzw": [1.3993764801048197e-19, -1.2868967698758429e-18, 0.0, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [-0.0, -0.0, 0.0], "held": false},
+    {"body_id": 180, "object_id": "red-cube", "color": "red", "position_m": [0.6435, 0.17082999999999998, 0.65], "quaternion_xyzw": [7.344357352334193e-18, -8.521780378621367e-18, 1.7629121368708965e-21, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [-0.0, -0.0, 0.0], "held": false}
+   ],
+   "held_id": null
+  }
+ ],
+ "actions": [
+  {
+   "index": 0,
+   "action": {"kind": "move", "x_cm": 29.26386458585072, "y_cm": 29.079831834450825, "z_cm": 16.09946677358309},
+   "accepted": false,
+   "detail": "move failed: end-effector position error 8.1 cm exceeds 2.0 cm",
+   "held_object_id": null,
+   "steps": 720,
+   "sim_time_s": 3.000000000000056,
+   "before": 0,
+   "after": 1
+  }
+ ],
+ "outcome": {"scenario": "occluded_pair", "seed": 2, "target_id": "blue-cube", "success": false, "grasped": false, "released": false, "placed": false, "terminated": true, "action_count": 1, "distance_cm": null, "detail": "move failed: end-effector position error 8.1 cm exceeds 2.0 cm"},
+ "placement": null,
+ "settled": null,
+ "captures": []
+}

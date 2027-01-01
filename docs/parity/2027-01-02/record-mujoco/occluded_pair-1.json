@@ -1,0 +1,68 @@
+{
+ "schema_version": 1,
+ "origin": "record",
+ "recorded_at": "2027-01-01T21:28:37+00:00",
+ "scenario": "occluded_pair",
+ "seed": 1,
+ "variation_cm": 2.0,
+ "max_actions": 6,
+ "environment": {"sim_backend": "coppeliasim", "simulator_version": null, "physics_engine": "mujoco", "remote_api_version": "2.0.4", "numpy": "2.6.0", "pybullet": "3.2.7"},
+ "states": [
+  {
+   "backend": "coppeliasim",
+   "physics_engine": "mujoco",
+   "sim_time_s": 0.0,
+   "step_count": 0,
+   "joint_positions_rad": [-2.145013437759689e-06, -0.4504646524338294, -3.388326576143974e-07, -2.0709969417961833, -8.346070101823275e-07, 1.797625406525397, 0.6006897175522808],
+   "finger_positions": [0.03968027017311642, 0.03988743868781678],
+   "ee_position_m": [0.48933201599438286, -0.3998459591162663, 1.078481914449624],
+   "ee_quaternion_xyzw": [-0.9514918686331869, 0.2946917247601988, -0.08447229517047924, 0.026161854510278474],
+   "objects": [
+    {"body_id": 868, "object_id": "blue-cube", "color": "blue", "position_m": [0.42795, 0.005099999999999997, 0.6547939439846662], "quaternion_xyzw": [4.3826576864788697e-17, -1.2166055881972293e-18, -4.220904922344661e-18, 1.0], "linear_velocity": [0.0, 0.0, 0.00010557064798355498], "angular_velocity": [-0.0, -0.0, 0.0], "held": false},
+    {"body_id": 869, "object_id": "yellow-cube", "color": "yellow", "position_m": [0.49233, -0.00219, 0.6547939439846662], "quaternion_xyzw": [3.796904813738264e-17, -6.151892408242612e-18, -1.939334694050254e-18, 1.0], "linear_velocity": [0.0, 0.0, 0.00010557064798355498], "angular_velocity": [-0.0, -0.0, 0.0], "held": false},
+    {"body_id": 870, "object_id": "red-cube", "color": "red", "position_m": [0.62883, 0.16625, 0.6497939439846662], "quaternion_xyzw": [2.5549062633220377e-17, 7.672893940602994e-18, -6.616553662053792e-18, 1.0], "linear_velocity": [0.0, 0.0, 0.00010557064798355498], "angular_velocity": [0.0, -0.0, 0.0], "held": false}
+   ],
+   "held_id": null
+  },
+  {
+   "backend": "coppeliasim",
+   "physics_engine": "mujoco",
+   "sim_time_s": 3.000000000000056,
+   "step_count": 720,
+   "joint_positions_rad": [-1.1738674405825316, -1.76278257369995, 1.2535986653654507, -2.2042822273890184, 1.565076954404109, 1.1834016412741382, 2.8972465991973855],
+   "finger_positions": [0.03999999999999999, 0.039999999999999966],
+   "ee_position_m": [0.44190335706592027, -0.08562334871263658, 0.7797475356414396],
+   "ee_quaternion_xyzw": [-0.020923642395207914, 0.9996731487927017, 0.012928807247436705, -0.0069744329490499125],
+   "objects": [
+    {"body_id": 868, "object_id": "blue-cube", "color": "blue", "position_m": [0.42795, 0.005099999999999997, 0.6548006926964057], "quaternion_xyzw": [4.316948734721898e-17, 7.615262337442258e-18, 3.884373313671248e-17, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [0.0, -0.0, 0.0], "held": false},
+    {"body_id": 869, "object_id": "yellow-cube", "color": "yellow", "position_m": [0.49233, -0.00219, 0.6548006926964057], "quaternion_xyzw": [4.74645793819728e-17, 1.916727671971225e-18, 6.884638163878386e-17, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [0.0, -0.0, 0.0], "held": false},
+    {"body_id": 870, "object_id": "red-cube", "color": "red", "position_m": [0.62883, 0.16625, 0.6498006926964057], "quaternion_xyzw": [2.7711936230673365e-17, -2.0411586778718456e-18, -2.3500173351432347e-17, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [-0.0, -0.0, 0.0], "held": false}
+   ],
+   "held_id": null
+  }
+ ],
+ "actions": [
+  {
+   "index": 0,
+   "action": {"kind": "move", "x_cm": 27.79104067107101, "y_cm": 30.552239832232246, "z_cm": 16.0897021044169},
+   "accepted": false,
+   "detail": "move failed: end-effector position error 9.3 cm exceeds 2.0 cm",
+   "held_object_id": null,
+   "steps": 720,
+   "sim_time_s": 3.000000000000056,
+   "before": 0,
+   "after": 1
+  }
+ ],
+ "outcome": {"scenario": "occluded_pair", "seed": 1, "target_id": "blue-cube", "success": false, "grasped": false, "released": false, "placed": false, "terminated": true, "action_count": 1, "distance_cm": null, "detail": "move failed: end-effector position error 9.3 cm exceeds 2.0 cm"},
+ "placement": null,
+ "settled": null,
+ "captures": [
+  {
+   "primary": {"shape": [240, 320, 3], "rgb": "f72e7c6113143355d44a0c92ace7ec0c436a1d1197299a1d207e1bf74382e464", "depth_m": "142dc20721c115a6abed9270309d6d3b314c71352ae7f169fe27362fad9832c3", "segmentation_ids": "e681f2d209ee3928aee3edf29a508463a4d73e9ff923c9285be6c6bea5823b42"},
+   "auxiliary": [
+    {"shape": [240, 320, 3], "rgb": "feb6a00a80a2cf3c7268c3edbf73551b3c37c43dfd07d30c5ead1b8282be5b4b", "depth_m": "1f8e0dee112be895c9220c993548659bccb825395828cc7a9338c0e555312991", "segmentation_ids": "7d4d7e23c65d9f133f37ede01afc0626829bd03cf2fbd3d224ce9435da44fdf2"}
+   ]
+  }
+ ]
+}
