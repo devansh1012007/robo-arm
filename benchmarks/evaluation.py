@@ -11,7 +11,8 @@ from dataclasses import asdict
 import json
 import math
 from pathlib import Path
-from typing import Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 from roboarm.evaluation import TaskOutcome, evaluate_scenario
 from roboarm.scenarios import scenario_names
@@ -50,12 +51,15 @@ def _as_nonempty_tuple(values: Iterable, label: str) -> tuple:
 
 
 def evaluate_matrix(scenarios: Iterable[str], seeds: Iterable[int], *,
-                    variation_cm: float = 0.0, max_actions: int = 6) -> EvaluationReport:
+                    variation_cm: float = 0.0, max_actions: int = 6,
+                    sim_factory: Callable[..., Any] | None = None) -> EvaluationReport:
     """Run every scenario/seed pair and return per-task and overall rates.
 
     Episodes are ordered by the caller's scenario order, then seed order. A
     failed episode remains in ``episodes`` and in the denominator; there is no
     filtering for timeout, rejected action, or unreachable target.
+    ``sim_factory`` is forwarded to every :func:`evaluate_scenario` call;
+    ``None`` (the default) keeps the default PyBullet simulator.
     """
     scenario_list = _as_nonempty_tuple(scenarios, "scenarios")
     seed_list = _as_nonempty_tuple(seeds, "seeds")
@@ -78,7 +82,8 @@ def evaluate_matrix(scenarios: Iterable[str], seeds: Iterable[int], *,
         raise ValueError("max_actions must be a positive integer")
 
     episodes = tuple(
-        evaluate_scenario(name, seed=seed, variation_cm=variation_cm, max_actions=max_actions)
+        evaluate_scenario(name, seed=seed, variation_cm=variation_cm, max_actions=max_actions,
+                          sim_factory=sim_factory)
         for name in scenario_list
         for seed in seed_list
     )

@@ -1,5 +1,6 @@
 """Wrist-fusion and estimate-semantics tests for roboarm.perception (#18/#19)."""
 import unittest
+from dataclasses import FrozenInstanceError, fields, replace
 
 import numpy as np
 
@@ -289,6 +290,154 @@ class SyntheticPerceptionTests(unittest.TestCase):
         self.assertIsNone(legacy.median_surface_height_cm)
 
 
+def _coded_frame(blocks=(), instance_colors=(), *, size=40, auxiliary_frames=(), frame_id=1):
+    """Synthetic coded-handle frame: same pixels as ``_frame``, but identity
+    and colour come from ``instance_colors`` instead of rendered colour.
+
+    Auxiliary frames get the same scheme and map on their cameras, as a
+    backend must attach the map to every camera's ``CameraInfo``.
+    """
+    frame = _frame(blocks, size=size, auxiliary_frames=auxiliary_frames, frame_id=frame_id)
+    coded = dict(segmentation_scheme="coded_handle", instance_colors=tuple(instance_colors))
+    camera = replace(frame.camera, **coded)
+    auxiliaries = tuple(replace(aux, camera=replace(aux.camera, **coded)) for aux in frame.auxiliary_frames)
+    return replace(frame, camera=camera, auxiliary_frames=auxiliaries)
+
+
+class CodedHandlePerceptionTests(unittest.TestCase):
+    def test_identity_and_colour_come_from_the_handle_map(self):
+        frame = _coded_frame(
+            ((5, slice(2, 14), slice(2, 14), _BLUE), (7, slice(20, 30), slice(0, 10), (235, 45, 40))),
+            instance_colors=((5, "blue"), (7, "red")),
+        )
+        by_id = {o.segmentation_id: o for o in perceive(frame).objects}
+        self.assertEqual(sorted(by_id), [5, 7])
+        self.assertEqual([(by_id[5].object_id, by_id[5].color), (by_id[7].object_id, by_id[7].color)],
+                         [("body-5", "blue"), ("body-7", "red")])
+        self.assertEqual((by_id[5].visible_px, by_id[5].bbox_px, by_id[5].source_frame),
+                         (144, (2, 2, 13, 13), "primary"))
+
+    def test_ids_missing_from_the_map_are_dropped(self):
+        # Robot, table, and floor appear in the mask but not in the map.
+        frame = _coded_frame(
+            ((5, slice(0, 10), slice(0, 10), _BLUE), (9, slice(20, 30), slice(20, 30), _GREY)),
+            instance_colors=((5, "blue"),),
+        )
+        self.assertEqual([o.segmentation_id for o in perceive(frame).objects], [5])
+
+    def test_rgb_gate_is_not_applied(self):
+        # Far from every palette colour: dropped by the default scheme, kept here.
+        blocks = ((5, slice(0, 10), slice(0, 10), _GREY),)
+        self.assertEqual(perceive(_frame(blocks)).objects, ())
+        estimate, = perceive(_coded_frame(blocks, ((5, "yellow"),))).objects
+        self.assertEqual((estimate.segmentation_id, estimate.color), (5, "yellow"))
+
+    def test_background_skip_and_depth_validity_are_unchanged(self):
+        # The map even lists the background id; the explicit skip still wins.
+        frame = _coded_frame(
+            ((5, slice(0, 10), slice(0, 10), _BLUE),
+             (BACKGROUND_SEGMENTATION_ID, slice(10, 20), slice(0, 10), _BLUE)),
+            instance_colors=((5, "blue"), (BACKGROUND_SEGMENTATION_ID, "red")),
+        )
+        frame.depth_m[5:10, :] = 2.0
+        frame.depth_m[0:5, 6:10] = 2.0
+        estimate, = perceive(frame).objects
+        self.assertEqual((estimate.segmentation_id, estimate.visible_px, estimate.depth_valid),
+                         (5, 30, False))
+
+    def test_tiny_instances_still_need_min_segmented_pixels(self):
+        # 4 segmented px: below the >= 5 px emission floor for either scheme.
+        frame = _coded_frame(((5, slice(0, 2), slice(0, 2), _BLUE),), instance_colors=((5, "blue"),))
+        self.assertEqual(perceive(frame).objects, ())
+
+    def test_sub5_valid_pixels_are_emitted_flagged_under_coded_handle(self):
+        # #19's "always emitted" rule reaches the coded branch too: a mapped
+        # instance with >= 5 segmented px but 0-4 valid-depth px is emitted
+        # flagged, with 0.0 placeholders when nothing is measurable.  Grey
+        # pixels make sure the default scheme's RGB gate is not what emits it.
+        frame = _coded_frame(((5, slice(0, 10), slice(0, 10), _GREY),), instance_colors=((5, "red"),))
+        frame.depth_m[0:10, 0:10] = 2.0
+        frame.depth_m[0:2, 0:2] = 0.5
+        estimate, = perceive(frame).objects
+        self.assertEqual((estimate.segmentation_id, estimate.color, estimate.visible_px), (5, "red", 4))
+        self.assertAlmostEqual(estimate.depth_valid_fraction, 0.04)
+        self.assertFalse(estimate.depth_valid)
+        # min(1, 4/100) * 0.04 * min(1, aspect 1.0/0.5) = 0.0016.
+        self.assertAlmostEqual(estimate.confidence, 0.0016, places=6)
+        frame.depth_m[0:2, 0:2] = 2.0
+        estimate, = perceive(frame).objects
+        self.assertEqual((estimate.visible_px, estimate.confidence), (0, 0.0))
+        self.assertFalse(estimate.depth_valid)
+        self.assertEqual((estimate.x_cm, estimate.y_cm, estimate.height_cm, estimate.width_cm),
+                         (0.0, 0.0, 0.0, 0.0))
+        self.assertIsNone(estimate.bbox_px)
+        self.assertIsNone(estimate.median_surface_height_cm)
+
+    def test_coded_primary_and_wrist_frames_fuse(self):
+        # Close approach (#18) under coded_handle: the primary view of handle 5
+        # collapses to a sliver while the wrist still sees it, and handle 7 is
+        # wrist-only.  Every block is painted grey, which the default scheme's
+        # RGB gate would reject, so the estimates can only come from the coded
+        # branch of BOTH frames.
+        wrist = _coded_frame(((5, slice(0, 8), slice(0, 8), _GREY), (7, slice(20, 28), slice(0, 8), _GREY)),
+                             ((5, "blue"), (7, "red")), frame_id=2)
+        fused = _coded_frame(((5, slice(0, 3), slice(0, 3), _GREY),), ((5, "blue"), (7, "red")),
+                             auxiliary_frames=(wrist,))
+        by_id = {o.segmentation_id: o for o in perceive(fused).objects}
+        self.assertEqual(sorted(by_id), [5, 7])
+        self.assertEqual((by_id[5].color, by_id[5].source_frame, by_id[5].visible_px),
+                         ("blue", "wrist", 64))
+        self.assertEqual((by_id[7].color, by_id[7].source_frame, by_id[7].visible_px),
+                         ("red", "wrist", 64))
+
+    def test_wrist_camera_without_a_map_contributes_no_objects(self):
+        # The map must be attached to EVERY camera's CameraInfo.  A wrist camera
+        # that declares coded_handle with an empty map drops its instances
+        # silently (an empty map is also a legitimate empty scene), so only the
+        # primary estimate survives.
+        wrist = _coded_frame(((5, slice(0, 8), slice(0, 8), _GREY), (7, slice(20, 28), slice(0, 8), _GREY)),
+                             (), frame_id=2)
+        primary = _coded_frame(((5, slice(0, 3), slice(0, 3), _GREY),), ((5, "blue"),))
+        fused = replace(primary, auxiliary_frames=(wrist,))
+        self.assertEqual([(o.segmentation_id, o.color, o.source_frame, o.visible_px)
+                          for o in perceive(fused).objects], [(5, "blue", "primary", 9)])
+
+    def test_unknown_scheme_raises_even_for_a_background_only_frame(self):
+        camera = replace(_camera(), segmentation_scheme="color_key")
+        with self.assertRaisesRegex(ValueError, "unknown segmentation_scheme: 'color_key'"):
+            perceive(replace(_frame(((5, slice(0, 6), slice(0, 6), _BLUE),)), camera=camera))
+        with self.assertRaisesRegex(ValueError, "unknown segmentation_scheme: 'color_key'"):
+            perceive(replace(_frame(), camera=camera))
+
+
+class CameraInfoSchemeTests(unittest.TestCase):
+    def test_positional_constructor_keeps_pybullet_defaults(self):
+        info = _camera()
+        self.assertEqual((info.segmentation_scheme, info.instance_colors),
+                         ("pybullet_body_link", ()))
+        self.assertEqual([field.name for field in fields(CameraInfo)][-2:],
+                         ["segmentation_scheme", "instance_colors"])
+
+    def test_new_fields_keep_camera_info_frozen_and_hashable(self):
+        info = replace(_camera(), segmentation_scheme="coded_handle",
+                       instance_colors=((5, "blue"), (7, "red")))
+        self.assertEqual(hash(info), hash(replace(info)))
+        self.assertEqual(len({info, replace(info), _camera()}), 2)
+        self.assertNotEqual(info, _camera())
+        with self.assertRaises(FrozenInstanceError):
+            info.segmentation_scheme = "pybullet_body_link"
+
+    def test_instance_colors_rejects_duplicate_ids_and_off_palette_names(self):
+        with self.assertRaisesRegex(ValueError, "maps instance 5 more than once"):
+            replace(_camera(), segmentation_scheme="coded_handle", instance_colors=((5, "blue"), (5, "red")))
+        with self.assertRaisesRegex(ValueError, "instance_colors\\[5\\] = 'purple' is not a scene colour"):
+            replace(_camera(), segmentation_scheme="coded_handle", instance_colors=((5, "purple"),))
+        # The same check runs for the positional constructor.
+        with self.assertRaisesRegex(ValueError, "not a scene colour"):
+            CameraInfo(2, 2, .01, 2., (), (), (0., 0., 1.), (0., 0., 0.), 60., 0., (0., 0.),
+                       segmentation_scheme="coded_handle", instance_colors=((5, "purple"),))
+
+
 class CloseApproachFusionTests(unittest.TestCase):
     def setUp(self):
         self.sim = TableSim()
@@ -433,6 +582,9 @@ class RenderedColourCalibrationTests(unittest.TestCase):
         for info in (self.sim.camera.info, self.sim.wrist_camera.info):
             self.assertEqual(info.table_z_m, TABLE_Z_M)
             self.assertEqual(info.workspace_origin_m, WORKSPACE_ORIGIN_M)
+            # The PyBullet camera uses the default scheme with no handle map.
+            self.assertEqual((info.segmentation_scheme, info.instance_colors),
+                             ("pybullet_body_link", ()))
         self.assertEqual(TableSim.table_z, TABLE_Z_M)
         self.assertEqual((TableSim.width_cm, TableSim.height_cm),
                          (WORKSPACE_WIDTH_CM, WORKSPACE_HEIGHT_CM))

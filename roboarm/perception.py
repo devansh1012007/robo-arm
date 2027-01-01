@@ -39,6 +39,20 @@ factor penalises degenerate sliver bboxes (no penalty at aspect
 pixels and a majority (>= 50%) of the object's segmented pixels must
 have finite depth strictly between the near and far planes (depths
 clamped at either plane are not usable measurements).
+
+Segmentation schemes (``CameraInfo.segmentation_scheme``) decide how a
+mask id is turned into a scene object.  ``"pybullet_body_link"`` (the
+default) keeps the TinyRenderer behaviour: the id is the low 24 bits of
+the PyBullet body id and an instance is kept only when the median RGB of
+its pixels matches one of the saturated scene materials within
+``COLOR_MATCH_MAX_SQDIST`` (table, robot links, and floor fail that
+gate).  ``"coded_handle"`` is for renderers whose mask carries backend
+instance handles instead (Coppelia coded-handle passes): identity is the
+mask id, the colour name comes from ``CameraInfo.instance_colors``, the
+RGB gate is not applied, and ids missing from the map (robot, table,
+floor) are skipped.  Any other scheme raises ``ValueError``.  The
+estimate semantics above are the same under both schemes; only the
+gate that decides whether an instance is a scene object differs.
 """
 from typing import Literal
 
@@ -64,7 +78,7 @@ def _bbox_aspect(estimate: ObjectEstimate) -> float:
 
 
 def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> dict[int, ObjectEstimate]:
-    """Colour-matched estimates for one frame, keyed by segmentation id."""
+    """Per-frame estimates keyed by segmentation id, read per the camera's scheme."""
     rgb = np.asarray(frame.rgb)
     depth = np.asarray(frame.depth_m)
     seg = np.asarray(frame.segmentation_ids, dtype=np.int32)
@@ -81,28 +95,44 @@ def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> d
     world = world[..., :3] / world[..., 3:4]
     instances = seg & ((1 << 24) - 1)
     estimates: dict[int, ObjectEstimate] = {}
-    color_rgb = {name: rgb_value for name, (_, rgb_value) in COLORS.items()}
+    scheme = info.segmentation_scheme
+    if scheme == "pybullet_body_link":
+        color_rgb = {name: rgb_value for name, (_, rgb_value) in COLORS.items()}
+    elif scheme == "coded_handle":
+        # A coded-handle pass paints every object in its handle code rather
+        # than its material colour, so the backend's map supplies the name.
+        instance_colors = dict(info.instance_colors)
+    else:
+        raise ValueError(f"unknown segmentation_scheme: {scheme!r}")
     for body_id in np.unique(instances):
         # Background (-1) masks to 16777215, never < 0; skip it explicitly.
-        # Any other id is kept only if its rendered colour matches a scene
-        # object below (table/robot/plane are rejected by that gate).
+        # Any other id is kept only if it passes the scheme's gate below
+        # (table/robot/plane are rejected: by the rendered-colour match
+        # under "pybullet_body_link", by the instance map under
+        # "coded_handle").
         if int(body_id) == BACKGROUND_SEGMENTATION_ID:
             continue
         mask = instances == body_id
         total_px = int(mask.sum())
         if total_px < _MIN_SEGMENTED_PX:
             continue
-        # Classify the visual material from the rendered pixels, while keeping
-        # the segmentation ID as the stable instance identity.
-        color = tuple(np.median(rgb[mask], axis=0).astype(int).tolist())
-        name = min(color_rgb, key=lambda known: sum((a-b) ** 2 for a, b in zip(color, color_rgb[known])))
-        # Ignore table, robot links, and background by requiring a close match
-        # to one of the deliberately saturated scene-object materials.
-        if sum((a-b) ** 2 for a, b in zip(color, color_rgb[name])) > COLOR_MATCH_MAX_SQDIST:
-            continue
+        if scheme == "coded_handle":
+            # Ids absent from the map (robot, table, floor) are not scene objects.
+            name = instance_colors.get(int(body_id))
+            if name is None:
+                continue
+        else:
+            # Classify the visual material from the rendered pixels, while keeping
+            # the segmentation ID as the stable instance identity.
+            color = tuple(np.median(rgb[mask], axis=0).astype(int).tolist())
+            name = min(color_rgb, key=lambda known: sum((a-b) ** 2 for a, b in zip(color, color_rgb[known])))
+            # Ignore table, robot links, and background by requiring a close match
+            # to one of the deliberately saturated scene-object materials.
+            if sum((a-b) ** 2 for a, b in zip(color, color_rgb[name])) > COLOR_MATCH_MAX_SQDIST:
+                continue
         # Strictly inside (near, far): depths clamped at a plane are not
         # measurements of this object.  Emitted even when count is 0-4
-        # (flagged below), so a colour-matched sighting never vanishes.
+        # (flagged below), so an object that passed the gate never vanishes.
         valid = mask & np.isfinite(depth) & (depth > near) & (depth < far)
         count = int(valid.sum())
         depth_fraction = count / total_px if total_px else 0.0

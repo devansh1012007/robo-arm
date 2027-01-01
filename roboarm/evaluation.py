@@ -1,10 +1,18 @@
 """Bounded offline baseline evaluation over the native PyBullet task catalog."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
+from .backends import default_sim_factory
 from .perception import perceive
 from .scenarios import evaluate_placement, make_scenario, scenario_names
+# Construction goes through ``backends.default_sim_factory`` (call-time
+# lookup), so the default simulator is no longer built through this name.  It
+# stays because the suite patches class attributes through it
+# (``patch("roboarm.evaluation.TableSim.execute")``).  Replacing the whole
+# name (``patch("roboarm.evaluation.TableSim", FakeSim)``) redirects nothing
+# any more: pass ``sim_factory`` or patch ``TableSim.from_scenario`` instead.
 from .sim import TableSim
 from .types import Action, ActionResult, grasp_z_for_height
 
@@ -55,12 +63,22 @@ class ActionEvent:
 
 
 def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gui: bool = False,
-                      max_actions: int = 6) -> TaskOutcome:
-    """Run one deterministic scripted pick/place episode without model inference."""
+                      max_actions: int = 6, sim_factory: Callable | None = None) -> TaskOutcome:
+    """Run one deterministic scripted pick/place episode without model inference.
+
+    ``sim_factory(scene, gui=gui)`` builds the simulator and must expose the
+    ``TableSim`` interface: ``objects``, ``capture()``, ``execute()``, ``held``,
+    ``close()``, and the state the shared placement oracle
+    (:func:`roboarm.verification.verify_placement`, reached through
+    ``evaluate_placement``) reads -- ``client``, ``table_z``,
+    ``_grasp_constraint``, and the ``p`` step/pose/velocity/AABB queries.
+    ``None`` keeps the default PyBullet ``TableSim``, which is resolved at
+    call time so class-level patches keep intercepting it.
+    """
     if max_actions < 1:
         raise ValueError("max_actions must be positive")
     scene = make_scenario(name, seed, variation_cm)
-    sim = TableSim.from_scenario(scene, gui=gui)
+    sim = (default_sim_factory if sim_factory is None else sim_factory)(scene, gui=gui)
     try:
         target = next(obj for obj in sim.objects if obj.object_id == scene.target_id)
         obs = perceive(sim.capture())
@@ -111,11 +129,17 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
         sim.close()
 
 
-def run_catalog(*, seed: int = 0, variation_cm: float = 0.0, max_tasks: int | None = None) -> tuple[TaskOutcome, ...]:
-    """Cycle a bounded prefix of the catalog and return per-task outcomes."""
+def run_catalog(*, seed: int = 0, variation_cm: float = 0.0, max_tasks: int | None = None,
+                sim_factory: Callable | None = None) -> tuple[TaskOutcome, ...]:
+    """Cycle a bounded prefix of the catalog and return per-task outcomes.
+
+    ``sim_factory`` is forwarded to every :func:`evaluate_scenario` call;
+    ``None`` keeps the default PyBullet simulator.
+    """
     names = scenario_names()
     if max_tasks is not None:
         if max_tasks < 1:
             raise ValueError("max_tasks must be positive")
         names = names[:max_tasks]
-    return tuple(evaluate_scenario(name, seed=seed, variation_cm=variation_cm) for name in names)
+    return tuple(evaluate_scenario(name, seed=seed, variation_cm=variation_cm, sim_factory=sim_factory)
+                 for name in names)
