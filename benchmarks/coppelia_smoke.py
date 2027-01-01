@@ -43,7 +43,9 @@ def main(sim=None, *, host: str = HOST_DEFAULT, port: int = PORT_DEFAULT, engine
         decoded = set(int(v) for v in np.unique(seg))
         assert decoded - {BACKGROUND_SEGMENTATION_ID} <= known, decoded - known   # every id is a known handle
         assert {int(o.body_id) for o in sim.objects} <= decoded                     # every object is visible
-        assert np.all(depth[seg == BACKGROUND_SEGMENTATION_ID] >= frame.camera.far_m - 1e-6)  # background = far
+        # Background pixels (absent when the application's default floor fills the view) read as far.
+        background = seg == BACKGROUND_SEGMENTATION_ID
+        assert not background.any() or np.all(depth[background] >= frame.camera.far_m - 1e-6)
         observation = perceive(frame)
         estimates = {e.segmentation_id: e for e in observation.objects}
         perceived = []
@@ -62,7 +64,7 @@ def main(sim=None, *, host: str = HOST_DEFAULT, port: int = PORT_DEFAULT, engine
             "background_depth_m": float(depth[0, 0]),
             "perception": perceived,
         }
-        print(f"CoppeliaSim backend: engine={summary['physics_engine']} version={summary['program_version']} "
+        print(f"CoppeliaSim backend: engine={summary['physics_engine']} version={summary['simulator_version']} "
               f"objects={summary['objects']}")
         print(f"frame OK: rgb={rgb.shape} depth={depth.shape} {depth.dtype} segmentation={seg.dtype} "
               f"decoded_handles={summary['decoded_handles']} depth_range_m={summary['depth_range_m']}")

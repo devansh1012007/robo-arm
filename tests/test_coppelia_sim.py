@@ -1,12 +1,15 @@
 """Fake remote client tests for ``roboarm.coppelia_sim`` (no CoppeliaSim app, no zmq package).
 
 ``FakeRemoteClient`` is a compact in-memory model of the CoppeliaSim surface the backend
-uses: a handle registry with a parent/pose hierarchy, a code-built Panda chain with
-modified-DH kinematics and a damped-least-squares ``simIK`` stand-in, a stepping clock,
-AABB contacts, gravity-settled cuboids and ray-cast vision buffers (RGB, planar depth and
-colour-coded handles) rendered in CoppeliaSim's sensor convention (bottom-up rows, image
-right = sensor -x, image up = sensor +y).  Every remote call is recorded in ``client.calls``
-as ``(function, args)`` so tests assert call order and step accounting.
+uses: a handle registry with a parent/pose hierarchy (removing a parent re-parents its
+children; objects created while running vanish at stop, as in the application), a code-built
+Panda chain with pybullet_data's ``panda.urdf`` joint origins and a damped-least-squares
+``simIK`` stand-in, a stepping clock, AABB contacts, gravity-settled cuboids and pinhole
+ray-cast vision buffers (RGB, planar depth and colour-coded handles) rendered in CoppeliaSim's
+sensor convention (bottom-up rows, image right = sensor -x, image up = sensor +y).  Every
+remote call is recorded in ``client.calls`` as ``(function, args)`` so tests assert call order
+and step accounting.  The scripted ``evaluate_scenario`` episodes run end to end through
+``capture()`` and the real ``perceive()`` (nothing patched).
 """
 from __future__ import annotations
 
@@ -21,19 +24,21 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import numpy as np
 
 from benchmarks import coppelia_smoke
 from roboarm import coppelia_sim as cs
+from roboarm.backends import sim_factory_for
 from roboarm.constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from roboarm.evaluation import evaluate_scenario
 from roboarm.perception import BACKGROUND_SEGMENTATION_ID, perceive
 from roboarm.scenarios import make_scenario
+from roboarm.settings import CoppeliaSettings
 from roboarm.sim import TableSim
 from roboarm.state import SimState
-from roboarm.types import Action, ActionResult, ObjectEstimate
+from roboarm.types import Action, ActionResult
 from roboarm.verification import PLACEMENT_SETTLE_STEPS, verify_placement
 
 DEFAULT_SCENE = (("blue-cube", "blue", 35, 16, 5), ("red-cube", "red", 42, 42, 8))
@@ -266,9 +271,13 @@ class _FakeSimIK:
 
 class _FakeSim:
     """The remote ``sim`` namespace over an in-memory scene."""
-    # Panda modified-DH parameters (a[i-1], d[i], alpha[i-1]) of the canned model tree.
-    _PANDA_DH = ((0.0, 0.333, 0.0), (0.0, 0.0, -math.pi / 2), (0.0, 0.316, math.pi / 2), (0.0825, 0.0, math.pi / 2),
-                 (-0.0825, 0.384, -math.pi / 2), (0.0, 0.0, math.pi / 2), (0.088, 0.0, math.pi / 2))
+    # Panda joint origins of pybullet_data's franka_panda/panda.urdf ((xyz), roll about x): each
+    # joint frame is the child link's frame and the next link rides on the joint's Rz(q) motion.
+    _PANDA_JOINT_ORIGINS = (((0.0, 0.0, 0.333), 0.0), ((0.0, 0.0, 0.0), -math.pi / 2),
+                            ((0.0, -0.316, 0.0), math.pi / 2), ((0.0825, 0.0, 0.0), math.pi / 2),
+                            ((-0.0825, 0.384, 0.0), -math.pi / 2), ((0.0, 0.0, 0.0), math.pi / 2),
+                            ((0.088, 0.0, 0.0), math.pi / 2))
+    _PANDA_FLANGE_IN_LAST_JOINT = (0.0, 0.0, 0.107)   # panda_joint8 (fixed)
 
     def __init__(self, client):
         self._client = client
@@ -286,6 +295,7 @@ class _FakeSim:
     def _new(self, obj):
         handle = self._next_handle
         self._next_handle += 1
+        obj.vanishes_at_stop = self.state != _Const.simulation_stopped   # like the application
         self.objects[handle] = obj
         return handle
 
@@ -345,7 +355,7 @@ class _FakeSim:
         if self.stop_polls > 0:
             self.stop_polls -= 1
             if self.stop_polls == 0:
-                self.state = _Const.simulation_stopped
+                self._finish_stop()
             return _Const.simulation_advancing_abouttostop
         return self.state
 
@@ -369,6 +379,18 @@ class _FakeSim:
         self.stepping = 0
         self.stop_polls = self._client.knobs.get("stop_delay_polls", 0)
         self.state = _Const.simulation_advancing_abouttostop if self.stop_polls else _Const.simulation_stopped
+        if self.state == _Const.simulation_stopped:
+            self._finish_stop()
+
+    def _finish_stop(self):
+        """Objects created while the simulation ran vanish when it stops; their children are
+        re-parented to the scene."""
+        self.state = _Const.simulation_stopped
+        for handle, o in list(self.objects.items()):
+            if o.vanishes_at_stop:
+                for child in self._children(handle):
+                    self.objects[child].parent = -1
+                del self.objects[handle]
 
     def step(self):
         if self.state == _Const.simulation_stopped or self.stepping <= 0:
@@ -458,19 +480,24 @@ class _FakeSim:
         root = self._new(_Obj(_Const.object_shape_type, "Franka"))
         self._new(_Obj(_Const.object_script_type, "Script", root))
         parent = root
-        for index, (a, d, alpha) in enumerate(self._PANDA_DH):
+        for index, (xyz, roll) in enumerate(self._PANDA_JOINT_ORIGINS):
             link = self._new(_Obj(_Const.object_shape_type, f"link{index + 1}_resp", parent))
-            joint = _Obj(_Const.object_joint_type, f"joint{index + 1}", link, (a, 0, d), _euler_quat((alpha, 0, 0)))
+            joint = _Obj(_Const.object_joint_type, f"joint{index + 1}", link, xyz, _euler_quat((roll, 0, 0)))
             joint.joint_type = _Const.joint_revolute
             parent = self._new(joint)
-        self._new(_Obj(_Const.object_forcesensor_type, "connection", parent, (0, 0, 0.107)))
+        self._new(_Obj(_Const.object_forcesensor_type, "connection", parent, self._PANDA_FLANGE_IN_LAST_JOINT))
         return root
 
     def removeObjects(self, handles):
+        # Like the application: removing an object re-parents its children to the scene instead of
+        # removing them (only removeModel takes the whole tree), so a backend that wants a child
+        # gone must remove it explicitly.
         for handle in handles:
             self._get(handle)
-            for h in [int(handle)] + self._descendants(int(handle)):
-                del self.objects[h]
+        for handle in handles:
+            for child in self._children(int(handle)):
+                self.objects[child].parent = -1
+            del self.objects[int(handle)]
 
     def removeModel(self, root):
         self._get(root)
@@ -647,12 +674,19 @@ class _FakeSim:
             if not obj.is_shape:
                 continue
             lo, hi = self.world_aabb(h)
-            t1, t2 = (lo - origin) / directions, (hi - origin) / directions
-            t_near = np.maximum(np.minimum(t1, t2).max(axis=-1), 0.0)
-            t_far = np.maximum(t1, t2).max(axis=-1)
-            hit = (t_far >= t_near) & (t_near < best_t)
+            # Slab test: the ray enters the box at the last slab entry and leaves at the first slab
+            # exit; a ray parallel to a slab must already be inside it.  ``t`` is the distance along
+            # the optical axis (every direction has a unit component along it), i.e. the planar depth.
+            safe = np.where(directions == 0.0, 1e-12, directions)
+            t1, t2 = (lo - origin) / safe, (hi - origin) / safe
+            t_enter = np.fmin(t1, t2).max(axis=-1)
+            t_exit = np.fmax(t1, t2).min(axis=-1)
+            inside_parallel = np.all((directions != 0.0) | ((lo <= origin) & (origin <= hi)), axis=-1)
+            t_near = np.maximum(t_enter, 0.0)
+            in_range = (t_near >= o.near) & (t_near <= o.far)   # clipped by the near/far planes
+            hit = inside_parallel & (t_exit >= t_enter) & (t_exit >= 0.0) & in_range & (t_near < best_t)
             best_t, best_handle = np.where(hit, t_near, best_t), np.where(hit, h, best_handle)
-        visible = np.isfinite(best_t) & (best_t >= o.near) & (best_t <= o.far)
+        visible = np.isfinite(best_t)
         o.depth = np.where(visible, best_t, o.far).astype(np.float32)
         image = np.full((height, width, 3), (255, 255, 255) if o.render_mode == 2 else (235, 235, 240), dtype=np.uint8)
         for h, obj in self.objects.items():
@@ -734,6 +768,10 @@ class FakeRemoteClient:
         self.sim = _FakeSim(self)
         self.simIK = _FakeSimIK(self)
         self.required: list[str] = []
+        # Present so the backend can also create this fake as if it were a real RemoteAPIClient.
+        self.terminated = False
+        self.socket = SimpleNamespace(RCVTIMEO=None, close=lambda: None)
+        self.context = SimpleNamespace(term=lambda: setattr(self, "terminated", True))
 
     def require(self, name):
         self.required.append(name)
@@ -1151,6 +1189,33 @@ class LifecycleTests(unittest.TestCase):
             cs.CoppeliaTableSim([("bad", "purple", 1, 1, 5)], client=client, panda_model=PANDA_MODEL)
         self.assertEqual(client.sim.objects, {})
 
+    def test_close_while_holding_cleans_up(self):
+        sim, client = _build()
+        sim.execute(Action("move", 35, 16, 5.6))
+        self.assertTrue(sim.execute(Action("gripper", state="closed")).accepted)
+        sensor = sim._grasp_constraint
+        sim.close()   # the grasp force sensor was created while running and vanishes at stop
+        self.assertEqual(client.sim.objects, {})
+        self.assertNotIn(sensor, client.sim.objects)
+        self.assertIsNone(sim.held)
+        self.assertIsNone(sim._grasp_constraint)
+
+    def test_reset_while_holding_rebuilds_cleanly(self):
+        sim, client = _build()
+        sim.execute(Action("move", 35, 16, 5.6))
+        self.assertTrue(sim.execute(Action("gripper", state="closed")).accepted)
+        sim.reset()
+        fresh, fresh_client = _build()
+        try:
+            self.assertEqual(sorted(o.alias for o in client.sim.objects.values()),
+                             sorted(o.alias for o in fresh_client.sim.objects.values()))   # same scene as a fresh build
+        finally:
+            fresh.close()
+        self.assertIsNone(sim.held)
+        self.assertEqual([o.object_id for o in sim.objects], ["blue-cube", "red-cube"])
+        sim.close()
+        self.assertEqual(client.sim.objects, {})
+
     def test_stop_waits_for_the_application(self):
         sim, client = _build(FakeRemoteClient(stop_delay_polls=3))
         before = len(client.calls_named("getSimulationState"))
@@ -1268,9 +1333,9 @@ class CameraTests(unittest.TestCase):
         decoded = set(int(v) for v in np.unique(frame.segmentation_ids))
         self.assertLessEqual(decoded - {BACKGROUND_SEGMENTATION_ID}, set(self.client.sim.objects))
         self.assertLessEqual({o.body_id for o in self.sim.objects}, decoded)
+        # Everything else that is decoded is the table, a pad or the hand (robot links are not rendered).
         self.assertLessEqual(decoded - {o.body_id for o in self.sim.objects} - {BACKGROUND_SEGMENTATION_ID},
                          {self.sim.table} | set(self.sim.pads) | {self.sim.hand})
-                         decoded & {self.sim.table})   # anything else is the table
         self.assertEqual(frame.camera.segmentation_scheme, "coded_handle")
         self.assertEqual(frame.camera.instance_colors, tuple((o.body_id, o.color) for o in self.sim.objects))
         self.assertEqual((frame.camera.near_m, frame.camera.far_m, frame.camera.fov_deg), (0.05, 2.0, 60.0))
@@ -1540,21 +1605,36 @@ class GraspTests(unittest.TestCase):
 
 
 class ScriptedEpisodeTests(unittest.TestCase):
-    def test_real_evaluate_scenario_runs_on_the_fake(self):
+    """The real ``evaluate_scenario`` on the fake: frames come from ``capture()`` and the
+    scripted planner reads ``perceive()`` output like it does under PyBullet (nothing patched)."""
+
+    def _run(self, scenario):
         client = FakeRemoteClient()
 
         def factory(scene, *, gui=False):
             return cs.CoppeliaTableSim(scene.objects, gui=gui, client=client, panda_model=PANDA_MODEL)
 
-        # The fake's ray-cast frames carry exact ids but not renderer-grade geometry, so the
-        # scripted planner gets the scene's true poses (as tests/test_sim_factory_seam does).
-        def exact_perceive(frame):
-            estimate = ObjectEstimate("body-blue", "blue", 28.0, 18.0, 5.0, 5.0, 1.0, True,
-                                      next(h for h, o in client.sim.objects.items() if o.alias == "Cuboid"))
-            return SimpleNamespace(objects=(estimate,))
+        outcome = evaluate_scenario(scenario, seed=0, sim_factory=factory)
+        return client, outcome
 
-        with patch("roboarm.evaluation.perceive", side_effect=exact_perceive):
-            outcome = evaluate_scenario("two_object_sort", seed=0, sim_factory=factory)
+    def test_fake_frames_localise_every_object_within_1_5_cm(self):
+        for scenario in ("two_object_sort", "four_object_clutter"):
+            client, outcome = self._run(scenario)
+            self.assertNotEqual(outcome.detail, "target not visible to camera/perception", scenario)
+        sim, _client = _build(objects=make_scenario("four_object_clutter").objects)
+        try:
+            observation = perceive(sim.capture())
+            estimates = {e.segmentation_id: e for e in observation.objects}
+            for obj in sim.objects:
+                estimate = estimates[obj.body_id]
+                self.assertLess(abs(estimate.x_cm - obj.spawn_x_cm), 1.5, (obj, estimate))
+                self.assertLess(abs(estimate.y_cm - obj.spawn_y_cm), 1.5, (obj, estimate))
+                self.assertLess(abs(estimate.height_cm - obj.height_cm), 0.6, (obj, estimate))
+        finally:
+            sim.close()
+
+    def test_real_evaluate_scenario_runs_on_the_fake(self):
+        client, outcome = self._run("two_object_sort")
         self.assertTrue(outcome.success, outcome.detail)
         self.assertTrue(outcome.grasped and outcome.released and outcome.placed and outcome.terminated)
         self.assertLess(outcome.distance_cm, 5.0)
@@ -1565,6 +1645,41 @@ class ScriptedEpisodeTests(unittest.TestCase):
             "parallel jaw gripper closed"])
         self.assertEqual(client.sim.objects, {})
         self.assertEqual(client.sim.state, _Const.simulation_stopped)
+
+    def test_four_object_clutter_episode_succeeds(self):
+        _client, outcome = self._run("four_object_clutter")
+        self.assertTrue(outcome.success, outcome.detail)
+        self.assertEqual([event.accepted for event in outcome.trace], [True] * 6)
+        self.assertEqual(outcome.target_id, make_scenario("four_object_clutter").target_id)
+
+
+# --------------------------------------------------------------------------------------
+# Backend selector wiring (roboarm.backends.sim_factory_for)
+# --------------------------------------------------------------------------------------
+
+class BackendWiringTests(unittest.TestCase):
+    def test_sim_factory_for_builds_a_coppeliasim_from_settings(self):
+        client = FakeRemoteClient()
+        original = cs.CoppeliaTableSim.from_scenario
+
+        def from_scenario(scene, *, gui=False, **kwargs):   # inject the fake client where the app would be
+            return original(scene, gui=gui, client=client, panda_model=PANDA_MODEL, **kwargs)
+
+        settings = CoppeliaSettings(host="127.0.0.1", port=23000, engine="MuJoCo")
+        with patch.object(cs.CoppeliaTableSim, "from_scenario", side_effect=from_scenario) as factory:
+            sim = sim_factory_for("coppeliasim", settings)(make_scenario("two_object_sort"), gui=False)
+        try:
+            factory.assert_called_once_with(ANY, gui=False, host="127.0.0.1", port=23000, engine="mujoco")
+            self.assertIsInstance(sim, cs.CoppeliaTableSim)
+            self.assertEqual((sim.backend, sim.physics_engine, sim.simulator_version),
+                             ("coppeliasim", "mujoco", "4.10.0 rev0"))
+            self.assertEqual([o.object_id for o in sim.objects], ["blue-cube", "red-cube"])
+            self.assertEqual((client.sim.engine, client.required), (4, ["sim", "simIK"]))
+            self.assertEqual(sim._session.host, "127.0.0.1")
+            self.assertEqual(sim._session.port, 23000)
+        finally:
+            sim.close()
+        self.assertEqual(client.sim.objects, {})
 
 
 # --------------------------------------------------------------------------------------
@@ -1629,10 +1744,10 @@ class ShimTests(unittest.TestCase):
         self.assertEqual(self.p.getContactPoints(bodyA=self.sim.robot, bodyB=self.sim.objects[1].body_id), [])
         pad_only = self.p.getContactPoints(bodyA=self.sim.robot, linkIndexA=self.sim.pads[0], bodyB=blue)
         self.assertEqual({c[3] for c in pad_only}, {self.sim.pads[0]})
-        before = self.client.sim.time
+        before_count, before = self.sim.step_count, self.client.sim.time
         self.p.stepSimulation(physicsClientId=self.sim.client)
         self.assertAlmostEqual(self.client.sim.time - before, 1 / 240)
-        self.assertEqual(self.sim.step_count, 0)   # the raw pybullet-style call bypasses the clock, as in TableSim
+        self.assertEqual(self.sim.step_count, before_count + 1)   # the shim steps through the _step choke point
         self.assertTrue(self.p.isConnected(self.sim.client))
         self.client.fail_on["sim.getSimulationState"] = Exception("gone")
         self.assertFalse(self.p.isConnected(self.sim.client))
@@ -1642,11 +1757,31 @@ class SmokeTests(unittest.TestCase):
     def test_main_runs_on_the_fake_client_and_reports_the_scene(self):
         client = FakeRemoteClient()
         sim = cs.CoppeliaTableSim(DEFAULT_SCENE, client=client, panda_model=PANDA_MODEL)
-        summary = coppelia_smoke.main(sim=sim)
-        self.assertEqual(summary["objects"], ["blue-cube", "red-cube"])
-        self.assertEqual(summary["decoded_handles"], sorted(o.body_id for o in sim.objects))
-        self.assertEqual(len(client.calls_named("handleVisionSensor")), 4)
+        try:
+            summary = coppelia_smoke.main(sim=sim)
+            self.assertEqual(summary["objects"], ["blue-cube", "red-cube"])
+            self.assertEqual(summary["simulator_version"], "4.10.0 rev0")
+            decoded = set(summary["decoded_handles"])
+            self.assertLessEqual({o.body_id for o in sim.objects} | {sim.table, BACKGROUND_SEGMENTATION_ID}, decoded)
+            self.assertLessEqual(decoded, set(client.sim.objects) | {BACKGROUND_SEGMENTATION_ID})
+            self.assertEqual(len(client.calls_named("handleVisionSensor")), 4)
+            self.assertEqual(client.sim.state, _Const.simulation_advancing_running)   # a borrowed sim stays open
+        finally:
+            sim.close()
         self.assertEqual(client.sim.objects, {})
+
+    def test_main_builds_and_closes_its_own_simulator(self):
+        client = FakeRemoteClient()
+        with patch.dict(sys.modules, {cs.CLIENT_PACKAGE: SimpleNamespace(RemoteAPIClient=lambda host, port: client)}), \
+                patch.object(cs, "port_open", return_value=True), patch.dict(os.environ, {cs.PANDA_MODEL_ENV: PANDA_MODEL}):
+            summary = coppelia_smoke.main(host="127.0.0.1", port=23000)
+        self.assertEqual(summary["physics_engine"], "mujoco")
+        self.assertEqual(summary["simulator_version"], "4.10.0 rev0")
+        self.assertEqual(client.required, ["sim", "simIK"])
+        self.assertEqual(client.socket.RCVTIMEO, cs.RECEIVE_TIMEOUT_MS)
+        self.assertTrue(client.terminated)
+        self.assertEqual(client.sim.objects, {})
+        self.assertEqual(client.sim.state, _Const.simulation_stopped)
 
     def test_help_exits_zero_without_zmq_or_the_app(self):
         script = ("import sys, runpy; sys.modules['zmq'] = None; sys.argv = ['coppelia_smoke', '--help']; "

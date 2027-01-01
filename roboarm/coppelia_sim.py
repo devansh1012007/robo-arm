@@ -50,7 +50,7 @@ CLIENT_PACKAGE = "coppeliasim_zmqremoteapi_client"
 INSTALL_HINT = ("Install requirements-coppelia.txt (coppeliasim-zmqremoteapi-client==2.0.4) "
                 "and start CoppeliaSim Edu 4.10.0 rev0 with its ZMQ remote API to use the CoppeliaSim backend")
 
-ENGINES = {"mujoco": 4, "bullet": 0}     # lower-case canonical names (docs/ADR 0001)     # verified raw values of sim.intparam_dynamic_engine (4.10.0 rev0)
+ENGINES = {"mujoco": 4, "bullet": 0}   # lower-case canonical names -> raw sim.intparam_dynamic_engine values (4.10.0 rev0)
 TIME_STEP_S = 1 / 240
 HOME_JOINTS = (0.0, -0.5, 0.0, -2.3, 0.0, 1.8, 0.8)   # TableSim._reset_arm initial pose
 ARM_MAX_FORCE_N = 120.0
@@ -85,9 +85,19 @@ FINGER_TRAVEL_M = 0.04                  # prismatic interval [0, 0.04]: 0 closed
 PAD_SIZES_M = (0.02, 0.01, 0.054)       # full extents in the hand frame
 PAD_MASS_KG = 0.02
 PAD_OFFSET_Y_M = 0.005                  # pad centre off the hand centre line when closed
-PAD_TIP_BELOW_EE_M = 0.011              # fingertip sits 1.1 cm past the EE plane, as TableSim's guard sees it
 PAD_COLOR_RGB = (0.9, 0.9, 0.2)
-PAD_CENTRE_IN_HAND_M = EE_IN_HAND_M[2] + PAD_TIP_BELOW_EE_M - PAD_SIZES_M[2] / 2   # 0.089
+# Fingertip placement (decided by the required behaviour, not by the brief's arithmetic).
+# Hand +z is the approach axis and points world -Z at every move target, so the pad point
+# closest to the table is the one with the LARGEST hand z.  TableSim's guard reads PyBullet's
+# finger-link AABB, whose bottom sits 1.1 cm past the EE plane (EE-local z +0.011), giving the
+# tip clearance z_cm - 3.1 (reject <= 3.2, accept >= 3.4).  Reproducing that clearance needs the
+# pad's far end at hand z 0.116 = EE (0.105) + 0.011, i.e. a pad centre at 0.089 (span 0.062..0.116).
+# The brief's centre 0.121 (span 0.094..0.148) would put that end 4.3 cm past the EE plane: the
+# guard would reject every z_cm below 6.5 and the scripted grasp at z_cm 5.6 would drive the pads
+# 7 mm into the table.  With the centre at 0.089 the scripted grasp (EE z 0.661) puts the pads at
+# world z 0.650..0.704: across the 5 cm cube's side faces (0.625..0.675) and 2.5 cm above the table.
+PAD_TIP_PAST_EE_M = 0.011               # fingertip (lowest pad point) sits 1.1 cm past the EE plane
+PAD_CENTRE_IN_HAND_M = EE_IN_HAND_M[2] + PAD_TIP_PAST_EE_M - PAD_SIZES_M[2] / 2   # 0.089
 GRASP_SENSOR_IN_HAND_M = (0.0, 0.0, 0.05)
 
 FRAME_WIDTH = 320
@@ -264,7 +274,8 @@ def pad_corners_in_ee(finger_positions) -> list[tuple[float, float, float]]:
     positions (metres along the hand +/-y axes; 0 closed, 0.04 open).
 
     Pads are ``PAD_SIZES_M`` boxes centred at hand ``(0, side * (PAD_OFFSET_Y_M + q), z)``,
-    so they span EE-local z ``[-0.043, +0.011]``: the fingertip is 1.1 cm past the EE plane.
+    so they span EE-local z ``[-0.043, +0.011]``; the fingertip is the +0.011 end, i.e. 1.1 cm
+    past the EE plane along the approach axis (the lowest point when the hand points down).
     """
     hx, hy, hz = (size / 2 for size in PAD_SIZES_M)
     z_centre = PAD_CENTRE_IN_HAND_M - EE_IN_HAND_M[2]
@@ -522,10 +533,21 @@ class _CoppeliaSession:
         self.sim.removeModel(int(root))
 
     @_remote
-    def remove_objects(self, handles) -> None:
-        handles = [int(h) for h in handles]
-        if handles:
-            self.sim.removeObjects(handles)
+    def remove_objects(self, handles) -> list[int]:
+        """Remove the handles the application still knows, in the given order; returns them.
+
+        Objects created while the simulation runs (the grasp force sensor) vanish when it
+        stops, so a handle that is already gone is skipped rather than failing the cleanup;
+        the scene listing that decides this is one remote call.
+        """
+        wanted = [int(h) for h in handles]
+        if not wanted:
+            return []
+        known = {int(h) for h in self.sim.getObjectsInTree(self.sim.handle_scene, self.sim.handle_all, 0)}
+        present = [h for h in wanted if h in known]
+        if present:
+            self.sim.removeObjects(present)
+        return present
 
     @_remote
     def tree_objects(self, root: int, object_type=None) -> list[int]:
@@ -717,11 +739,14 @@ class _PyBulletShim:
 
     Body ids and link indices are CoppeliaSim object handles (``sim.gripper_joints`` are
     joint handles, ``sim.ee_link`` the EE dummy), quaternions are xyzw, units are metres and
-    radians.  ``physicsClientId`` arguments are accepted and ignored.
+    radians.  ``physicsClientId`` arguments are accepted and ignored.  ``stepSimulation``
+    is routed through the backend's ``_step`` choke point, so every step the placement
+    oracle takes is counted in ``step_count``/``sim_time_s`` exactly as under PyBullet.
     """
 
-    def __init__(self, session: _CoppeliaSession):
+    def __init__(self, session: _CoppeliaSession, stepper):
         self._session = session
+        self._stepper = stepper            # CoppeliaTableSim._step(count)
         self._robot_root = None        # set by the backend once the arm model is loaded
         self._robot_shapes: set[int] = set()
 
@@ -808,8 +833,8 @@ class _PyBulletShim:
         return shape_handle, -1
 
     def stepSimulation(self, physicsClientId=None):
-        """Advance exactly one 1/240 s physics step."""
-        self._session.step()
+        """Advance exactly one 1/240 s physics step through the backend's ``_step`` choke point."""
+        self._stepper(1)
 
     def isConnected(self, physicsClientId=None) -> bool:
         return self._session.open
@@ -843,8 +868,9 @@ class CoppeliaTableSim:
     * segmentation ids are CoppeliaSim object handles (``segmentation_scheme="coded_handle"``);
     * ``client`` is the remote API client (or an injected test double);
     * ``read_state()``/``get_body_pose``/``get_body_velocity``/``grasp_constraint_active``
-      mirror ``TableSim`` (``step_count`` counts ``_step`` calls; ``sim_time_s`` is the
-      application clock since the arm reset), and ``_step(count)`` advances ``count`` steps;
+      mirror ``TableSim`` (``step_count`` counts the steps taken through ``_step`` -- the
+      single stepping path used by ``_advance``, the ``p`` shim and the placement oracle --
+      and ``sim_time_s`` is the application clock since the arm reset);
     * ``reset()`` rebuilds the scene; ``close()`` removes exactly the handles this instance
       created and leaves the rest of the application's scene alone.
     """
@@ -872,7 +898,7 @@ class CoppeliaTableSim:
             ("blue-cube", "blue", 35, 16, 5), ("red-cube", "red", 42, 42, 8)]
         self._panda_model = panda_model
         self._session = _CoppeliaSession(client, host, port)
-        self.p = _PyBulletShim(self._session)
+        self.p = _PyBulletShim(self._session, self._step)
         self.objects: list[SimObject] = []
         self.body_colors: dict[int, str] = {}
         self.held: SimObject | None = None
@@ -1024,8 +1050,10 @@ class CoppeliaTableSim:
     def _create_camera(self, name: str, near: float, far: float, fov_deg: float) -> _Camera:
         rgb = self._track(self._session.create_vision_sensor(FRAME_WIDTH, FRAME_HEIGHT, near, far, fov_deg,
                                                              f"roboarm_{name}_rgb"))
-        coded = self._session.create_vision_sensor(FRAME_WIDTH, FRAME_HEIGHT, near, far, fov_deg,
-                                                   f"roboarm_{name}_coded")   # untracked: removed with its parent
+        # Tracked like its parent: removing a parent in CoppeliaSim does NOT remove its children
+        # (they are re-parented to the scene), so every created handle is removed explicitly.
+        coded = self._track(self._session.create_vision_sensor(FRAME_WIDTH, FRAME_HEIGHT, near, far, fov_deg,
+                                                               f"roboarm_{name}_coded"))
         self._session.set_render_mode(coded, CODED_RENDER_MODE)
         self._session.set_object_parent(coded, rgb, False)          # co-located coded twin
         self._session.set_object_pose(coded, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0), rgb)
@@ -1362,9 +1390,11 @@ class CoppeliaTableSim:
     def _teardown_stages(self):
         session = self._session
         yield session.stop_and_wait
-        # Tracked handles first: some (the wrist sensors) are parented inside the model tree
-        # and would vanish with the model, making a second removal fail.
-        yield lambda: session.remove_objects(list(self._tracked))
+        # Tracked handles first (newest first, i.e. children before their parents): some (the
+        # wrist sensors) are parented inside the model tree and would vanish with the model,
+        # making a second removal fail; and CoppeliaSim re-parents the children of a removed
+        # object to the scene instead of removing them, so every handle is listed explicitly.
+        yield lambda: session.remove_objects(list(reversed(self._tracked)))
         if self.robot is not None:
             yield lambda: session.remove_model(self.robot)
         if self._ik is not None:
