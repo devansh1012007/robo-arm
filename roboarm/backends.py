@@ -78,13 +78,15 @@ def simulator_metadata(backend: str) -> dict[str, str | None]:
     ``pybullet`` is fully static: the installed ``pybullet`` package version
     and its Bullet engine.  ``coppeliasim`` records the engine the factory
     will request (``ROBOARM_COPPELIA_ENGINE``, lower-case, the same string
-    the backend reports back as ``physics_engine``).  Its
+    the backend reports back as ``physics_engine``).  Its static
     ``simulator_version`` is ``None``: the application version is known only
-    to a connected backend, and the backend does not declare it yet.  A
-    harness run records it only if a constructed simulator exposes a
-    non-empty ``simulator_version`` string (``RunLogger.record_simulator``);
-    the scripted report keeps ``None``.  ``remote_api_version`` is the
-    installed ``coppeliasim-zmqremoteapi-client`` (``None`` when absent).
+    to a connected backend, which declares it -- a constructed
+    ``CoppeliaTableSim`` reports the application version it read, for
+    example ``"4.10.0 rev0"``, through ``CoppeliaTableSim.simulator_version``.
+    A harness run records it through that attribute when it is a non-empty
+    string (``RunLogger.record_simulator``); the scripted report keeps the
+    static ``None``.  ``remote_api_version`` is the installed
+    ``coppeliasim-zmqremoteapi-client`` (``None`` when absent).
     Raises ``ValueError`` for an unknown backend name or an engine the
     backend does not implement.
     """

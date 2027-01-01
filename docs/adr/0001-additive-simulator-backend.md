@@ -91,6 +91,16 @@ the two engines the backend implements, and rejects `ode` and `newton` until
 the backend supports them; decisions 2 and 6, the `coppeliasim` half of the
 selector and decision 8 land with the backend pull request.
 
+Implementation status after the backend pull request (PR #7): decisions 2
+and 6, the `coppeliasim` half of the selector and decision 8 landed in
+`roboarm/coppelia_sim.py` (`CoppeliaTableSim`, unit-tested against a fake
+remote client, with the opt-in live module). A constructed `CoppeliaTableSim`
+declares the application version it reads from the running application (for
+example `"4.10.0 rev0"`) as `simulator_version`, so decision 7's
+`simulator_version` is recorded for CoppeliaSim harness runs as well; the
+static `simulator_metadata("coppeliasim")` keeps `None` because it contacts
+no application.
+
 ## Consequences
 
 - **The default path is unchanged.** The zero-install test suite, CI and the

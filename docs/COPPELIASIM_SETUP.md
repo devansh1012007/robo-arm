@@ -18,7 +18,7 @@ separate baseline, not a delta against PyBullet results; see
 
 | Verified on 2027-01-02 in this sandbox (Debian 13, x86_64, no root) | Not verified here |
 | --- | --- |
-| Version matrix below; offscreen `-h` launch; ZeroMQ connect and stepping; RGB, depth and coded-handle capture; engine switch between MuJoCo and Bullet; IK moves; grasp, carry and release; perspective camera calibration against the PyBullet camera matrices (scorecard row 6b). | Other operating systems or builds; GUI start; `-H`; auto-run/quit flags; the ODE and Newton engines; POV-Ray and OpenGL3 renderers; the CLI and evaluation commands on Coppelia (the backend module and the `--sim-backend` wiring land in separate pull requests and were not exercised in this sandbox). |
+| Version matrix below; offscreen `-h` launch; ZeroMQ connect and stepping; RGB, depth and coded-handle capture; engine switch between MuJoCo and Bullet; IK moves; grasp, carry and release; perspective camera calibration against the PyBullet camera matrices (scorecard row 6b); the backend module (`roboarm/coppelia_sim.py`): the opt-in live module, scripted evaluation through `sim_factory_for("coppeliasim")` under both engines, `simulator_version` read back as `4.10.0 rev0`, and a scene object count that is unchanged across episodes. | Other operating systems or builds; GUI start; `-H`; auto-run/quit flags; the ODE and Newton engines; POV-Ray and OpenGL3 renderers; the CLI and the model-in-the-loop harness on Coppelia (`harness.run_episode`, which the CLI wraps). |
 
 Treat everything in the right-hand column as unverified until you have run it
 yourself. Labels: **[verified]** = exercised in this sandbox on 2027-01-02,
@@ -67,15 +67,14 @@ installed at the versioned path.
 .venv/bin/python -c "from coppeliasim_zmqremoteapi_client import RemoteAPIClient"
 ```
 
-Client 2.0.4 with `cbor` is what the spike ran with on Python 3.12, but
-`requirements-coppelia.txt` arrives with the Coppelia backend pull request, so
-the install command itself was not exercised in this sandbox. The file pins
-`coppeliasim-zmqremoteapi-client==2.0.4`; `requirements.txt` is unchanged.
-The pin matters: the client declares `cbor` as its dependency, not
-`cbor2`, and matches the 4.10 application. If `cbor2` happens to be installed
-the client prefers it, but the verified combination is `cbor`. Do not swap in
-the newer object-oriented `coppeliasim-python` client against a 4.10
-application.
+Client 2.0.4 with `cbor` is what the backend's live tests ran with on Python
+3.12. `requirements-coppelia.txt` ships with the backend (it arrived in the
+backend pull request) and pins `coppeliasim-zmqremoteapi-client==2.0.4`;
+`requirements.txt` is unchanged. The pin matters: the client declares `cbor`
+as its dependency, not `cbor2`, and matches the 4.10 application. If `cbor2`
+happens to be installed the client prefers it, but the verified combination
+is `cbor`. Do not swap in the newer object-oriented `coppeliasim-python`
+client against a 4.10 application.
 
 ## Start the application headlessly [verified]
 
@@ -163,7 +162,7 @@ Set the receive timeout (`RCVTIMEO`, in milliseconds) on every client: the
 2.0.4 socket has none, so an application that dies mid-call would otherwise
 hang the Python process until the TCP connection fails.
 
-## Verify the backend [unverified: needs the backend pull requests]
+## Verify the backend [verified 2027-01-02: smoke check and live module]
 
 With the application running and the port open:
 
@@ -193,7 +192,7 @@ splits the tests into always-run `tests/test_coppelia_sim.py` (fake client) and
 opt-in `tests/test_coppelia_live.py` with the AND rule above. Confirm the spec
 is updated in that pull request.
 
-## Select the engine [wiring landed; settings covered by unit tests, live run with the application unverified]
+## Select the engine [verified: settings covered by unit tests; both engines exercised live on 2027-01-02]
 
 The engine is chosen per run through an environment variable that the wiring
 (`roboarm/settings.py`, `roboarm/backends.py`) reads when a simulator is built:
@@ -218,18 +217,38 @@ ROBOARM_COPPELIA_ENGINE=mujoco .venv/bin/python -m benchmarks.evaluation --sim-b
 ROBOARM_COPPELIA_ENGINE=bullet .venv/bin/python -m benchmarks.evaluation --sim-backend coppeliasim
 ```
 
-Under the hood the backend sets the engine while the simulation is stopped
-and reads it back: `sim.setInt32Param(sim.intparam_dynamic_engine, eng)` with
-`eng = {"mujoco": 4, "bullet": 0, "ode": 1, "newton": 3}[ENGINE]`. The engine
-values are raw integers because they are not exposed in the remote `sim`
-namespace. The backend receives the lower-case name and reports the same
-string back as `physics_engine`. Every report and manifest records the engine
-next to the simulator and the remote API client version
-(`sim_backend`, `physics_engine`, `remote_api_version`). `simulator_version`
-is the installed `pybullet` version on the default path and `null` for
-CoppeliaSim until the backend reports the application version
-(`sim.getInt32Param(sim.intparam_program_version)`); the harness records it
-only if a constructed simulator declares a `simulator_version` string.
+Under the hood the backend sets the engine while the simulation is stopped:
+`sim.setInt32Param(sim.intparam_dynamic_engine, eng)` with
+`eng = roboarm.coppelia_sim.ENGINES[name]`, where
+`ENGINES = {"mujoco": 4, "bullet": 0}` (the raw integers are not exposed in
+the remote `sim` namespace; `ode` is 1 and `newton` 3 in the application, but
+the backend does not implement them). The name is matched case-insensitively
+on both paths: `roboarm.settings` lower-cases `ROBOARM_COPPELIA_ENGINE`, and
+`CoppeliaTableSim(engine=...)` accepts either case and keeps the lower-case
+name, which it reports back as `physics_engine` (`"mujoco"` or `"bullet"`;
+`TableSim` reports `"Bullet"`, so consumers comparing engines should fold
+case). Every report and manifest records the engine next to the simulator
+and the remote API client version (`sim_backend`, `physics_engine`,
+`remote_api_version`). `simulator_version` is the installed `pybullet`
+version on the default path; on CoppeliaSim the static metadata stays `null`
+and a constructed `CoppeliaTableSim` declares the application version it read
+(`sim.getInt32Param(sim.intparam_program_version)` with
+`intparam_program_revision`), for example `4.10.0 rev0`, which the harness
+then records.
+
+## Grasp and release order [verified live 2027-01-02]
+
+The backend mirrors PyBullet's order (`roboarm/sim.py`). Closing: the finger
+targets go to 0.0 m and the simulation advances 0.5 s; a grasp is accepted
+only when both pads contact a single scene object, which is then attached
+through a force sensor parented to the hand (the object stays a dynamic
+body and no velocity is ever zeroed). Opening: the finger targets go to
+0.04 m and the simulation advances 0.5 s while the object is still
+attached, and only then is the attachment removed (the object is re-parented
+to the scene in place, the sensor is removed, `held` and
+`_grasp_constraint` are cleared). The design spec's §7.7 lists the open
+action as "remove the weld, ... open fingers"; the implementation note there
+records that the landed backend follows PyBullet's order instead.
 
 ## Camera calibration [verified 2027-01-02, scorecard row 6b]
 
@@ -302,7 +321,7 @@ not part of the bundle.
 | The GUI cannot start for lack of `libxkbcommon-x11` | The default `xcb` Qt platform needs that library, which was not installable without root in this sandbox. | Use `QT_QPA_PLATFORM=offscreen ./coppeliaSim.sh -h`. |
 | `-H` is rejected | No `libcoppeliaSimHeadless.so` in this build. | Use `-h` with the offscreen platform. |
 | Client raises errors or refuses calls after an upgrade | client and add-on versions differ | pin `coppeliasim-zmqremoteapi-client==2.0.4` for the 4.10 application |
-| Handles or objects accumulate across episodes | not measured in Phase-0; the backend removes the handles it created on close | run the two-episode leak check from the backend tests |
+| Handles or objects accumulate across episodes | Measured on 2027-01-02: the scene object count is the same before and after every episode and after a close while still holding an object (the live module's leak test). A teardown that fails keeps its handles registered, so a repeated `close()` or `reset()` removes them. | If the count drifts, run `ROBOARM_COPPELIA_TEST=1 .venv/bin/python -m unittest tests.test_coppelia_live -v` and check `/tmp/coppelia-zmq.log`. |
 
 ## Licensing
 
