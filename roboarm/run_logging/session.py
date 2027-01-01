@@ -120,6 +120,23 @@ def _package_version(name: str) -> str | None:
         return None
 
 
+def _static_simulator_metadata(backend: Any) -> dict[str, Any]:
+    """Static ``simulator_version``/``physics_engine`` for a named non-PyBullet backend.
+
+    ``backends.simulator_metadata`` knows the engine a known backend is
+    configured to request (``None`` for the version of every alternative
+    backend). It is imported lazily, and only on this branch, so the default
+    PyBullet path never touches the backend selector; an unknown name keeps
+    ``None`` for both keys instead of failing the logger.
+    """
+    if backend not in settings.SIM_BACKENDS:
+        return {"simulator_version": None, "physics_engine": None}
+    from ..backends import simulator_metadata
+    static = simulator_metadata(backend)
+    return {"simulator_version": static["simulator_version"],
+            "physics_engine": static["physics_engine"]}
+
+
 def _numeric(value: Any) -> float | int | None:
     """Numeric value or ``None`` (redacted/missing/non-numeric sub-fields)."""
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
@@ -233,13 +250,23 @@ class RunLogger:
         # 7.14). ``pybullet_version`` above is the package the harness runs
         # on regardless of backend; ``simulator_version``/``physics_engine``
         # describe the selected ``sim_backend``. PyBullet is static (the
-        # installed package, Bullet); another backend is unknown (``None``)
-        # until its simulator is constructed, when ``record_simulator``
-        # completes these keys. A caller-supplied manifest key always wins.
+        # installed package, Bullet). A named alternative backend records
+        # the engine it is configured to request (static, from
+        # ``backends.simulator_metadata``), so a manifest written before a
+        # construction failure still names the engine; its application
+        # version is unknown (``None``) until a constructed simulator that
+        # declares one completes it through ``record_simulator``. An
+        # unknown name records ``None`` for both. A caller-supplied manifest
+        # key always wins.
         manifest.setdefault("sim_backend", "pybullet")
         pybullet_backend = manifest["sim_backend"] == "pybullet"
-        manifest.setdefault("simulator_version", manifest["pybullet_version"] if pybullet_backend else None)
-        manifest.setdefault("physics_engine", "Bullet" if pybullet_backend else None)
+        if pybullet_backend:
+            manifest.setdefault("simulator_version", manifest["pybullet_version"])
+            manifest.setdefault("physics_engine", "Bullet")
+        else:
+            static = _static_simulator_metadata(manifest["sim_backend"])
+            manifest.setdefault("simulator_version", static["simulator_version"])
+            manifest.setdefault("physics_engine", static["physics_engine"])
         manifest.setdefault("remote_api_version", _package_version(settings.COPPELIA_CLIENT_PACKAGE))
         # Writer-owned schema stamp (force-assigned, not setdefault): a
         # stale caller-supplied value must not mislabel a new artifact.
@@ -635,11 +662,14 @@ class RunLogger:
         ``backend``, ``simulator_version``, or ``physics_engine`` string
         attribute on ``simulator`` replaces the pre-construction value --
         the simulator's own word wins, which also corrects a manifest whose
-        ``sim_backend`` was only a guess. Missing or non-string attributes
-        (the PyBullet ``TableSim`` declares none; its static version and
-        engine stand) change nothing, and ``manifest.json`` is rewritten
-        only when a value changed -- the PyBullet default path still writes
-        it exactly once. Returns the applied ``{key: value}`` updates.
+        ``sim_backend`` was only a guess. No backend has to declare
+        ``simulator_version``: until one does, the manifest keeps ``None``
+        for an alternative backend (the PyBullet package version on the
+        default path). Missing or non-string attributes (the PyBullet
+        ``TableSim`` declares none; its static version and engine stand)
+        change nothing, and ``manifest.json`` is rewritten only when a value
+        changed -- the PyBullet default path still writes it exactly once.
+        Returns the applied ``{key: value}`` updates.
         """
         # Manifest key -> the attribute a backend declares (``sim_backend``
         # is the manifest's name for the simulator's ``backend``).
@@ -967,8 +997,10 @@ def create_run_logger(directory: str | Path, *, task: str, model_id: str,
     docstring); callers that treat logging as optional should catch and
     fall back to ``NULL_LOGGER``.  ``sim_backend`` names the backend the
     caller is about to construct; the manifest's simulator keys default
-    from it (see ``RunLogger``), and ``record_simulator`` completes them
-    once the simulator exists.
+    from it (see ``RunLogger``): PyBullet's static version and engine, or
+    for a named alternative backend the engine it is configured to request
+    with ``simulator_version`` ``None`` until a simulator that declares one
+    is passed to ``record_simulator``.
     """
     if model_id == settings.MODEL:
         modal = sorted(settings.MODEL_INPUT_MODALITIES)

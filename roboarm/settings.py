@@ -64,18 +64,22 @@ MODEL_REQUEST_WORST_CASE_UPPER_BOUND_SECONDS = 600.0
 SIM_BACKEND_ENV = "ROBOARM_SIM_BACKEND"
 SIM_BACKEND_DEFAULT = "pybullet"
 SIM_BACKENDS = ("pybullet", "coppeliasim")
-# Connection and physics-engine settings for the CoppeliaSim backend. The
-# engine names are CoppeliaSim 4.10's selectable engines as the backend
-# reports them (design spec section 7.14: MuJoCo is the first track, Bullet
-# the control run); the port bound is the largest valid TCP port.
+# Connection and physics-engine settings for the CoppeliaSim backend. Engine
+# names follow the accepted contract (ADR 0001 section 4 and
+# docs/COPPELIASIM_SETUP.md): lower-case, matched case-insensitively and
+# normalised to the canonical spelling, which is also the string the backend
+# reports back as ``physics_engine``. Only the engines the backend implements
+# are accepted (MuJoCo is the first track, Bullet the control run); ODE and
+# Newton are rejected here, before any artifact or episode, until the backend
+# supports them. The port bound is the largest valid TCP port.
 COPPELIA_HOST_ENV = "ROBOARM_COPPELIA_HOST"
 COPPELIA_HOST_DEFAULT = "127.0.0.1"
 COPPELIA_PORT_ENV = "ROBOARM_COPPELIA_PORT"
 COPPELIA_PORT_DEFAULT = 23000
 COPPELIA_PORT_UPPER_BOUND = 65535
 COPPELIA_ENGINE_ENV = "ROBOARM_COPPELIA_ENGINE"
-COPPELIA_ENGINE_DEFAULT = "MuJoCo"
-COPPELIA_ENGINES = ("MuJoCo", "Bullet", "ODE", "Newton")
+COPPELIA_ENGINE_DEFAULT = "mujoco"
+COPPELIA_ENGINES = ("mujoco", "bullet")
 # Pip distribution of the ZeroMQ remote API client; its installed version is
 # the ``remote_api_version`` every simulator report records (None when the
 # optional client is not installed).
@@ -172,7 +176,11 @@ class ModelRequestPolicy:
 
 @dataclass(frozen=True)
 class CoppeliaSettings:
-    """Connection endpoint and physics engine for the optional CoppeliaSim backend."""
+    """Connection endpoint and physics engine for the optional CoppeliaSim backend.
+
+    ``engine`` is normalised to the canonical lower-case name from
+    ``COPPELIA_ENGINES`` (case-insensitive); any other value is rejected.
+    """
 
     host: str = COPPELIA_HOST_DEFAULT
     port: int = COPPELIA_PORT_DEFAULT
@@ -187,8 +195,12 @@ class CoppeliaSettings:
         if not 1 <= port <= COPPELIA_PORT_UPPER_BOUND:
             raise ValueError(
                 f"coppelia port must be between 1 and {COPPELIA_PORT_UPPER_BOUND}, got {port!r}")
-        if self.engine not in COPPELIA_ENGINES:
+        # Case-insensitive: the value is normalised to the canonical
+        # lower-case name, whichever spelling the caller or the environment used.
+        engine = self.engine.lower() if isinstance(self.engine, str) else self.engine
+        if engine not in COPPELIA_ENGINES:
             raise ValueError(f"coppelia engine must be one of {COPPELIA_ENGINES}, got {self.engine!r}")
+        object.__setattr__(self, "engine", engine)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -218,13 +230,15 @@ def _env_str(name: str, default: str) -> str:
     return os.getenv(name, "").strip() or default
 
 
-def _env_choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
+def _env_choice(name: str, default: str, allowed: tuple[str, ...], *, fold_case: bool = False) -> str:
+    """One of ``allowed`` (or ``default`` when unset); ``fold_case`` matches and returns lower-case."""
     raw = _env_str(name, "")
     if not raw:
         return default
-    if raw not in allowed:
+    value = raw.lower() if fold_case else raw
+    if value not in allowed:
         raise ValueError(f"{name} must be one of {allowed}, got {raw!r}")
-    return raw
+    return value
 
 
 def model_request_policy() -> ModelRequestPolicy:
@@ -304,7 +318,7 @@ def coppelia_settings() -> CoppeliaSettings:
         return CoppeliaSettings(
             host=_env_str(COPPELIA_HOST_ENV, COPPELIA_HOST_DEFAULT),
             port=_env_int(COPPELIA_PORT_ENV, COPPELIA_PORT_DEFAULT, upper_bound=COPPELIA_PORT_UPPER_BOUND),
-            engine=_env_choice(COPPELIA_ENGINE_ENV, COPPELIA_ENGINE_DEFAULT, COPPELIA_ENGINES),
+            engine=_env_choice(COPPELIA_ENGINE_ENV, COPPELIA_ENGINE_DEFAULT, COPPELIA_ENGINES, fold_case=True),
         )
     except ValueError as exc:
         for label, env_name in (

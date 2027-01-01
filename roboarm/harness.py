@@ -19,7 +19,7 @@ from contextlib import ExitStack, redirect_stdout
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
-from .backends import resolve_sim_backend, sim_factory_for
+from .backends import resolve_sim_backend, sim_factory_for, simulator_metadata
 from .constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from .intent import PROMPT_VERSION, choose_actions
 from .perception import perceive
@@ -557,10 +557,18 @@ def run_episode(
     interface); ``None`` selects the factory by ``sim_backend``, a name from
     ``roboarm.settings.SIM_BACKENDS`` -- ``None`` resolves the
     ``ROBOARM_SIM_BACKEND`` setting, PyBullet by default, whose factory
-    looks ``TableSim.from_scenario`` up at call time.  The simulator is
-    built only after the model-policy validation, so a text-only model is
-    rejected before any simulator is constructed.  The manifest records the
-    backend, its version, engine, and remote API client version.
+    looks ``TableSim.from_scenario`` up at call time.  An explicit
+    ``sim_factory`` owns construction, so ``ROBOARM_SIM_BACKEND`` is not
+    consulted for it (``sim_backend`` then only seeds the manifest's
+    pre-construction guess, which the simulator's reported ``backend``
+    corrects).  The simulator is built only after the model-policy
+    validation, so a text-only model is rejected before any simulator is
+    constructed, and a named backend with its settings is validated before
+    any artifact is written.  The manifest records the backend, the engine,
+    the installed remote API client version, and the simulator version
+    where one is known: the PyBullet package version on the default path,
+    otherwise only what the constructed simulator declares (``None``
+    until the backend reports it).
 
     ``artifact_dir`` enables per-run logging via ``roboarm.run_logging``
     (the directory must be new/empty); ``run_logger`` (legacy alias
@@ -589,7 +597,19 @@ def run_episode(
         raise ValueError("max_turns must be positive")
     if not 0 <= variation_cm <= 6:
         raise ValueError("variation_cm must be between 0 and 6")
-    backend = resolve_sim_backend(sim_backend)
+    # An explicit ``sim_factory`` owns construction, so ROBOARM_SIM_BACKEND is
+    # not consulted for it (a stray value in a developer .env must not break
+    # a custom-factory run, mirroring ``evaluation.evaluate_scenario``); the
+    # manifest's pre-construction guess is then the PyBullet default until the
+    # simulator reports its own ``backend``. An explicit ``sim_backend`` is
+    # still resolved, validated, and recorded as that guess. A named backend
+    # is validated together with its settings (engine) before any artifact
+    # exists, like ``run_live_matrix`` and ``evaluate_matrix``.
+    if sim_factory is not None and sim_backend is None:
+        backend = SIM_BACKEND_DEFAULT
+    else:
+        backend = resolve_sim_backend(sim_backend)
+        simulator_metadata(backend)
 
     episode_started = time.perf_counter()
     scene = make_scenario(scenario, seed, variation_cm)

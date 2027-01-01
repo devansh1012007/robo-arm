@@ -22,7 +22,7 @@ from dataclasses import asdict
 from importlib import metadata
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from benchmarks import evaluation as benchmark_evaluation
 from benchmarks import live_evaluation as benchmark_live
@@ -65,12 +65,14 @@ def simulator_env(**env):
         yield
 
 
-def coppelia_stub_module(record, *, sim_for):
+def coppelia_stub_module(record, *, sim_for, app_version="4.10.0-rev0"):
     """``roboarm.coppelia_sim`` stand-in whose ``from_scenario`` records its keyword arguments.
 
-    The simulator it returns (from ``sim_for(scene, engine)``) declares the
-    metadata the real backend will: ``backend``, ``physics_engine``, and a
-    ``simulator_version`` only a connected app can know.
+    The simulator it returns (from ``sim_for(scene, engine)``) declares
+    ``backend`` and ``physics_engine`` (the lower-case engine name it was
+    asked for, as the wiring passes it), and -- only when ``app_version``
+    is not ``None`` -- a ``simulator_version`` string. The real backend does
+    not declare a version yet; ``app_version=None`` stands in for that.
     """
     stub = ModuleType("roboarm.coppelia_sim")
 
@@ -81,7 +83,9 @@ def coppelia_stub_module(record, *, sim_for):
         def from_scenario(cls, scene, *, gui=False, host, port, engine):
             record.append({"scene": scene, "gui": gui, "host": host, "port": port, "engine": engine})
             sim = sim_for(scene, engine)
-            sim.backend, sim.physics_engine, sim.simulator_version = "coppeliasim", engine, "4.10.0-rev0"
+            sim.backend, sim.physics_engine = "coppeliasim", engine
+            if app_version is not None:
+                sim.simulator_version = app_version
             return sim
 
     stub.CoppeliaTableSim = CoppeliaTableSim
@@ -179,18 +183,25 @@ class SimFactoryTests(unittest.TestCase):
         record = []
         stub = coppelia_stub_module(record, sim_for=lambda scene, engine: harness_fake_sim())
         with patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}):
+            # A Title-case spelling is normalised: the backend receives the
+            # canonical lower-case name it reports back as ``physics_engine``.
             factory = sim_factory_for("coppeliasim", CoppeliaSettings(host="10.0.0.5", port=23001, engine="Bullet"))
             built = factory(_SCENE, gui=True)
-        self.assertEqual(record, [{"scene": _SCENE, "gui": True, "host": "10.0.0.5", "port": 23001, "engine": "Bullet"}])
-        self.assertEqual((built.backend, built.physics_engine), ("coppeliasim", "Bullet"))
+        self.assertEqual(record, [{"scene": _SCENE, "gui": True, "host": "10.0.0.5", "port": 23001, "engine": "bullet"}])
+        self.assertEqual((built.backend, built.physics_engine), ("coppeliasim", "bullet"))
 
     def test_coppeliasim_branch_resolves_the_environment_when_no_settings_are_given(self):
         record = []
         stub = coppelia_stub_module(record, sim_for=lambda scene, engine: harness_fake_sim())
-        env = {COPPELIA_HOST_ENV: "127.0.0.2", COPPELIA_PORT_ENV: "24000", "ROBOARM_COPPELIA_ENGINE": "ODE"}
+        # The runbook's documented form (lower-case) and a mixed-case spelling
+        # both reach the backend as the canonical name.
+        env = {COPPELIA_HOST_ENV: "127.0.0.2", COPPELIA_PORT_ENV: "24000", "ROBOARM_COPPELIA_ENGINE": "Bullet"}
         with simulator_env(**env), patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}):
             sim_factory_for("coppeliasim")(_SCENE)
-        self.assertEqual(record, [{"scene": _SCENE, "gui": False, "host": "127.0.0.2", "port": 24000, "engine": "ODE"}])
+        env["ROBOARM_COPPELIA_ENGINE"] = "mujoco"
+        with simulator_env(**env), patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}):
+            sim_factory_for("coppeliasim")(_SCENE)
+        self.assertEqual([entry["engine"] for entry in record], ["bullet", "mujoco"])
 
     def test_optional_backend_is_imported_only_when_selected(self):
         # ``None`` in sys.modules makes ``import roboarm.coppelia_sim`` raise
@@ -218,18 +229,42 @@ class SimFactoryTests(unittest.TestCase):
             "sim_backend": "pybullet", "simulator_version": _PYBULLET_VERSION,
             "physics_engine": "Bullet", "remote_api_version": _CLIENT_VERSION,
         })
-        with simulator_env():
+        # The configured engine, lower-case as the backend reports it; the
+        # application version is None because no backend declares it yet.
+        with simulator_env(**{"ROBOARM_COPPELIA_ENGINE": "Bullet"}):
             self.assertEqual(simulator_metadata("coppeliasim"), {
                 "sim_backend": "coppeliasim", "simulator_version": None,
-                "physics_engine": "MuJoCo", "remote_api_version": _CLIENT_VERSION,
+                "physics_engine": "bullet", "remote_api_version": _CLIENT_VERSION,
             })
         self.assertEqual(tuple(simulator_metadata("pybullet")), backends.SIMULATOR_METADATA_KEYS)
+
+    def test_engine_the_backend_does_not_implement_is_rejected_before_any_artifact(self):
+        # ODE and Newton are named in ADR 0001 but the backend implements only
+        # MuJoCo and Bullet: the settings reject them up front (the error names
+        # the variable), so no run directory, manifest or episode is created.
+        for engine in ("ode", "ODE", "newton", "vortex"):
+            with self.subTest(engine=engine), simulator_env(**{"ROBOARM_COPPELIA_ENGINE": engine}):
+                with self.assertRaisesRegex(ValueError, re.escape(
+                        f"ROBOARM_COPPELIA_ENGINE must be one of {settings.COPPELIA_ENGINES}, got '{engine}'")):
+                    simulator_metadata("coppeliasim")
+                with patch("roboarm.evaluation.evaluate_scenario") as episode:
+                    with self.assertRaises(ValueError):
+                        evaluate_matrix(("two_object_sort",), (0,), sim_backend="coppeliasim")
+                episode.assert_not_called()
+                with tempfile.TemporaryDirectory() as tempdir:
+                    with self.assertRaises(ValueError):
+                        benchmark_live.run_live_matrix(
+                            models=("vision",), scenarios=("two_object_sort",), seeds=(4,),
+                            artifact_root=tempdir, task_factory=lambda scenario, seed: "pick blue",
+                            modality_by_model={"vision": "rgb+sensor_summary"},
+                            episode_runner=lambda **kw: {"success": True}, sim_backend="coppeliasim")
+                    self.assertEqual(list(Path(tempdir).iterdir()), [])
 
     def test_label_comes_from_the_simulator_with_pybullet_defaults(self):
         self.assertEqual(harness._simulator_label(SimpleNamespace()), "pybullet/Bullet")
         self.assertEqual(harness._simulator_label(Mock()), "pybullet/Bullet")
         self.assertEqual(harness._simulator_label(
-            SimpleNamespace(backend="coppeliasim", physics_engine="MuJoCo")), "coppeliasim/MuJoCo")
+            SimpleNamespace(backend="coppeliasim", physics_engine="mujoco")), "coppeliasim/mujoco")
 
 
 class HarnessWiringTests(unittest.TestCase):
@@ -275,17 +310,47 @@ class HarnessWiringTests(unittest.TestCase):
             result = harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
             manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
         self.assertIs(result, _VERIFIED)
-        self.assertEqual(record, [{"scene": _SCENE, "gui": False, "host": "127.0.0.1", "port": 23000, "engine": "Bullet"}])
+        self.assertEqual(record, [{"scene": _SCENE, "gui": False, "host": "127.0.0.1", "port": 23000, "engine": "bullet"}])
         built[0].close.assert_called_once()
-        # Completed from the constructed simulator: engine from the backend,
-        # app version only it can know, backend name as resolved.
+        # Completed from the constructed simulator: the engine it reports (the
+        # same lower-case name it was given) and the app version only it can
+        # know (the stub declares one; the real backend does not yet).
         self.assertEqual((manifest["sim_backend"], manifest["physics_engine"], manifest["simulator_version"]),
-                         ("coppeliasim", "Bullet", "4.10.0-rev0"))
-        self.assertIn("Simulation: coppeliasim/Bullet DIRECT", episode.stdout.getvalue())
+                         ("coppeliasim", "bullet", "4.10.0-rev0"))
+        self.assertIn("Simulation: coppeliasim/bullet DIRECT", episode.stdout.getvalue())
+
+    def test_construction_failure_records_the_configured_engine(self):
+        # The logger predates the simulator, so a construction failure still
+        # produces a terminal_error summary; its manifest must already name the
+        # engine the backend was configured to request (not None).
+        record = []
+        stub = coppelia_stub_module(record, sim_for=lambda scene, engine: harness_fake_sim())
+
+        def failing(scene, **kwargs):
+            record.append(kwargs)
+            raise ConnectionError("app not reachable")
+
+        stub.CoppeliaTableSim.from_scenario = failing
+        with simulator_env(**{SIM_BACKEND_ENV: "coppeliasim", "ROBOARM_COPPELIA_ENGINE": "MuJoCo"}), \
+                patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}), \
+                patch.object(harness, "choose_actions") as model, \
+                tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with self.assertRaises(ConnectionError):
+                harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+            manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+            summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+            markdown = (directory / "summary.md").read_text(encoding="utf-8")
+        self.assertEqual(record, [{"gui": False, "host": "127.0.0.1", "port": 23000, "engine": "mujoco"}])
+        model.assert_not_called()
+        self.assertEqual((summary["outcome_kind"], summary["error_type"]), ("terminal_error", "ConnectionError"))
+        self.assertEqual((manifest["sim_backend"], manifest["physics_engine"], manifest["simulator_version"]),
+                         ("coppeliasim", "mujoco", None))
+        self.assertIn("engine=mujoco", markdown)
 
     def test_custom_factory_wins_and_its_reported_backend_corrects_the_manifest(self):
         sim = harness_fake_sim()
-        sim.backend, sim.physics_engine, sim.simulator_version = "coppeliasim", "MuJoCo", "4.10.0-rev0"
+        sim.backend, sim.physics_engine, sim.simulator_version = "coppeliasim", "mujoco", "4.10.0-rev0"
         with tempfile.TemporaryDirectory() as tempdir, done_episode(sim) as episode, \
                 manifest_writes(Path(tempdir)) as manifests:
             directory = Path(tempdir) / "run"
@@ -294,9 +359,38 @@ class HarnessWiringTests(unittest.TestCase):
             on_disk = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
         # Pre-construction guess (PyBullet) is rewritten once from the simulator.
         self.assertEqual((on_disk["sim_backend"], on_disk["physics_engine"], on_disk["simulator_version"]),
-                         ("coppeliasim", "MuJoCo", "4.10.0-rev0"))
+                         ("coppeliasim", "mujoco", "4.10.0-rev0"))
         self.assertEqual([path.name for path in manifests], ["manifest.json"] * 2)
-        self.assertIn("Simulation: coppeliasim/MuJoCo DIRECT", episode.stdout.getvalue())
+        self.assertIn("Simulation: coppeliasim/mujoco DIRECT", episode.stdout.getvalue())
+
+    def test_custom_factory_does_not_resolve_the_environment_backend(self):
+        # An explicit factory owns construction, so a stray ROBOARM_SIM_BACKEND
+        # (here an invalid one, which would raise if consulted) must not break
+        # the run; the manifest's pre-construction guess is the PyBullet default
+        # until the simulator reports its own backend.
+        sim = harness_fake_sim()
+        factory = lambda scene, *, gui=False: sim
+        with simulator_env(**{SIM_BACKEND_ENV: "vortex"}), patch.object(
+                harness, "resolve_sim_backend", wraps=harness.resolve_sim_backend) as resolve, \
+                done_episode(sim), tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            result = harness.run_episode("pick blue", max_turns=1, artifact_dir=directory, sim_factory=factory)
+            manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+            # An explicit name is still resolved (and validated) and seeds the guess.
+            harness.run_episode("pick blue", max_turns=1, artifact_dir=Path(tempdir) / "named",
+                                sim_factory=factory, sim_backend="coppeliasim")
+            named = json.loads((Path(tempdir) / "named" / "manifest.json").read_text(encoding="utf-8"))
+            with self.assertRaisesRegex(ValueError, "unknown simulator backend 'vortex'"):
+                harness.run_episode("pick blue", max_turns=1, artifact_dir=Path(tempdir) / "never",
+                                    sim_factory=factory, sim_backend="vortex")
+            self.assertFalse((Path(tempdir) / "never").exists())
+        self.assertIs(result, _VERIFIED)
+        # The environment is only read for ``None``: the custom-factory run
+        # never passed it, so the stray value was never consulted; the two
+        # explicit names were resolved (the invalid one then rejected).
+        self.assertEqual(resolve.call_args_list, [call("coppeliasim"), call("vortex")])
+        self.assertEqual((manifest["sim_backend"], manifest["physics_engine"]), ("pybullet", "Bullet"))
+        self.assertEqual((named["sim_backend"], named["physics_engine"]), ("coppeliasim", "mujoco"))
 
     def test_pybullet_default_path_writes_the_manifest_once(self):
         sim = harness_fake_sim()
@@ -372,11 +466,11 @@ class ScriptedEvaluatorWiringTests(unittest.TestCase):
             outcomes = run_catalog(max_tasks=1, sim_backend="coppeliasim")
             report = evaluate_matrix(("two_object_sort",), (0,), sim_backend="coppeliasim")
         self.assertEqual([entry["port"] for entry in record], [24500] * 3)
-        self.assertEqual([entry["engine"] for entry in record], ["MuJoCo"] * 3)
+        self.assertEqual([entry["engine"] for entry in record], ["mujoco"] * 3)
         self.assertTrue(outcome.success, outcome.detail)
         self.assertEqual(len(outcomes), 1)
         self.assertEqual(report.environment["sim_backend"], "coppeliasim")
-        self.assertEqual(report.environment["physics_engine"], "MuJoCo")
+        self.assertEqual(report.environment["physics_engine"], "mujoco")
 
     def test_explicit_sim_factory_wins_over_sim_backend(self):
         record = []
@@ -413,6 +507,23 @@ class ScriptedEvaluatorWiringTests(unittest.TestCase):
         first.environment["sim_backend"] = "pybullet"
         self.assertEqual(second.environment, {})
 
+    def test_report_stays_hashable_and_compares_its_environment(self):
+        # ``environment`` is a dict, so it is excluded from the hash of the
+        # frozen report (hash=False) instead of making the report unhashable;
+        # equality still includes it, and equal reports hash equal.
+        fields = dict(scenarios=("two_object_sort",), seeds=(0,), episodes=(), tasks=(),
+                      episode_count=0, success_count=0, failure_count=0, success_rate=0.0)
+        plain = EvaluationReport(**fields)
+        with_environment = EvaluationReport(**fields, environment={"sim_backend": "pybullet"})
+        other = EvaluationReport(**fields, environment={"sim_backend": "coppeliasim"})
+        self.assertEqual(hash(plain), hash(EvaluationReport(**fields)))
+        self.assertEqual(plain, EvaluationReport(**fields))
+        self.assertNotEqual(plain, with_environment)
+        self.assertNotEqual(with_environment, other)
+        self.assertEqual(hash(with_environment), hash(EvaluationReport(**fields, environment={"sim_backend": "pybullet"})))
+        # Usable as a set member / dict key (the pre-existing frozen semantics).
+        self.assertEqual(len({plain, EvaluationReport(**fields), with_environment, other}), 3)
+
     def test_unknown_backend_is_rejected_before_any_episode_runs(self):
         with patch("benchmarks.evaluation.evaluate_scenario") as episode:
             with self.assertRaisesRegex(ValueError, "unknown simulator backend 'vortex'"):
@@ -434,6 +545,7 @@ class LiveMatrixWiringTests(unittest.TestCase):
             manifest = json.loads((Path(report.episodes[0].artifact_dir) / "manifest.json").read_text())
         self.assertEqual(run.call_args.kwargs["sim_backend"], "pybullet")
         self.assertEqual((manifest["sim_backend"], manifest["physics_engine"]), ("pybullet", "Bullet"))
+        self.assertEqual(manifest["simulator_version"], _PYBULLET_VERSION)
         self.assertIn("remote_api_version", manifest)
         self.assertEqual(manifest["versions"]["python"], __import__("platform").python_version())
 
@@ -448,7 +560,9 @@ class LiveMatrixWiringTests(unittest.TestCase):
             report = self._matrix(tempdir, episode_runner=runner, sim_backend="coppeliasim")
             manifest = json.loads((Path(report.episodes[0].artifact_dir) / "manifest.json").read_text())
         self.assertEqual([call["sim_backend"] for call in calls], ["coppeliasim"])
-        self.assertEqual((manifest["sim_backend"], manifest["physics_engine"]), ("coppeliasim", "Bullet"))
+        # All four simulator keys; the app version is None until a backend reports it.
+        self.assertEqual([manifest[key] for key in backends.SIMULATOR_METADATA_KEYS],
+                         ["coppeliasim", None, "bullet", _CLIENT_VERSION])
 
     def test_unknown_backend_is_rejected_before_any_artifact_is_written(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -493,7 +607,12 @@ class CliWiringTests(unittest.TestCase):
 
 class RunLoggerSimulatorMetadataTests(unittest.TestCase):
     def _logger(self, tempdir, name="run", **kwargs):
-        return create_run_logger(Path(tempdir) / name, task="pick blue", model_id="patched-model", **kwargs)
+        return self._track(create_run_logger(Path(tempdir) / name, task="pick blue", model_id="patched-model", **kwargs))
+
+    def _track(self, logger):
+        # Every logger opens events.jsonl; close it so no ResourceWarning leaks.
+        self.addCleanup(logger.close)
+        return logger
 
     def test_manifest_defaults_for_pybullet(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -504,35 +623,59 @@ class RunLoggerSimulatorMetadataTests(unittest.TestCase):
         self.assertIn("remote_api_version", manifest)
 
     def test_manifest_defaults_for_another_backend_and_caller_keys_win(self):
-        with tempfile.TemporaryDirectory() as tempdir:
+        with tempfile.TemporaryDirectory() as tempdir, simulator_env():
+            # Default engine; the app version is None until a backend reports it.
             unknown = self._logger(tempdir, "unknown", sim_backend="coppeliasim").manifest
-            supplied = RunLogger(Path(tempdir) / "supplied", {
+        with tempfile.TemporaryDirectory() as tempdir, simulator_env(**{"ROBOARM_COPPELIA_ENGINE": "Bullet"}):
+            configured = self._logger(tempdir, "configured", sim_backend="coppeliasim").manifest
+        with tempfile.TemporaryDirectory() as tempdir:
+            supplied = self._track(RunLogger(Path(tempdir) / "supplied", {
                 "task": "pick blue", "sim_backend": "coppeliasim", "simulator_version": "4.10.0-rev0",
-                "physics_engine": "Bullet", "remote_api_version": "2.0.4",
-            }).manifest
-            bare = RunLogger(Path(tempdir) / "bare", {"task": "pick blue"}).manifest
+                "physics_engine": "bullet", "remote_api_version": "2.0.4",
+            })).manifest
+            bare = self._track(RunLogger(Path(tempdir) / "bare", {"task": "pick blue"})).manifest
+            unrecognised = self._track(RunLogger(Path(tempdir) / "unrecognised", {"task": "pick blue", "sim_backend": "vortex"})).manifest
         self.assertEqual((unknown["sim_backend"], unknown["simulator_version"], unknown["physics_engine"]),
-                         ("coppeliasim", None, None))
+                         ("coppeliasim", None, "mujoco"))
+        self.assertEqual((configured["simulator_version"], configured["physics_engine"]), (None, "bullet"))
         self.assertEqual((supplied["simulator_version"], supplied["physics_engine"], supplied["remote_api_version"]),
-                         ("4.10.0-rev0", "Bullet", "2.0.4"))
+                         ("4.10.0-rev0", "bullet", "2.0.4"))
         self.assertEqual(bare["sim_backend"], "pybullet")
+        # A name outside SIM_BACKENDS records None for both instead of failing.
+        self.assertEqual((unrecognised["sim_backend"], unrecognised["simulator_version"], unrecognised["physics_engine"]),
+                         ("vortex", None, None))
 
     def test_record_simulator_completes_the_manifest_and_summary(self):
         with tempfile.TemporaryDirectory() as tempdir, manifest_writes(Path(tempdir)) as manifests:
             logger = self._logger(tempdir, sim_backend="coppeliasim")
+            # The simulator's own word wins over the configured engine, and a
+            # declared version completes the None the logger started with.
             updates = logger.record_simulator(SimpleNamespace(
-                backend="coppeliasim", physics_engine="MuJoCo", simulator_version="4.10.0-rev0", close=Mock()))
+                backend="coppeliasim", physics_engine="bullet", simulator_version="4.10.0-rev0", close=Mock()))
             summary = logger.finish(success=True, outcome_kind="verified_success")
             on_disk = json.loads((Path(tempdir) / "run" / "manifest.json").read_text())
             markdown = (Path(tempdir) / "run" / "summary.md").read_text()
-        # ``sim_backend`` was already right at creation; only the two keys the
-        # backend alone knows are completed.
-        self.assertEqual(updates, {"physics_engine": "MuJoCo", "simulator_version": "4.10.0-rev0"})
+        self.assertEqual(updates, {"physics_engine": "bullet", "simulator_version": "4.10.0-rev0"})
         self.assertEqual(on_disk, logger.manifest)
         self.assertEqual([path.name for path in manifests], ["manifest.json"] * 2)
         for key in backends.SIMULATOR_METADATA_KEYS:
             self.assertEqual(summary[key], logger.manifest[key])
-        self.assertIn("- Simulator: `coppeliasim` version=4.10.0-rev0 engine=MuJoCo", markdown)
+        self.assertIn("- Simulator: `coppeliasim` version=4.10.0-rev0 engine=bullet", markdown)
+
+    def test_record_simulator_keeps_none_when_the_backend_declares_no_version(self):
+        # The real backend declares backend/physics_engine only: the manifest
+        # keeps the configured engine and an honest None version (no rewrite).
+        with tempfile.TemporaryDirectory() as tempdir, manifest_writes(Path(tempdir)) as manifests, \
+                simulator_env(**{"ROBOARM_COPPELIA_ENGINE": "Bullet"}):
+            logger = self._logger(tempdir, sim_backend="coppeliasim")
+            updates = logger.record_simulator(SimpleNamespace(backend="coppeliasim", physics_engine="bullet"))
+            summary = logger.finish(success=True, outcome_kind="verified_success")
+            markdown = (Path(tempdir) / "run" / "summary.md").read_text()
+        self.assertEqual(updates, {})
+        self.assertEqual((summary["sim_backend"], summary["simulator_version"], summary["physics_engine"]),
+                         ("coppeliasim", None, "bullet"))
+        self.assertEqual([path.name for path in manifests], ["manifest.json"])
+        self.assertIn("- Simulator: `coppeliasim` version=None engine=bullet", markdown)
 
     def test_record_simulator_ignores_mock_and_pybullet_sims_and_writes_once(self):
         with tempfile.TemporaryDirectory() as tempdir, manifest_writes(Path(tempdir)) as manifests:

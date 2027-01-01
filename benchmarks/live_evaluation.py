@@ -400,8 +400,10 @@ def run_live_matrix(
     ``sim_backend`` selects the simulator (``None``: the
     ``ROBOARM_SIM_BACKEND`` setting, PyBullet by default); every runner
     receives the resolved name, the default runner forwards it to
-    ``roboarm.harness.run_episode``, and each episode manifest records it
-    with the engine and remote API client version. An unknown backend is
+    ``roboarm.harness.run_episode``, and each episode manifest records the
+    static simulator keys: the backend, the engine and the remote API client
+    version, plus ``simulator_version`` (the PyBullet package version;
+    ``None`` for a backend that does not report one). An unknown backend is
     rejected before any artifact is written.
 
     Termination classification prefers structured ``outcome_kind`` signals
@@ -521,6 +523,7 @@ def run_live_matrix(
                         "git_revision": _git_revision(),
                         "versions": python_packages,
                         "sim_backend": backend,
+                        "simulator_version": simulator["simulator_version"],
                         "physics_engine": simulator["physics_engine"],
                         "remote_api_version": simulator["remote_api_version"],
                     }

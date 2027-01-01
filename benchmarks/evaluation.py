@@ -47,8 +47,10 @@ class EvaluationReport:
     # simulator keys (``roboarm.backends.SIMULATOR_METADATA_KEYS``) plus the
     # python/numpy/pybullet the report was produced with, so a JSON report
     # carries the baseline it belongs to. Additive; reports built by hand
-    # default to an empty mapping.
-    environment: dict[str, Any] = field(default_factory=dict)
+    # default to an empty mapping. The mapping is compared but excluded from
+    # the hash (``hash=False``), keeping the frozen report hashable as before
+    # the field was added; equal reports therefore hash equal.
+    environment: dict[str, Any] = field(default_factory=dict, hash=False)
 
 
 def environment_metadata(backend: str) -> dict[str, Any]:
@@ -83,8 +85,10 @@ def evaluate_matrix(scenarios: Iterable[str], seeds: Iterable[int], *,
     ``sim_factory`` and ``sim_backend`` are forwarded to every
     :func:`evaluate_scenario` call; both ``None`` (the default) keeps the
     default PyBullet simulator. ``environment`` records the resolved
-    backend's version metadata (an unknown backend is rejected before any
-    episode runs).
+    backend's static version metadata before any episode runs (an unknown
+    backend is rejected first): for ``coppeliasim`` that is the configured
+    engine and the remote API client version, with ``simulator_version``
+    ``None`` because the backend does not report the application version.
     """
     scenario_list = _as_nonempty_tuple(scenarios, "scenarios")
     seed_list = _as_nonempty_tuple(seeds, "seeds")

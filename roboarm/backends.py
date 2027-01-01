@@ -77,11 +77,16 @@ def simulator_metadata(backend: str) -> dict[str, str | None]:
 
     ``pybullet`` is fully static: the installed ``pybullet`` package version
     and its Bullet engine.  ``coppeliasim`` records the engine the factory
-    will request (``ROBOARM_COPPELIA_ENGINE``); the application version is
-    known only to a connected backend, so it is ``None`` here and a harness
-    run completes it from the constructed simulator
-    (``RunLogger.record_simulator``).  ``remote_api_version`` is the
+    will request (``ROBOARM_COPPELIA_ENGINE``, lower-case, the same string
+    the backend reports back as ``physics_engine``).  Its
+    ``simulator_version`` is ``None``: the application version is known only
+    to a connected backend, and the backend does not declare it yet.  A
+    harness run records it only if a constructed simulator exposes a
+    non-empty ``simulator_version`` string (``RunLogger.record_simulator``);
+    the scripted report keeps ``None``.  ``remote_api_version`` is the
     installed ``coppeliasim-zmqremoteapi-client`` (``None`` when absent).
+    Raises ``ValueError`` for an unknown backend name or an engine the
+    backend does not implement.
     """
     _check_backend(backend)
     if backend == "pybullet":
@@ -105,7 +110,8 @@ def sim_factory_for(backend: str, settings: CoppeliaSettings | None = None) -> C
     and its client are never imported unless this backend is selected --
     and resolves the connection settings once, here; the returned factory
     calls ``CoppeliaTableSim.from_scenario(scene, gui=gui, host=..., port=...,
-    engine=...)``.  ``settings`` overrides the ``ROBOARM_COPPELIA_*``
+    engine=...)`` with the lower-case engine name (``settings.COPPELIA_ENGINES``).
+    ``settings`` overrides the ``ROBOARM_COPPELIA_*``
     environment for callers that already hold a :class:`CoppeliaSettings`.
     Any other name raises ``ValueError``.
     """
