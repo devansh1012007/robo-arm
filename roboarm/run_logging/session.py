@@ -229,6 +229,18 @@ class RunLogger:
         manifest = dict(manifest)
         manifest.setdefault("python_version", platform.python_version())
         manifest.setdefault("pybullet_version", _package_version("pybullet"))
+        # The simulator dimension every report records (design spec section
+        # 7.14). ``pybullet_version`` above is the package the harness runs
+        # on regardless of backend; ``simulator_version``/``physics_engine``
+        # describe the selected ``sim_backend``. PyBullet is static (the
+        # installed package, Bullet); another backend is unknown (``None``)
+        # until its simulator is constructed, when ``record_simulator``
+        # completes these keys. A caller-supplied manifest key always wins.
+        manifest.setdefault("sim_backend", "pybullet")
+        pybullet_backend = manifest["sim_backend"] == "pybullet"
+        manifest.setdefault("simulator_version", manifest["pybullet_version"] if pybullet_backend else None)
+        manifest.setdefault("physics_engine", "Bullet" if pybullet_backend else None)
+        manifest.setdefault("remote_api_version", _package_version(settings.COPPELIA_CLIENT_PACKAGE))
         # Writer-owned schema stamp (force-assigned, not setdefault): a
         # stale caller-supplied value must not mislabel a new artifact.
         # Absent from manifests written before versioning existed; there
@@ -614,6 +626,34 @@ class RunLogger:
             refs = {**refs, "event_error": f"{type(exc).__name__}: {exc}"}
         return refs
 
+    def record_simulator(self, simulator: Any) -> dict[str, Any]:
+        """Complete the manifest's simulator keys from the constructed backend.
+
+        The harness opens the logger before it builds the simulator (a
+        construction failure must still be recorded as ``terminal_error``),
+        so what the backend reports can only be read afterwards: a
+        ``backend``, ``simulator_version``, or ``physics_engine`` string
+        attribute on ``simulator`` replaces the pre-construction value --
+        the simulator's own word wins, which also corrects a manifest whose
+        ``sim_backend`` was only a guess. Missing or non-string attributes
+        (the PyBullet ``TableSim`` declares none; its static version and
+        engine stand) change nothing, and ``manifest.json`` is rewritten
+        only when a value changed -- the PyBullet default path still writes
+        it exactly once. Returns the applied ``{key: value}`` updates.
+        """
+        # Manifest key -> the attribute a backend declares (``sim_backend``
+        # is the manifest's name for the simulator's ``backend``).
+        updates = {}
+        for key, attribute in (("sim_backend", "backend"), ("simulator_version", "simulator_version"),
+                               ("physics_engine", "physics_engine")):
+            value = getattr(simulator, attribute, None)
+            if isinstance(value, str) and value and value != self.manifest.get(key):
+                updates[key] = value
+        if updates:
+            self.manifest = sanitize({**self.manifest, **updates})
+            _write_json(self.directory / "manifest.json", self.manifest)
+        return updates
+
     def log_rejection(self, turn: int, action: Any, reason: str, *,
                       feedback: str | None = None,
                       diagnostic: Mapping[str, Any] | None = None) -> None:
@@ -664,6 +704,10 @@ class RunLogger:
             "variation_cm": self.manifest.get("variation_cm"),
             "max_turns": self.manifest.get("max_turns"),
             "gui": self.manifest.get("gui"),
+            "sim_backend": self.manifest.get("sim_backend"),
+            "simulator_version": self.manifest.get("simulator_version"),
+            "physics_engine": self.manifest.get("physics_engine"),
+            "remote_api_version": self.manifest.get("remote_api_version"),
             "git_revision": self.manifest.get("git_revision"),
             "started_at_utc": self.manifest.get("started_at_utc"),
             "ended_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -780,6 +824,8 @@ class RunLogger:
             f"input={summary.get('input_modality')} structured_output={summary.get('structured_output')}",
             f"- Scenario: {summary.get('scenario')} seed={summary.get('seed')} "
             f"variation_cm={summary.get('variation_cm')} max_turns={summary.get('max_turns')} gui={summary.get('gui')}",
+            f"- Simulator: `{summary.get('sim_backend')}` version={summary.get('simulator_version')} "
+            f"engine={summary.get('physics_engine')} remote_api_client={summary.get('remote_api_version')}",
             f"- Git revision: {summary.get('git_revision')}",
             f"- Started: {summary.get('started_at_utc')}  Ended: {summary.get('ended_at_utc')}",
             "",
@@ -898,6 +944,9 @@ class NullRunLogger:
     def record_action_image(self, turn, batch_index, frame):
         return {}
 
+    def record_simulator(self, simulator):
+        return {}
+
     def close(self):
         return None
 
@@ -911,12 +960,15 @@ def create_run_logger(directory: str | Path, *, task: str, model_id: str,
                       seed: int = 0, variation_cm: float = 0.0, max_turns: int = 24,
                       gui: bool = False, prompt_version: str | None = None,
                       target_id: str | None = None,
-                      goal_xy_cm: Any = None) -> RunLogger:
+                      goal_xy_cm: Any = None, sim_backend: str = "pybullet") -> RunLogger:
     """Build a logger with the standard sanitized settings manifest.
 
     Raises ``FileExistsError`` if ``directory`` is non-empty (see module
     docstring); callers that treat logging as optional should catch and
-    fall back to ``NULL_LOGGER``.
+    fall back to ``NULL_LOGGER``.  ``sim_backend`` names the backend the
+    caller is about to construct; the manifest's simulator keys default
+    from it (see ``RunLogger``), and ``record_simulator`` completes them
+    once the simulator exists.
     """
     if model_id == settings.MODEL:
         modal = sorted(settings.MODEL_INPUT_MODALITIES)
@@ -938,6 +990,7 @@ def create_run_logger(directory: str | Path, *, task: str, model_id: str,
         "variation_cm": variation_cm,
         "max_turns": max_turns,
         "gui": bool(gui),
+        "sim_backend": sim_backend,
         "target_id": target_id,
         "goal_xy_cm": list(goal_xy_cm) if goal_xy_cm is not None else None,
         "started_at_utc": datetime.now(timezone.utc).isoformat(),

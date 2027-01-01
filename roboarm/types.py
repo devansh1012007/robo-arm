@@ -31,11 +31,23 @@ class CameraInfo:
 
     def __post_init__(self) -> None:
         # Fail closed on a malformed map, mirroring ``perception``'s rejection
-        # of unknown schemes: each id names exactly one calibrated scene
-        # colour, so ``ObjectEstimate.color`` stays a ``Color`` under every
-        # scheme.  The default (empty) map always passes.
+        # of unknown schemes: each entry is an (instance id, colour) tuple
+        # pair with an int id (bool excluded) that names exactly one
+        # calibrated scene colour, so ``ObjectEstimate.color`` stays a
+        # ``Color`` under every scheme.  Malformed shapes raise a ValueError
+        # naming the entry (not the unpacking TypeError) and non-tuple
+        # entries are rejected up front because the frozen dataclass is
+        # hashable only while the map holds tuples.  The default (empty)
+        # map always passes.
         seen: set[int] = set()
-        for instance_id, name in self.instance_colors:
+        for index, entry in enumerate(self.instance_colors):
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise ValueError(
+                    f"instance_colors[{index}] must be an (instance id, colour) pair, got {entry!r}")
+            instance_id, name = entry
+            if isinstance(instance_id, bool) or not isinstance(instance_id, int):
+                raise ValueError(
+                    f"instance_colors[{index}] instance id must be an int, got {instance_id!r}")
             if instance_id in seen:
                 raise ValueError(f"instance_colors maps instance {instance_id!r} more than once")
             if name not in COLORS:

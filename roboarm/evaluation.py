@@ -4,15 +4,17 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .backends import default_sim_factory
+from .backends import resolve_sim_backend, sim_factory_for
 from .perception import perceive
 from .scenarios import evaluate_placement, make_scenario, scenario_names
-# Construction goes through ``backends.default_sim_factory`` (call-time
-# lookup), so the default simulator is no longer built through this name.  It
-# stays because the suite patches class attributes through it
+# Construction goes through ``roboarm.backends`` (``sim_factory_for`` resolves
+# the late-bound ``default_sim_factory`` for the PyBullet default), so the
+# default simulator is no longer built through this name.  It stays because
+# the suite patches class attributes through it
 # (``patch("roboarm.evaluation.TableSim.execute")``).  Replacing the whole
 # name (``patch("roboarm.evaluation.TableSim", FakeSim)``) redirects nothing
-# any more: pass ``sim_factory`` or patch ``TableSim.from_scenario`` instead.
+# any more: pass ``sim_factory``/``sim_backend`` or patch
+# ``TableSim.from_scenario`` instead.
 from .sim import TableSim
 from .types import Action, ActionResult, grasp_z_for_height
 
@@ -63,7 +65,8 @@ class ActionEvent:
 
 
 def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gui: bool = False,
-                      max_actions: int = 6, sim_factory: Callable | None = None) -> TaskOutcome:
+                      max_actions: int = 6, sim_factory: Callable | None = None,
+                      sim_backend: str | None = None) -> TaskOutcome:
     """Run one deterministic scripted pick/place episode without model inference.
 
     ``sim_factory(scene, gui=gui)`` builds the simulator and must expose the
@@ -74,11 +77,18 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
     ``_grasp_constraint``, and the ``p`` step/pose/velocity/AABB queries.
     ``None`` keeps the default PyBullet ``TableSim``, which is resolved at
     call time so class-level patches keep intercepting it.
+
+    ``sim_backend`` names a backend from ``roboarm.settings.SIM_BACKENDS``
+    (``None``: the ``ROBOARM_SIM_BACKEND`` setting, default PyBullet) and
+    selects its factory through :func:`roboarm.backends.sim_factory_for`
+    when no ``sim_factory`` is given; an explicit ``sim_factory`` wins.
     """
     if max_actions < 1:
         raise ValueError("max_actions must be positive")
     scene = make_scenario(name, seed, variation_cm)
-    sim = (default_sim_factory if sim_factory is None else sim_factory)(scene, gui=gui)
+    if sim_factory is None:
+        sim_factory = sim_factory_for(resolve_sim_backend(sim_backend))
+    sim = sim_factory(scene, gui=gui)
     try:
         target = next(obj for obj in sim.objects if obj.object_id == scene.target_id)
         obs = perceive(sim.capture())
@@ -130,16 +140,18 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
 
 
 def run_catalog(*, seed: int = 0, variation_cm: float = 0.0, max_tasks: int | None = None,
-                sim_factory: Callable | None = None) -> tuple[TaskOutcome, ...]:
+                sim_factory: Callable | None = None, sim_backend: str | None = None) -> tuple[TaskOutcome, ...]:
     """Cycle a bounded prefix of the catalog and return per-task outcomes.
 
-    ``sim_factory`` is forwarded to every :func:`evaluate_scenario` call;
-    ``None`` keeps the default PyBullet simulator.
+    ``sim_factory`` and ``sim_backend`` are forwarded to every
+    :func:`evaluate_scenario` call; both ``None`` keeps the default PyBullet
+    simulator.
     """
     names = scenario_names()
     if max_tasks is not None:
         if max_tasks < 1:
             raise ValueError("max_tasks must be positive")
         names = names[:max_tasks]
-    return tuple(evaluate_scenario(name, seed=seed, variation_cm=variation_cm, sim_factory=sim_factory)
+    return tuple(evaluate_scenario(name, seed=seed, variation_cm=variation_cm,
+                                   sim_factory=sim_factory, sim_backend=sim_backend)
                  for name in names)
