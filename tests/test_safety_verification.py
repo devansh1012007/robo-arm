@@ -6,7 +6,11 @@ from types import SimpleNamespace
 from roboarm.constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from roboarm.sim import TableSim
 from roboarm.types import Action
-from roboarm.verification import STRICT_PLACEMENT_TOLERANCE_CM, verify_placement
+from roboarm.verification import (
+    PLACEMENT_SETTLE_STEPS,
+    STRICT_PLACEMENT_TOLERANCE_CM,
+    verify_placement,
+)
 
 
 class SafetyVerificationTests(unittest.TestCase):
@@ -151,6 +155,41 @@ class SafetyVerificationTests(unittest.TestCase):
         airborne = verify_placement(stub_sim(12.5), "stub-cube", (30, 30), settle_steps=0)
         self.assertFalse(airborne.on_table)
         self.assertFalse(airborne.success)
+
+    def test_stub_sim_without_step_or_getaabb_settles_through_its_own_physics(self):
+        # A stub exposing neither ``_step`` nor ``getAABB``: the settle loop
+        # still advances the stub's physics directly (every step addressed to
+        # the stub's client, PLACEMENT_SETTLE_STEPS times by default), and
+        # the on-table check then takes the centre-z fallback. Deleting the
+        # loop body, or stepping the wrong client, fails here.
+        steps = []
+
+        class StubPhysics:
+            def stepSimulation(self, physicsClientId=None):
+                steps.append(physicsClientId)
+
+            def getBasePositionAndOrientation(self, body_id, physicsClientId=None):
+                return (WORKSPACE_ORIGIN_M[0] + 0.30, WORKSPACE_ORIGIN_M[1] + 0.30,
+                        TABLE_Z_M + 0.025), (0, 0, 0, 1)
+
+            def getBaseVelocity(self, body_id, physicsClientId=None):
+                return (0, 0, 0), (0, 0, 0)
+
+        stub = SimpleNamespace(
+            objects=[SimpleNamespace(object_id="stub-cube", body_id=1, height_cm=5.0)],
+            p=StubPhysics(), client="stub-client", table_z=TABLE_Z_M, held=None, _grasp_constraint=None,
+        )
+        self.assertNotIn("_step", vars(stub))
+
+        settled = verify_placement(stub, "stub-cube", (30, 30))
+
+        self.assertEqual(steps, ["stub-client"] * PLACEMENT_SETTLE_STEPS)
+        self.assertTrue(settled.on_table)
+        self.assertTrue(settled.stationary)
+        self.assertTrue(settled.success, settled.detail)
+        steps.clear()
+        verify_placement(stub, "stub-cube", (30, 30), settle_steps=0)
+        self.assertEqual(steps, [])
 
     def test_move_result_reports_measured_end_effector_error(self):
         result = self.sim.execute(Action("move", 35, 16, 15))

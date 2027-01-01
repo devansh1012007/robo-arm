@@ -5,17 +5,22 @@ claim compatibility with the upstream LIBERO, CALVIN, or ManiSkill suites.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import argparse
 from dataclasses import asdict
 import json
 import math
+import platform
 from pathlib import Path
 from collections.abc import Callable, Iterable
 from typing import Any
 
+import numpy as np
+
+from roboarm.backends import package_version, resolve_sim_backend, simulator_metadata
 from roboarm.evaluation import TaskOutcome, evaluate_scenario
 from roboarm.scenarios import scenario_names
+from roboarm.settings import SIM_BACKENDS, SIM_BACKEND_DEFAULT, SIM_BACKEND_ENV
 
 
 @dataclass(frozen=True)
@@ -38,6 +43,24 @@ class EvaluationReport:
     success_count: int
     failure_count: int
     success_rate: float
+    # Version dimension of the measurement (design spec section 7.14): the
+    # simulator keys (``roboarm.backends.SIMULATOR_METADATA_KEYS``) plus the
+    # python/numpy/pybullet the report was produced with, so a JSON report
+    # carries the baseline it belongs to. Additive; reports built by hand
+    # default to an empty mapping. The mapping is compared but excluded from
+    # the hash (``hash=False``), keeping the frozen report hashable as before
+    # the field was added; equal reports therefore hash equal.
+    environment: dict[str, Any] = field(default_factory=dict, hash=False)
+
+
+def environment_metadata(backend: str) -> dict[str, Any]:
+    """``EvaluationReport.environment`` for ``backend`` (validates the name)."""
+    return {
+        **simulator_metadata(backend),
+        "python": platform.python_version(),
+        "numpy": np.__version__,
+        "pybullet": package_version("pybullet"),
+    }
 
 
 def _as_nonempty_tuple(values: Iterable, label: str) -> tuple:
@@ -52,14 +75,20 @@ def _as_nonempty_tuple(values: Iterable, label: str) -> tuple:
 
 def evaluate_matrix(scenarios: Iterable[str], seeds: Iterable[int], *,
                     variation_cm: float = 0.0, max_actions: int = 6,
-                    sim_factory: Callable[..., Any] | None = None) -> EvaluationReport:
+                    sim_factory: Callable[..., Any] | None = None,
+                    sim_backend: str | None = None) -> EvaluationReport:
     """Run every scenario/seed pair and return per-task and overall rates.
 
     Episodes are ordered by the caller's scenario order, then seed order. A
     failed episode remains in ``episodes`` and in the denominator; there is no
     filtering for timeout, rejected action, or unreachable target.
-    ``sim_factory`` is forwarded to every :func:`evaluate_scenario` call;
-    ``None`` (the default) keeps the default PyBullet simulator.
+    ``sim_factory`` and ``sim_backend`` are forwarded to every
+    :func:`evaluate_scenario` call; both ``None`` (the default) keeps the
+    default PyBullet simulator. ``environment`` records the resolved
+    backend's static version metadata before any episode runs (an unknown
+    backend is rejected first): for ``coppeliasim`` that is the configured
+    engine and the remote API client version, with ``simulator_version``
+    ``None`` because the backend does not report the application version.
     """
     scenario_list = _as_nonempty_tuple(scenarios, "scenarios")
     seed_list = _as_nonempty_tuple(seeds, "seeds")
@@ -80,10 +109,11 @@ def evaluate_matrix(scenarios: Iterable[str], seeds: Iterable[int], *,
         raise ValueError("variation_cm must be between 0 and 6")
     if isinstance(max_actions, bool) or not isinstance(max_actions, int) or max_actions < 1:
         raise ValueError("max_actions must be a positive integer")
+    environment = environment_metadata(resolve_sim_backend(sim_backend))
 
     episodes = tuple(
         evaluate_scenario(name, seed=seed, variation_cm=variation_cm, max_actions=max_actions,
-                          sim_factory=sim_factory)
+                          sim_factory=sim_factory, sim_backend=sim_backend)
         for name in scenario_list
         for seed in seed_list
     )
@@ -106,6 +136,7 @@ def evaluate_matrix(scenarios: Iterable[str], seeds: Iterable[int], *,
         success_count=success_count,
         failure_count=episode_count - success_count,
         success_rate=success_count / episode_count,
+        environment=environment,
     )
 
 
@@ -119,14 +150,21 @@ def main() -> None:
     parser.add_argument("--max-actions", type=int, default=6)
     parser.add_argument("--json-output", type=Path,
                         help="write the full report and replayable action traces to this JSON file")
+    parser.add_argument("--sim-backend", choices=list(SIM_BACKENDS),
+                        help=f"simulator backend for every episode (default: {SIM_BACKEND_DEFAULT}, "
+                             f"or the {SIM_BACKEND_ENV} environment variable when set)")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
     selected = tuple(args.scenario) if args.scenario else scenario_names()
     seeds = tuple(range(args.seed_start, args.seed_start + args.repeats))
-    report = evaluate_matrix(selected, seeds, variation_cm=args.variation_cm, max_actions=args.max_actions)
+    report = evaluate_matrix(selected, seeds, variation_cm=args.variation_cm, max_actions=args.max_actions,
+                             sim_backend=args.sim_backend)
     if args.json_output is not None:
         args.json_output.write_text(json.dumps(asdict(report), indent=2) + "\n", encoding="utf-8")
+    environment = report.environment
+    print(f"simulator={environment.get('sim_backend')} engine={environment.get('physics_engine')} "
+          f"version={environment.get('simulator_version')}")
     for task in report.tasks:
         print(f"scenario={task.scenario} successes={task.success_count}/{task.episode_count} "
               f"failures={task.failure_count} success_rate={task.success_rate:.3f}")

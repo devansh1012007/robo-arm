@@ -245,10 +245,13 @@ ROBOARM_COPPELIA_ENGINE=mujoco .venv/bin/python -m benchmarks.evaluation --sim-b
 
 Each command prints successes over episodes per scenario and overall. Derive
 the Wilson 95% intervals from those counts; the scripted runner does not
-print them. Each JSON report must carry the backend and version fields once
-the wiring pull request lands (the scripted report at HEAD has none; the live
-manifest records Python, numpy and pybullet under `versions`; the field name
-is fixed by that pull request). Model runs on CoppeliaSim come after the
+print them. Each JSON report carries the backend and version fields under
+`environment` (landed with the wiring pull request): `sim_backend`,
+`simulator_version` (the installed pybullet version; `null` for CoppeliaSim
+until its backend reports the application version), `physics_engine` (lower
+case for CoppeliaSim: `mujoco` or `bullet`) and `remote_api_version`; the
+live manifest records the same four keys next to Python, numpy and pybullet
+under `versions`. Model runs on CoppeliaSim come after the
 scripted catalog and
 use `benchmarks.live_evaluation` with the same `--sim-backend` flag; they are
 reported separately with the model id and input modality.

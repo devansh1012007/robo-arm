@@ -437,6 +437,26 @@ class CameraInfoSchemeTests(unittest.TestCase):
             CameraInfo(2, 2, .01, 2., (), (), (0., 0., 1.), (0., 0., 0.), 60., 0., (0., 0.),
                        segmentation_scheme="coded_handle", instance_colors=((5, "purple"),))
 
+    def test_instance_colors_rejects_non_pair_entries_with_a_clear_error(self):
+        # A malformed entry is a ValueError naming the entry, never the
+        # unpacking TypeError/ValueError the bare loop used to raise.
+        pair_error = r"instance_colors\[0\] must be an \(instance id, colour\) pair"
+        for entry in ((5,), (5, "blue", "extra"), 5, "blue", [5, "blue"], None):
+            with self.subTest(entry=entry):
+                with self.assertRaisesRegex(ValueError, pair_error):
+                    replace(_camera(), instance_colors=(entry,))
+        with self.assertRaisesRegex(ValueError, r"instance_colors\[1\] must be an \(instance id, colour\) pair"):
+            replace(_camera(), instance_colors=((5, "blue"), (7,)))
+
+    def test_instance_colors_rejects_non_int_instance_ids(self):
+        for instance_id in (True, "5", 5.0, None):
+            with self.subTest(instance_id=instance_id):
+                with self.assertRaisesRegex(ValueError, "instance_colors\\[0\\] instance id must be an int"):
+                    replace(_camera(), instance_colors=((instance_id, "blue"),))
+        # Zero and negative handle-like ids are still ints; only the type is checked here.
+        self.assertEqual(replace(_camera(), instance_colors=((0, "blue"), (-1, "red"))).instance_colors,
+                         ((0, "blue"), (-1, "red")))
+
 
 class CloseApproachFusionTests(unittest.TestCase):
     def setUp(self):

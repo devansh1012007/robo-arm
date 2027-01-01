@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 
 import numpy as np
 
+from roboarm.backends import resolve_sim_backend, simulator_metadata
 from roboarm.run_logging.chat_history import (
     reasoning_format,
     reasoning_present,
@@ -38,6 +39,9 @@ from roboarm.settings import (
     MODEL_OUTPUT_PRICE,
     MODEL_STRUCTURED_OUTPUT,
     REQUIRE_IMAGE_INPUT,
+    SIM_BACKENDS,
+    SIM_BACKEND_DEFAULT,
+    SIM_BACKEND_ENV,
     model_request_policy,
 )
 
@@ -371,6 +375,7 @@ def run_live_matrix(
     endpoint: str = BASE_URL,
     model_ids_by_label: Mapping[str, str] | None = None,
     continue_after_error: bool = True,
+    sim_backend: str | None = None,
 ) -> LiveMatrixReport:
     """Run paired model/scenario/seed episodes and preserve every artifact.
 
@@ -378,7 +383,8 @@ def run_live_matrix(
 
         episode_runner(*, model_id, task, scenario, seed, variation_cm,
                        max_turns, include_image, structured_output, session_id,
-                       on_observation, on_request, on_action_result)
+                       on_observation, on_request, on_action_result,
+                       sim_backend)
 
     It returns a mapping/dataclass with ``success`` and optional outcome data.
     The same scenario, seed, variation, and task are passed to every model.
@@ -391,6 +397,14 @@ def run_live_matrix(
     ``sensor_summary_only``); unknown labels are always rejected and text
     labels are rejected when ``REQUIRE_IMAGE_INPUT``. ``include_image`` is
     derived by exact equality with the canonical image label.
+    ``sim_backend`` selects the simulator (``None``: the
+    ``ROBOARM_SIM_BACKEND`` setting, PyBullet by default); every runner
+    receives the resolved name, the default runner forwards it to
+    ``roboarm.harness.run_episode``, and each episode manifest records the
+    static simulator keys: the backend, the engine and the remote API client
+    version, plus ``simulator_version`` (the PyBullet package version;
+    ``None`` for a backend that does not report one). An unknown backend is
+    rejected before any artifact is written.
 
     Termination classification prefers structured ``outcome_kind`` signals
     over error-string fallback, in this precedence: an ``outcome_kind``
@@ -434,6 +448,8 @@ def run_live_matrix(
     model_ids = model_ids_by_label or {}
     if any(model in structured and not isinstance(structured[model], bool) for model in model_list):
         raise ValueError("structured_output_by_model values must be booleans")
+    backend = resolve_sim_backend(sim_backend)
+    simulator = simulator_metadata(backend)
 
     if episode_runner is None:
         def episode_runner(**kwargs):
@@ -447,6 +463,7 @@ def run_live_matrix(
                 session_id=kwargs["session_id"], on_request=kwargs["on_request"],
                 on_observation=kwargs["on_observation"],
                 on_action_result=kwargs["on_action_result"],
+                sim_backend=kwargs["sim_backend"],
             )
 
     root = Path(artifact_root)
@@ -505,6 +522,10 @@ def run_live_matrix(
                         "endpoint_host": urlparse(endpoint).hostname,
                         "git_revision": _git_revision(),
                         "versions": python_packages,
+                        "sim_backend": backend,
+                        "simulator_version": simulator["simulator_version"],
+                        "physics_engine": simulator["physics_engine"],
+                        "remote_api_version": simulator["remote_api_version"],
                     }
                     artifacts = EpisodeArtifacts(episode_dir, manifest)
                     outcome: Mapping[str, Any] = {}
@@ -526,6 +547,7 @@ def run_live_matrix(
                             on_observation=artifacts.record_observation,
                             on_request=artifacts.on_request,
                             on_action_result=artifacts.on_action_result,
+                            sim_backend=backend,
                         )
                         if isinstance(returned, Mapping):
                             outcome = returned
@@ -643,6 +665,9 @@ def main() -> None:
                              "explicit --model selections are unaffected (default: 3)")
     parser.add_argument("--yes", action="store_true",
                         help="acknowledge the printed estimate and run a default enrollment larger than --max-models")
+    parser.add_argument("--sim-backend", choices=list(SIM_BACKENDS),
+                        help=f"simulator backend for every episode (default: {SIM_BACKEND_DEFAULT}, "
+                             f"or the {SIM_BACKEND_ENV} environment variable when set)")
     args = parser.parse_args()
     if args.repeats < 1 or args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
         parser.error("repeats/max-turns must be positive and variation-cm must be in [0, 6]")
@@ -777,6 +802,7 @@ def main() -> None:
         model_ids_by_label=model_ids,
         variation_cm=args.variation_cm,
         max_turns=args.max_turns,
+        sim_backend=args.sim_backend,
     )
     for model, rate in sorted(report.success_rate_by_model.items()):
         print(f"model={model} success_rate={rate:.3f}")

@@ -1,4 +1,4 @@
-"""Simulator construction for the scripted evaluators (``roboarm.evaluation``).
+"""Simulator construction and selection for every RoboArm entry point.
 
 ``default_sim_factory`` is the PyBullet default used whenever a caller does
 not supply its own ``sim_factory``.  It resolves ``TableSim.from_scenario``
@@ -8,19 +8,41 @@ argument value: the test suite intercepts simulator construction with
 and ``patch("roboarm.evaluation.TableSim.execute")``, and a method bound at
 definition time would bypass both.  ``TableSim`` is imported at module level
 because ``pybullet`` is a default dependency; alternative backends are
-supplied by the caller through ``sim_factory`` and are never imported here.
+supplied by the caller through ``sim_factory`` or selected by name through
+:func:`sim_factory_for` and are never imported here at module level.
 
-Only :func:`roboarm.evaluation.evaluate_scenario` (and, through it,
-``run_catalog`` and ``benchmarks.evaluation.evaluate_matrix``) build their
-simulator through this seam.  The model-in-the-loop episode harness
-(``roboarm.harness.run_episode``) still constructs ``TableSim.from_scenario``
-directly; wiring it to a backend factory is Phase 2 of the CoppeliaSim plan
-(``docs/superpowers/specs/2027-01-01-coppeliasim-backend-design.md`` §7.11).
+:func:`sim_factory_for` maps a backend name (``settings.SIM_BACKENDS``) to
+such a factory.  The scripted evaluators (:func:`roboarm.evaluation.
+evaluate_scenario` and, through it, ``run_catalog`` and
+``benchmarks.evaluation.evaluate_matrix``), the model-in-the-loop harness
+(``roboarm.harness.run_episode``), and ``benchmarks.live_evaluation.
+run_live_matrix`` all accept a ``sim_backend`` name and thread it through
+this seam; :func:`resolve_sim_backend` applies the ``ROBOARM_SIM_BACKEND``
+setting wherever a caller passes ``None``.  The optional CoppeliaSim
+backend (``roboarm.coppelia_sim``) is imported lazily, inside its own
+branch, so neither it nor its ZeroMQ client is ever imported by the default
+suite or CI (design spec ``docs/superpowers/specs/2027-01-01-coppeliasim-
+backend-design.md`` sections 7.10-7.11).
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+from importlib import metadata
+from typing import Any
+
 from .scenarios import Scenario
+from .settings import (
+    COPPELIA_CLIENT_PACKAGE,
+    SIM_BACKENDS,
+    CoppeliaSettings,
+    coppelia_settings,
+    sim_backend,
+)
 from .sim import TableSim
+
+# The simulator dimension every report records (design spec section 7.14).
+SIMULATOR_METADATA_KEYS = ("sim_backend", "simulator_version", "physics_engine",
+                           "remote_api_version")
 
 
 def default_sim_factory(scene: Scenario, *, gui: bool = False) -> TableSim:
@@ -30,3 +52,73 @@ def default_sim_factory(scene: Scenario, *, gui: bool = False) -> TableSim:
     patches keep intercepting the default path.
     """
     return TableSim.from_scenario(scene, gui=gui)
+
+
+def resolve_sim_backend(name: str | None = None) -> str:
+    """``name`` when given, else the ``ROBOARM_SIM_BACKEND`` setting (default ``pybullet``)."""
+    return sim_backend() if name is None else name
+
+
+def package_version(name: str) -> str | None:
+    """Installed version of distribution ``name``, or ``None`` when it is not installed."""
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def _check_backend(backend: str) -> None:
+    if backend not in SIM_BACKENDS:
+        raise ValueError(f"unknown simulator backend {backend!r}; expected one of {SIM_BACKENDS}")
+
+
+def simulator_metadata(backend: str) -> dict[str, str | None]:
+    """Static simulator metadata for ``backend``: the keys of ``SIMULATOR_METADATA_KEYS``.
+
+    ``pybullet`` is fully static: the installed ``pybullet`` package version
+    and its Bullet engine.  ``coppeliasim`` records the engine the factory
+    will request (``ROBOARM_COPPELIA_ENGINE``, lower-case, the same string
+    the backend reports back as ``physics_engine``).  Its
+    ``simulator_version`` is ``None``: the application version is known only
+    to a connected backend, and the backend does not declare it yet.  A
+    harness run records it only if a constructed simulator exposes a
+    non-empty ``simulator_version`` string (``RunLogger.record_simulator``);
+    the scripted report keeps ``None``.  ``remote_api_version`` is the
+    installed ``coppeliasim-zmqremoteapi-client`` (``None`` when absent).
+    Raises ``ValueError`` for an unknown backend name or an engine the
+    backend does not implement.
+    """
+    _check_backend(backend)
+    if backend == "pybullet":
+        version, engine = package_version("pybullet"), "Bullet"
+    else:
+        version, engine = None, coppelia_settings().engine
+    return {
+        "sim_backend": backend,
+        "simulator_version": version,
+        "physics_engine": engine,
+        "remote_api_version": package_version(COPPELIA_CLIENT_PACKAGE),
+    }
+
+
+def sim_factory_for(backend: str, settings: CoppeliaSettings | None = None) -> Callable[..., Any]:
+    """Return the ``sim_factory`` that builds simulators for ``backend``.
+
+    ``"pybullet"`` is :func:`default_sim_factory` (late-bound, so class-level
+    patches keep intercepting it).  ``"coppeliasim"`` imports
+    ``CoppeliaTableSim`` lazily inside this branch -- the optional backend
+    and its client are never imported unless this backend is selected --
+    and resolves the connection settings once, here; the returned factory
+    calls ``CoppeliaTableSim.from_scenario(scene, gui=gui, host=..., port=...,
+    engine=...)`` with the lower-case engine name (``settings.COPPELIA_ENGINES``).
+    ``settings`` overrides the ``ROBOARM_COPPELIA_*``
+    environment for callers that already hold a :class:`CoppeliaSettings`.
+    Any other name raises ``ValueError``.
+    """
+    if backend == "pybullet":
+        return default_sim_factory
+    _check_backend(backend)
+    from .coppelia_sim import CoppeliaTableSim
+    resolved = settings if settings is not None else coppelia_settings()
+    return lambda scene, *, gui=False: CoppeliaTableSim.from_scenario(
+        scene, gui=gui, host=resolved.host, port=resolved.port, engine=resolved.engine)

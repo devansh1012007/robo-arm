@@ -55,6 +55,10 @@ The reviewer posts the full detailed review as a comment on the PR itself and fi
 
 RoboArm is a software-only PyBullet simulation; changes should not imply real-robot control or sensor-grade camera behavior. Keep `.env`, generated artifacts, and local upstream checkouts out of commits.
 
+## Simulator Backends
+
+`roboarm/sim.py` (`TableSim`) is the default PyBullet backend and the CI reference; `roboarm/coppelia_sim.py` is an additive, optional backend. New simulator work must implement the shared surface (`from_scenario`/`capture`/`execute`/`close`, declaring `backend`/`physics_engine` and, once it knows the application version, `simulator_version`) and go through the factory in `roboarm/backends.py` (`sim_factory_for`, `resolve_sim_backend`, `simulator_metadata`) rather than constructing a simulator directly; never make Coppelia (or its ZeroMQ client) a required import for the default suite. Preserve the `harness.TableSim` and `evaluation.TableSim` module globals (tests patch them) and keep the PyBullet default late-bound. Record simulator, engine, and version in every report (manifest, summary, evaluation report; the version is `None` until a backend reports one), and treat CoppeliaSim results as a separate baseline.
+
 ## Model Evaluation Eligibility
 
 VLA evaluation matrices must include RGB image input. Exclude text-only OpenCode models from capability rankings, even if they can parse RoboArm's structured sensor summary. Label input modality in every report. Muse Ember 1.1 is image-capable and may consume paid OpenCode Go allowance; check the current catalog and report the model ID and modality before running a campaign.

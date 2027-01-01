@@ -80,6 +80,17 @@ Implementation status at 0df4595: decisions 1 (default factory only), 3 and 5
 landed in PR #2; decisions 2, 4, 6, 7 and 8 and the backend selector land
 with the backend and wiring pull requests.
 
+Implementation status after the wiring pull request (PR #5): decision 4 landed
+(`--sim-backend` / `ROBOARM_SIM_BACKEND` everywhere, `ROBOARM_COPPELIA_ENGINE`
+lower-cased before lookup) together with the `pybullet` half of the selector
+and the simulator keys of decision 7 (`sim_backend`, `physics_engine`,
+`remote_api_version`, and `simulator_version` where a backend reports it:
+the installed pybullet version, `null` for CoppeliaSim until its backend
+declares the application version). The wiring accepts `mujoco` and `bullet`,
+the two engines the backend implements, and rejects `ode` and `newton` until
+the backend supports them; decisions 2 and 6, the `coppeliasim` half of the
+selector and decision 8 land with the backend pull request.
+
 ## Consequences
 
 - **The default path is unchanged.** The zero-install test suite, CI and the

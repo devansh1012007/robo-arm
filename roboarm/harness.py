@@ -19,6 +19,7 @@ from contextlib import ExitStack, redirect_stdout
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
+from .backends import resolve_sim_backend, sim_factory_for, simulator_metadata
 from .constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from .intent import PROMPT_VERSION, choose_actions
 from .perception import perceive
@@ -29,8 +30,15 @@ from .settings import (
     MODEL_INPUT_MODALITIES,
     MODEL_STRUCTURED_OUTPUT,
     REQUIRE_IMAGE_INPUT,
+    SIM_BACKENDS,
+    SIM_BACKEND_DEFAULT,
+    SIM_BACKEND_ENV,
     supports_image,
 )
+# ``TableSim`` is no longer constructed through this name (the PyBullet
+# default is resolved at call time through ``roboarm.backends``), but the
+# suite patches ``harness.TableSim.from_scenario`` and the spec keeps it as
+# the PyBullet module global (design spec sections 3.7 and 7.10).
 from .sim import TableSim
 from .types import ActionResult
 from .verification import STRICT_PLACEMENT_TOLERANCE_CM, verify_placement
@@ -502,6 +510,21 @@ def _observation_payload(observation) -> dict:
     }
 
 
+def _simulator_label(sim) -> str:
+    """``backend/engine`` as the constructed simulator reports it.
+
+    Alternative backends declare ``backend`` and ``physics_engine``; the
+    PyBullet ``TableSim`` declares neither, so the PyBullet defaults stand
+    in (design spec section 7.11: the startup print names backend + engine).
+    Only non-empty strings count, so a stand-in without the attributes --
+    or a ``Mock``, whose every attribute exists -- still yields a real label.
+    """
+    def text(name: str, default: str) -> str:
+        value = getattr(sim, name, None)
+        return value if isinstance(value, str) and value else default
+    return f"{text('backend', 'pybullet')}/{text('physics_engine', 'Bullet')}"
+
+
 def run_episode(
     task: str,
     *,
@@ -521,12 +544,31 @@ def run_episode(
     artifact_dir: str | Path | None = None,
     run_logger=None,
     run_recorder=None,
+    sim_factory=None,
+    sim_backend=None,
 ):
     """Run one LLM-controlled episode and return the independent placement result.
 
     Model IDs can be overridden for a paired evaluation, while the default ID,
     modality policy, and provider settings come from ``roboarm.settings``.
     Catalog-driven callers pass that candidate's modality metadata explicitly.
+
+    ``sim_factory(scene, gui=gui)`` builds the simulator (the ``TableSim``
+    interface); ``None`` selects the factory by ``sim_backend``, a name from
+    ``roboarm.settings.SIM_BACKENDS`` -- ``None`` resolves the
+    ``ROBOARM_SIM_BACKEND`` setting, PyBullet by default, whose factory
+    looks ``TableSim.from_scenario`` up at call time.  An explicit
+    ``sim_factory`` owns construction, so ``ROBOARM_SIM_BACKEND`` is not
+    consulted for it (``sim_backend`` then only seeds the manifest's
+    pre-construction guess, which the simulator's reported ``backend``
+    corrects).  The simulator is built only after the model-policy
+    validation, so a text-only model is rejected before any simulator is
+    constructed, and a named backend with its settings is validated before
+    any artifact is written.  The manifest records the backend, the engine,
+    the installed remote API client version, and the simulator version
+    where one is known: the PyBullet package version on the default path,
+    otherwise only what the constructed simulator declares (``None``
+    until the backend reports it).
 
     ``artifact_dir`` enables per-run logging via ``roboarm.run_logging``
     (the directory must be new/empty); ``run_logger`` (legacy alias
@@ -555,6 +597,19 @@ def run_episode(
         raise ValueError("max_turns must be positive")
     if not 0 <= variation_cm <= 6:
         raise ValueError("variation_cm must be between 0 and 6")
+    # An explicit ``sim_factory`` owns construction, so ROBOARM_SIM_BACKEND is
+    # not consulted for it (a stray value in a developer .env must not break
+    # a custom-factory run, mirroring ``evaluation.evaluate_scenario``); the
+    # manifest's pre-construction guess is then the PyBullet default until the
+    # simulator reports its own ``backend``. An explicit ``sim_backend`` is
+    # still resolved, validated, and recorded as that guess. A named backend
+    # is validated together with its settings (engine) before any artifact
+    # exists, like ``run_live_matrix`` and ``evaluate_matrix``.
+    if sim_factory is not None and sim_backend is None:
+        backend = SIM_BACKEND_DEFAULT
+    else:
+        backend = resolve_sim_backend(sim_backend)
+        simulator_metadata(backend)
 
     episode_started = time.perf_counter()
     scene = make_scenario(scenario, seed, variation_cm)
@@ -577,6 +632,7 @@ def run_episode(
                 prompt_version=PROMPT_VERSION,
                 target_id=scene.target_id,
                 goal_xy_cm=scene.goal_xy_cm,
+                sim_backend=backend,
             )
         except Exception as exc:
             print(f"warning: run artifact logging disabled for {artifact_dir}: {exc}")
@@ -669,8 +725,15 @@ def run_episode(
     inference_total_s = 0.0
     simulation_total_s = 0.0
     try:
-        sim = TableSim.from_scenario(scene, gui=gui)
-        print("Simulation: PyBullet DIRECT" if not gui else "Simulation: PyBullet GUI")
+        sim = (sim_factory if sim_factory is not None else sim_factory_for(backend))(scene, gui=gui)
+        # The logger predates the simulator (a construction failure must
+        # still be recorded as terminal_error), so the backend's own
+        # version/engine reach the manifest only now.  Guarded optional
+        # method, like record_action_image: loggers that predate it keep
+        # working, and a failure disables logging through _emit as usual.
+        if callable(getattr(logger, "record_simulator", None)):
+            _emit("record_simulator", sim)
+        print(f"Simulation: {_simulator_label(sim)} {'GUI' if gui else 'DIRECT'}")
         history: list[str] = []
         last_recovery_feedback: str | None = None
         force_single_next = False
@@ -976,6 +1039,9 @@ def main() -> None:
     parser.add_argument("--no-run-logging", "--disable-run-logging", "--no-artifacts",
                         dest="disable_run_artifacts", action="store_true",
                         help="disable automatic per-run artifact logging")
+    parser.add_argument("--sim-backend", choices=list(SIM_BACKENDS),
+                        help=f"simulator backend (default: {SIM_BACKEND_DEFAULT}, or the "
+                             f"{SIM_BACKEND_ENV} environment variable when set)")
     args = parser.parse_args()
     if args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
         parser.error("max-turns must be positive and variation-cm must be between 0 and 6")
@@ -994,6 +1060,7 @@ def main() -> None:
         variation_cm=args.variation_cm,
         model_id=args.model,
         artifact_dir=artifact_dir,
+        sim_backend=args.sim_backend,
     )
     print(f"success={result.success} detail={result.detail}")
 

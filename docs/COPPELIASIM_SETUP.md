@@ -193,20 +193,25 @@ splits the tests into always-run `tests/test_coppelia_sim.py` (fake client) and
 opt-in `tests/test_coppelia_live.py` with the AND rule above. Confirm the spec
 is updated in that pull request.
 
-## Select the engine [unverified: needs the backend wiring pull request]
+## Select the engine [wiring landed; settings covered by unit tests, live run with the application unverified]
 
 The engine is chosen per run through an environment variable that the wiring
-pull request reads when a simulator is built:
+(`roboarm/settings.py`, `roboarm/backends.py`) reads when a simulator is built:
 
 | Variable | Values | Default |
 | --- | --- | --- |
-| `ROBOARM_COPPELIA_ENGINE` | `mujoco`, `bullet`, `ode`, `newton` (lower-cased before lookup) | `mujoco` |
+| `ROBOARM_COPPELIA_ENGINE` | `mujoco`, `bullet` (case-insensitive; normalised to lower-case) | `mujoco` |
 | `ROBOARM_COPPELIA_HOST` | host name | `127.0.0.1` |
 | `ROBOARM_COPPELIA_PORT` | TCP port | `23000` |
 | `ROBOARM_COPPELIA_TEST` | `1` enables the live tests | unset |
 
-Only MuJoCo and Bullet were exercised on 2027-01-02. Example: the same
-scripted catalog under both verified engines.
+Only MuJoCo and Bullet were exercised on 2027-01-02 and only those two are
+accepted: `ode` and `newton` (ADR 0001 decision 4 lists them as available
+engines) are not implemented by the backend, so the settings reject them with
+`ROBOARM_COPPELIA_ENGINE must be one of ('mujoco', 'bullet'), got 'ode'`
+before any run directory, manifest or episode is created. Widen
+`settings.COPPELIA_ENGINES` in the same change that teaches the backend a
+third engine. Example: the same scripted catalog under both engines.
 
 ```sh
 ROBOARM_COPPELIA_ENGINE=mujoco .venv/bin/python -m benchmarks.evaluation --sim-backend coppeliasim
@@ -217,8 +222,14 @@ Under the hood the backend sets the engine while the simulation is stopped
 and reads it back: `sim.setInt32Param(sim.intparam_dynamic_engine, eng)` with
 `eng = {"mujoco": 4, "bullet": 0, "ode": 1, "newton": 3}[ENGINE]`. The engine
 values are raw integers because they are not exposed in the remote `sim`
-namespace. Every report and manifest must record the engine next to the
-simulator and version once the wiring pull request lands.
+namespace. The backend receives the lower-case name and reports the same
+string back as `physics_engine`. Every report and manifest records the engine
+next to the simulator and the remote API client version
+(`sim_backend`, `physics_engine`, `remote_api_version`). `simulator_version`
+is the installed `pybullet` version on the default path and `null` for
+CoppeliaSim until the backend reports the application version
+(`sim.getInt32Param(sim.intparam_program_version)`); the harness records it
+only if a constructed simulator declares a `simulator_version` string.
 
 ## Camera calibration [verified 2027-01-02, scorecard row 6b]
 

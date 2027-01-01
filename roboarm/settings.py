@@ -54,6 +54,37 @@ MODEL_REQUEST_MAX_ATTEMPTS_UPPER_BOUND = 10
 MODEL_REQUEST_BACKOFF_UPPER_BOUND_SECONDS = 600.0
 MODEL_REQUEST_WORST_CASE_UPPER_BOUND_SECONDS = 600.0
 
+# Simulator backend selection (consumed by roboarm.backends and threaded
+# through the harness, CLI, and benchmark runners). PyBullet stays the
+# default and the CI reference; the CoppeliaSim backend is additive and
+# optional -- it is never a required import. Like the model-request policy,
+# every value is resolved at CALL time (never at import), so an env/.env
+# edit applies to the next episode. An explicit ``sim_backend`` argument or
+# ``--sim-backend`` flag always wins over the environment.
+SIM_BACKEND_ENV = "ROBOARM_SIM_BACKEND"
+SIM_BACKEND_DEFAULT = "pybullet"
+SIM_BACKENDS = ("pybullet", "coppeliasim")
+# Connection and physics-engine settings for the CoppeliaSim backend. Engine
+# names follow the accepted contract (ADR 0001 section 4 and
+# docs/COPPELIASIM_SETUP.md): lower-case, matched case-insensitively and
+# normalised to the canonical spelling, which is also the string the backend
+# reports back as ``physics_engine``. Only the engines the backend implements
+# are accepted (MuJoCo is the first track, Bullet the control run); ODE and
+# Newton are rejected here, before any artifact or episode, until the backend
+# supports them. The port bound is the largest valid TCP port.
+COPPELIA_HOST_ENV = "ROBOARM_COPPELIA_HOST"
+COPPELIA_HOST_DEFAULT = "127.0.0.1"
+COPPELIA_PORT_ENV = "ROBOARM_COPPELIA_PORT"
+COPPELIA_PORT_DEFAULT = 23000
+COPPELIA_PORT_UPPER_BOUND = 65535
+COPPELIA_ENGINE_ENV = "ROBOARM_COPPELIA_ENGINE"
+COPPELIA_ENGINE_DEFAULT = "mujoco"
+COPPELIA_ENGINES = ("mujoco", "bullet")
+# Pip distribution of the ZeroMQ remote API client; its installed version is
+# the ``remote_api_version`` every simulator report records (None when the
+# optional client is not installed).
+COPPELIA_CLIENT_PACKAGE = "coppeliasim-zmqremoteapi-client"
+
 
 @dataclass(frozen=True)
 class ModelRequestPolicy:
@@ -143,6 +174,35 @@ class ModelRequestPolicy:
         return self.max_attempts * self.timeout_seconds + backoff
 
 
+@dataclass(frozen=True)
+class CoppeliaSettings:
+    """Connection endpoint and physics engine for the optional CoppeliaSim backend.
+
+    ``engine`` is normalised to the canonical lower-case name from
+    ``COPPELIA_ENGINES`` (case-insensitive); any other value is rejected.
+    """
+
+    host: str = COPPELIA_HOST_DEFAULT
+    port: int = COPPELIA_PORT_DEFAULT
+    engine: str = COPPELIA_ENGINE_DEFAULT
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.host, str) or not self.host.strip():
+            raise ValueError(f"coppelia host must be a non-empty string, got {self.host!r}")
+        port = self.port
+        if isinstance(port, bool) or not isinstance(port, int):
+            raise ValueError(f"coppelia port must be an integer, got {self.port!r}")
+        if not 1 <= port <= COPPELIA_PORT_UPPER_BOUND:
+            raise ValueError(
+                f"coppelia port must be between 1 and {COPPELIA_PORT_UPPER_BOUND}, got {port!r}")
+        # Case-insensitive: the value is normalised to the canonical
+        # lower-case name, whichever spelling the caller or the environment used.
+        engine = self.engine.lower() if isinstance(self.engine, str) else self.engine
+        if engine not in COPPELIA_ENGINES:
+            raise ValueError(f"coppelia engine must be one of {COPPELIA_ENGINES}, got {self.engine!r}")
+        object.__setattr__(self, "engine", engine)
+
+
 def _env_float(name: str, default: float) -> float:
     raw = os.getenv(name, "").strip()
     if not raw:
@@ -153,14 +213,32 @@ def _env_float(name: str, default: float) -> float:
         raise ValueError(f"{name} must be a number, got {raw!r}") from None
 
 
-def _env_int(name: str, default: int) -> int:
+def _env_int(name: str, default: int, *, upper_bound: int | None = None) -> int:
     raw = os.getenv(name, "").strip()
     if not raw:
         return default
     try:
-        return int(raw)
+        value = int(raw)
     except ValueError:
         raise ValueError(f"{name} must be an integer, got {raw!r}") from None
+    if upper_bound is not None and value > upper_bound:
+        raise ValueError(f"{name} must be <= {upper_bound}, got {value!r}")
+    return value
+
+
+def _env_str(name: str, default: str) -> str:
+    return os.getenv(name, "").strip() or default
+
+
+def _env_choice(name: str, default: str, allowed: tuple[str, ...], *, fold_case: bool = False) -> str:
+    """One of ``allowed`` (or ``default`` when unset); ``fold_case`` matches and returns lower-case."""
+    raw = _env_str(name, "")
+    if not raw:
+        return default
+    value = raw.lower() if fold_case else raw
+    if value not in allowed:
+        raise ValueError(f"{name} must be one of {allowed}, got {raw!r}")
+    return value
 
 
 def model_request_policy() -> ModelRequestPolicy:
@@ -214,6 +292,43 @@ def model_request_policy_sources() -> dict[str, str]:
         "backoff_base_seconds": source(MODEL_REQUEST_BACKOFF_BASE_ENV),
         "backoff_max_seconds": source(MODEL_REQUEST_BACKOFF_MAX_ENV),
     }
+
+
+def sim_backend() -> str:
+    """Resolve the simulator backend name, honouring ``ROBOARM_SIM_BACKEND``.
+
+    ``.env`` is loaded first because the scripted evaluators never import
+    ``intent`` (which would otherwise load it); an unknown name raises
+    ``ValueError`` naming the variable.
+    """
+    load_local_env()
+    return _env_choice(SIM_BACKEND_ENV, SIM_BACKEND_DEFAULT, SIM_BACKENDS)
+
+
+def coppelia_settings() -> CoppeliaSettings:
+    """Resolve the CoppeliaSim connection/engine settings from ``ROBOARM_COPPELIA_*``.
+
+    ``.env`` is loaded first (see :func:`sim_backend`). A parse or range
+    error already names the offending variable; a value that only the
+    dataclass can reject (e.g. a port below 1) is re-raised with the
+    variable name prefixed, mirroring :func:`model_request_policy`.
+    """
+    load_local_env()
+    try:
+        return CoppeliaSettings(
+            host=_env_str(COPPELIA_HOST_ENV, COPPELIA_HOST_DEFAULT),
+            port=_env_int(COPPELIA_PORT_ENV, COPPELIA_PORT_DEFAULT, upper_bound=COPPELIA_PORT_UPPER_BOUND),
+            engine=_env_choice(COPPELIA_ENGINE_ENV, COPPELIA_ENGINE_DEFAULT, COPPELIA_ENGINES, fold_case=True),
+        )
+    except ValueError as exc:
+        for label, env_name in (
+            ("host", COPPELIA_HOST_ENV),
+            ("port", COPPELIA_PORT_ENV),
+            ("engine", COPPELIA_ENGINE_ENV),
+        ):
+            if str(exc).startswith(f"coppelia {label} "):
+                raise ValueError(f"{env_name}: {exc}") from exc
+        raise
 
 
 def supports_image(model_id: str, modalities=None) -> bool:
