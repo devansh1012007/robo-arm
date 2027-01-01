@@ -191,6 +191,15 @@ def build_chat_artifact(trace: Mapping[str, Any], *, turn: int | None, call_id: 
         trace.get("reasoning_present") if trace.get("reasoning_present") is not None else False
     ) or reasoning_present(response_message)
 
+    # Fingerprint aliases are always equal in chat (#15): ``None`` is the
+    # only fallback trigger, so a retained ``""`` never falls back. The
+    # intent layer already resolved body-vs-choice precedence and bounded
+    # ``response_choice_fields`` per field; chat copies both verbatim
+    # (no re-bounding beyond the sanitize() on return below).
+    fingerprint = trace.get("response_system_fingerprint")
+    if fingerprint is None:
+        fingerprint = trace.get("system_fingerprint")
+
     artifact: dict[str, Any] = {
         "turn": turn,
         "call_id": call_id,
@@ -213,6 +222,10 @@ def build_chat_artifact(trace: Mapping[str, Any], *, turn: int | None, call_id: 
         "reasoning_readable": reasoning_readable(response_message),
         "finish_reason": trace.get("response_finish_reason", trace.get("finish_reason")),
         "response_id": trace.get("response_id"),
+        "response_system_fingerprint": fingerprint,
+        "system_fingerprint": fingerprint,
+        "response_choice_fields": trace.get("response_choice_fields"),
+        "synthesized_by_harness": bool(trace.get("synthesized_by_harness")),
         "usage": trace.get("usage"),
         "parsed_actions": trace.get("parsed_actions"),
         "parsed_action": trace.get("parsed_action"),

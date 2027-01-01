@@ -14,7 +14,7 @@ python3.12 -m venv .venv
 .venv/bin/python -m roboarm.cli --scenario four_object_clutter --seed 4 --variation-cm 2
 ```
 
-Run the suite with `.venv/bin/python -m unittest discover -s tests -v`. Run repeated deterministic evaluation with `.venv/bin/python -m benchmarks.evaluation --repeats 5`. Model inference is opt-in through the CLI's `--model` flag; configure credentials in a local `.env` based on `.env.example`, and do not commit secrets.
+Before opening a PR, run every gate under Testing Guidelines below. Model inference is opt-in through the CLI's `--model` flag; configure credentials in a local `.env` based on `.env.example`, and do not commit secrets.
 
 ## Coding Style and Naming
 
@@ -22,7 +22,26 @@ Follow standard Python style: four spaces per indent, descriptive `snake_case` f
 
 ## Testing Guidelines
 
-Tests use Python's built-in `unittest` framework and are named `test_*.py`; test classes end in `Tests`. Add focused tests for behavior changes, especially simulator bounds, sensor output, verification, seeded repeatability, and mocked model requests. The full suite runs headlessly with PyBullet DIRECT; it does not require live model credentials.
+Tests use Python's built-in `unittest` framework and are named `test_*.py`; test classes end in `Tests`. Add focused tests for behavior changes, especially simulator bounds, sensor output, verification, seeded repeatability, and mocked model requests. The suite runs headlessly with PyBullet DIRECT and needs no live credentials.
+
+`.github/workflows/ci.yml` is canonical for gates, commands, and numbers; if it disagrees with this file, ci.yml wins and this file is updated in the same PR. Reproduce every gate locally (`.venv/bin/python` is this file's prefix for CI's `python`):
+
+```sh
+.venv/bin/pip install "coverage>=7,<8"
+.venv/bin/python -m compileall -q roboarm benchmarks tests
+git diff --check origin/master...HEAD
+.venv/bin/python -m coverage run --source=roboarm,benchmarks -m unittest discover -s tests -v
+.venv/bin/python -m roboarm.cli --help
+.venv/bin/python -m benchmarks.evaluation --help
+.venv/bin/python -m benchmarks.live_evaluation --help
+.venv/bin/python -m coverage run --append --source=roboarm,benchmarks -m benchmarks.smoke
+.venv/bin/python -m coverage report -m
+.venv/bin/python -m coverage report --fail-under=85
+```
+
+- **Coverage install/floor:** `coverage>=7,<8` is CI-only — deliberately absent from `requirements.txt`, so install it locally only to reproduce this gate. `--fail-under=85` snapshots ci.yml's floor as landed by G11/#44 (up from 80%, with `benchmarks.smoke` now under coverage via `--append`), not an independent policy: ratchet it up as coverage improves, never lower it silently (a drop means lost tests or new untested code), and change it only together with ci.yml. CI's `coverage-report.txt`/`coverage.xml` outputs are upload artifacts, not gates.
+- **Whitespace:** CI runs `git diff --check <base>...HEAD` over changed lines (PR base SHA or push-before SHA; skipped if no usable base). Bare `git diff --check` checks only unstaged working-tree changes, so use the branch form above.
+- **Not a gate:** `.venv/bin/python -m benchmarks.evaluation --repeats 5` is optional repeated deterministic evaluation for evaluation changes; it is not a CI step.
 
 ## Commits and Pull Requests
 

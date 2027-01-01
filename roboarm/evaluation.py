@@ -14,7 +14,7 @@ from .scenarios import evaluate_placement, make_scenario, scenario_names
 # name (``patch("roboarm.evaluation.TableSim", FakeSim)``) redirects nothing
 # any more: pass ``sim_factory`` or patch ``TableSim.from_scenario`` instead.
 from .sim import TableSim
-from .types import Action, ActionResult
+from .types import Action, ActionResult, grasp_z_for_height
 
 
 @dataclass(frozen=True)
@@ -67,10 +67,13 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
     """Run one deterministic scripted pick/place episode without model inference.
 
     ``sim_factory(scene, gui=gui)`` builds the simulator and must expose the
-    ``TableSim`` interface (``objects``, ``capture()``, ``execute()``, ``held``,
-    ``close()``, and the ``p``/``client`` state reads used by placement
-    scoring).  ``None`` keeps the default PyBullet ``TableSim``, which is
-    resolved at call time so class-level patches keep intercepting it.
+    ``TableSim`` interface: ``objects``, ``capture()``, ``execute()``, ``held``,
+    ``close()``, and the state the shared placement oracle
+    (:func:`roboarm.verification.verify_placement`, reached through
+    ``evaluate_placement``) reads -- ``client``, ``table_z``,
+    ``_grasp_constraint``, and the ``p`` step/pose/velocity/AABB queries.
+    ``None`` keeps the default PyBullet ``TableSim``, which is resolved at
+    call time so class-level patches keep intercepting it.
     """
     if max_actions < 1:
         raise ValueError("max_actions must be positive")
@@ -80,15 +83,15 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
         target = next(obj for obj in sim.objects if obj.object_id == scene.target_id)
         obs = perceive(sim.capture())
         estimate = next((item for item in obs.objects if item.segmentation_id == target.body_id), None)
-        if estimate is None:
+        if estimate is None or not estimate.depth_valid:
             return TaskOutcome(name, seed, scene.target_id, False, False, False, False, True, 0, None,
                                "target not visible to camera/perception", ())
         # Grasp descent mirrors intent.py's grasp_z (h=3 -> 4.6): descending to
         # z=height for a 3 cm cube would put the tips below the table and the
         # sim's fingertip guard correctly rejects it.
-        grasp_z_cm = max(estimate.height_cm, estimate.height_cm / 2 + 3.1)
+        grasp_z_cm = grasp_z_for_height(estimate.height_cm)
         actions = (
-            Action("move", estimate.x_cm, estimate.y_cm, estimate.height_cm + 10),
+            Action("move", estimate.x_cm, estimate.y_cm, grasp_z_cm + 10),
             Action("move", estimate.x_cm, estimate.y_cm, grasp_z_cm),
             Action("gripper", state="closed"),
             Action("move", scene.goal_xy_cm[0], scene.goal_xy_cm[1], 15),
@@ -110,14 +113,13 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
                                    action_count, None, result.detail, tuple(trace))
             if index == 2:
                 grasped = sim.held is target
-            if index == 5:
-                released = sim.held is None
         terminated = action_count == len(actions)
         if not terminated:
             return TaskOutcome(name, seed, scene.target_id, False, grasped, released, False, False,
                                action_count, None, f"action budget exhausted ({max_actions})", tuple(trace))
         score = evaluate_placement(sim, scene.target_id, scene.goal_xy_cm)
-        placed = released and score.success
+        released = score.released
+        placed = score.success
         success = grasped and placed and terminated
         detail = ("grasped, released, and placed within tolerance" if success
                   else "episode terminated; one or more manipulation stages failed")

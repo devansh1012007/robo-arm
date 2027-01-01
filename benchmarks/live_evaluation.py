@@ -14,13 +14,21 @@ from pathlib import Path
 import platform
 import math
 import subprocess
+import sys
 import time
 import uuid
+from http.client import HTTPException
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import urlparse
 
 import numpy as np
 
+from roboarm.run_logging.chat_history import (
+    reasoning_format,
+    reasoning_present,
+    reasoning_readable,
+)
+from roboarm.run_logging.sanitize import redact_text, sanitize
 from roboarm.settings import (
     BASE_URL,
     MODEL,
@@ -30,7 +38,12 @@ from roboarm.settings import (
     MODEL_OUTPUT_PRICE,
     MODEL_STRUCTURED_OUTPUT,
     REQUIRE_IMAGE_INPUT,
+    model_request_policy,
 )
+
+IMAGE_INPUT_MODALITY = "rgb+sensor_summary"
+TEXT_INPUT_MODALITIES = frozenset({"text", "sensor_summary_only"})
+_KNOWN_INPUT_MODALITIES = TEXT_INPUT_MODALITIES | {IMAGE_INPUT_MODALITY}
 
 
 def _json_default(value: Any) -> Any:
@@ -48,7 +61,7 @@ def _json_default(value: Any) -> Any:
 
 
 def _write_json(path: Path, value: Any) -> None:
-    path.write_text(json.dumps(value, indent=2, sort_keys=True, default=_json_default) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(sanitize(value), indent=2, sort_keys=True, default=_json_default) + "\n", encoding="utf-8")
 
 
 def _git_revision() -> str | None:
@@ -157,7 +170,7 @@ class EpisodeArtifacts:
         self.directory = directory
         self.directory.mkdir(parents=True, exist_ok=False)
         self.events_path = self.directory / "events.jsonl"
-        self.manifest = dict(manifest)
+        self.manifest = sanitize(dict(manifest))
         _write_json(self.directory / "manifest.json", self.manifest)
         self._event_count = 0
         self._frame_turn: dict[int, int] = {}
@@ -171,7 +184,7 @@ class EpisodeArtifacts:
                  "recorded_at_utc": datetime.now(timezone.utc).isoformat(), **dict(payload)}
         self._event_count += 1
         with self.events_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(event, sort_keys=True, default=_json_default) + "\n")
+            stream.write(json.dumps(sanitize(event), sort_keys=True, default=_json_default) + "\n")
 
     def record_observation(self, turn: int, observation: Any, *, stage: str = "pre_action") -> Path:
         """Save the exact RGB/depth/segmentation buffers and metadata."""
@@ -199,20 +212,19 @@ class EpisodeArtifacts:
         return sensor_path
 
     def record_model_event(self, turn: int | None, event: Mapping[str, Any]) -> None:
-        """Save sanitized model telemetry; authorization/session headers are forbidden."""
-        forbidden = {"authorization", "api_key", "openai_api_key", "session_id", "x-opencode-session"}
-        def unsafe(value: Any) -> bool:
-            if isinstance(value, Mapping):
-                for key, nested in value.items():
-                    name = str(key).lower()
-                    if name in forbidden or name == "headers" or unsafe(nested):
-                        return True
-            elif isinstance(value, (list, tuple)):
-                return any(unsafe(item) for item in value)
-            return False
+        """Save model telemetry with credential material redacted; never raises
+        for credential-shaped content (issue #58: ``_append_event`` sanitizes
+        the assembled event, so secret-keyed values persist only as
+        ``[REDACTED]`` and counters below read the original event).
 
-        if unsafe(event):
-            raise ValueError("model artifact must not contain credentials, session IDs, or request headers")
+        Reasoning labelling (issue #34): every recorded event carries
+        ``reasoning_present``/``reasoning_format``/``reasoning_readable`` derived
+        from the raw ``response_message`` via the run-logging chat-history
+        helpers -- the same names/semantics as run-logging chat + event rows --
+        before ``_append_event`` sanitizes the payload (labels included). The
+        reasoning payload itself is not replaced by a reference (single copy
+        in this artifact layout); only its classification is added.
+        """
         self.model_requests += 1
         self.request_retries += max(0, int(event.get("retry_count", max(0, int(event.get("attempts", 1)) - 1))))
         attempt_records = event.get("attempt_records")
@@ -222,7 +234,14 @@ class EpisodeArtifacts:
                 retained_outcome = last_record.get("outcome")
                 if isinstance(retained_outcome, str):
                     self.last_attempt_outcome = retained_outcome
-        self._append_event("model_request", turn, event)
+        payload = dict(event)
+        response_message = event.get("response_message")
+        payload["reasoning_present"] = bool(
+            event.get("reasoning_present") or event.get("response_reasoning_present")
+        ) or reasoning_present(response_message)
+        payload["reasoning_format"] = reasoning_format(response_message)
+        payload["reasoning_readable"] = reasoning_readable(response_message)
+        self._append_event("model_request", turn, payload)
 
     def on_request(self, event: Mapping[str, Any]) -> None:
         """Callback adapter for CLI request events, which carry ``frame_id``."""
@@ -313,6 +332,30 @@ class LiveMatrixReport:
         return result
 
 
+def _summary_payload(run_id, models, scenarios, seeds, results, *, complete, interrupted_by):
+    """Build the ``(report, payload)`` pair for ``summary.json`` from episodes so far."""
+    report = LiveMatrixReport(run_id, tuple(results))
+    return report, {
+        "run_id": run_id,
+        "models": models,
+        "scenarios": scenarios,
+        "seeds": seeds,
+        "episode_count": len(results),
+        "success_rate_by_model": report.success_rate_by_model,
+        "metrics_by_model_scenario": report.metrics_by_model_scenario,
+        "episodes": report.episodes,
+        "complete": complete,
+        "interrupted_by": interrupted_by,
+    }
+
+
+def _write_summary(run_dir: Path, payload) -> None:
+    """Write ``summary.json`` atomically via a temp file + rename."""
+    tmp_path = run_dir / "summary.json.tmp"
+    _write_json(tmp_path, payload)
+    tmp_path.replace(run_dir / "summary.json")
+
+
 def run_live_matrix(
     *,
     models: Iterable[str],
@@ -339,10 +382,15 @@ def run_live_matrix(
 
     It returns a mapping/dataclass with ``success`` and optional outcome data.
     The same scenario, seed, variation, and task are passed to every model.
+    ``task_factory`` is called exactly once per (scenario, seed) pair, before the first
+    episode, and the resulting string is reused for every model.
     Each pair receives a fresh session ID. Exceptions are recorded as failed
     episodes and, by default, do not prevent the remaining matrix from running.
-    ``modality_by_model`` values are explicit labels such as ``text`` or
-    ``rgb+sensor_summary``; ``include_image`` is derived from the label.
+    ``modality_by_model`` values must be exact known labels: the canonical
+    ``rgb+sensor_summary`` image label or a known text label (``text`` /
+    ``sensor_summary_only``); unknown labels are always rejected and text
+    labels are rejected when ``REQUIRE_IMAGE_INPUT``. ``include_image`` is
+    derived by exact equality with the canonical image label.
 
     Termination classification prefers structured ``outcome_kind`` signals
     over error-string fallback, in this precedence: an ``outcome_kind``
@@ -350,6 +398,13 @@ def run_live_matrix(
     returned mapping, then the last ``attempt_records`` outcome retained
     from ``on_request`` events (see ``EpisodeArtifacts.last_attempt_outcome``),
     then the fixed string rules in ``_termination_category``.
+
+    A ``BaseException`` from the runner (e.g. ``KeyboardInterrupt``) finishes
+    the in-flight episode as aborted, records it as a non-success (counted in
+    the denominator), writes a partial summary, and re-raises — interrupts are
+    never converted into tolerated episode failures. ``summary.json`` is
+    rewritten after each episode and once more in a ``finally`` block, with
+    additive ``complete``/``interrupted_by`` keys.
     """
     model_list, scenario_list, seed_list = tuple(models), tuple(scenarios), tuple(seeds)
     if not model_list or not scenario_list or not seed_list:
@@ -363,9 +418,16 @@ def run_live_matrix(
     missing = [model for model in model_list if model not in modality_by_model]
     if missing:
         raise ValueError(f"missing input modality for models: {missing}")
+    unknown = [(model, modality_by_model[model]) for model in model_list
+               if not isinstance(modality_by_model[model], str)
+               or modality_by_model[model] not in _KNOWN_INPUT_MODALITIES]
+    if unknown:
+        raise ValueError(
+            f"unsupported input modality for models: {unknown}; "
+            f"allowed input modalities: {sorted(_KNOWN_INPUT_MODALITIES)}")
     if REQUIRE_IMAGE_INPUT:
         text_only = [model for model in model_list
-                     if not any(token in modality_by_model[model].lower() for token in ("image", "rgb"))]
+                     if modality_by_model[model] in TEXT_INPUT_MODALITIES]
         if text_only:
             raise ValueError(f"RGB image input is required for VLA evaluation; text-only models: {text_only}")
     structured = structured_output_by_model or {}
@@ -398,91 +460,163 @@ def run_live_matrix(
         python_packages["pybullet"] = getattr(pybullet, "__version__", "installed")
     except ImportError:
         python_packages["pybullet"] = "not-importable"
-    for model in model_list:
-        for scenario in scenario_list:
-            for seed in seed_list:
-                episode_started = time.perf_counter()
-                modality = modality_by_model[model]
-                episode_dir = run_dir / _safe_component(model) / _safe_component(scenario) / f"seed-{seed}"
-                manifest = {
-                    "run_id": run_id,
-                    "started_at_utc": datetime.now(timezone.utc).isoformat(),
-                    "model": model,
-                    "model_id": model_ids.get(model, model),
-                    "input_modality": modality,
-                    "task": task_factory(scenario, seed),
-                    "scenario": scenario,
-                    "seed": seed,
-                    "variation_cm": variation_cm,
-                    "max_turns": max_turns,
-                    "structured_output": structured.get(model, True),
-                    "prompt_version": "bounded-rgbd-next-action-v4",
-                    "endpoint_host": urlparse(endpoint).hostname,
-                    "git_revision": _git_revision(),
-                    "versions": python_packages,
-                }
-                artifacts = EpisodeArtifacts(episode_dir, manifest)
-                outcome: Mapping[str, Any] = {}
-                exception_outcome_kind = None
-                try:
-                    returned = episode_runner(
-                        model_id=model_ids.get(model, model),
-                        task=manifest["task"],
-                        scenario=scenario,
-                        seed=seed,
-                        variation_cm=variation_cm,
-                        max_turns=max_turns,
-                        include_image="image" in modality.lower() or "rgb" in modality.lower(),
-                        structured_output=structured.get(model, True),
-                        session_id=f"roboarm-eval-{run_id}-{uuid.uuid4().hex}",
-                        on_observation=artifacts.record_observation,
-                        on_request=artifacts.on_request,
-                        on_action_result=artifacts.on_action_result,
-                    )
-                    if isinstance(returned, Mapping):
-                        outcome = returned
-                    elif hasattr(returned, "__dataclass_fields__"):
-                        outcome = asdict(returned)
-                    else:
-                        outcome = {"value": returned}
-                    success = bool(outcome.get("success", False))
-                    error = None
-                    artifacts.finish(success=success, outcome=outcome,
-                                     wall_seconds=time.perf_counter() - episode_started)
-                except Exception as exc:
-                    raw_outcome_kind = getattr(exc, "outcome_kind", None)
-                    exception_outcome_kind = raw_outcome_kind if isinstance(raw_outcome_kind, str) else None
-                    error_outcome = {"outcome_kind": exception_outcome_kind} if exception_outcome_kind else {}
-                    if not continue_after_error:
-                        artifacts.finish(success=False, outcome=error_outcome, error=f"{type(exc).__name__}: {exc}",
-                                         wall_seconds=time.perf_counter() - episode_started)
-                        raise
-                    success = False
-                    error = f"{type(exc).__name__}: {exc}"
-                    artifacts.finish(success=False, outcome=error_outcome, error=error,
-                                     wall_seconds=time.perf_counter() - episode_started)
-                distance = outcome.get("distance_cm") if isinstance(outcome, Mapping) else None
-                returned_outcome_kind = outcome.get("outcome_kind") if isinstance(outcome, Mapping) else None
-                if not isinstance(returned_outcome_kind, str):
-                    returned_outcome_kind = None
-                termination = _termination_category(error, success, outcome_kind=exception_outcome_kind or returned_outcome_kind, attempt_outcome=artifacts.last_attempt_outcome)
-                results.append(LiveEpisodeResult(
-                    model, model_ids.get(model, model), scenario, seed, modality, success, str(episode_dir), error,
-                    time.perf_counter() - episode_started, artifacts.model_requests, artifacts.request_retries,
-                    artifacts.accepted_actions, distance, termination))
 
-    report = LiveMatrixReport(run_id, tuple(results))
-    _write_json(run_dir / "summary.json", {
-        "run_id": run_id,
-        "models": model_list,
-        "scenarios": scenario_list,
-        "seeds": seed_list,
-        "episode_count": len(results),
-        "success_rate_by_model": report.success_rate_by_model,
-        "metrics_by_model_scenario": report.metrics_by_model_scenario,
-        "episodes": report.episodes,
-    })
-    return report
+    def _episode_result(*, model, scenario, seed, modality, episode_dir, success, error,
+                        episode_started, artifacts, outcome, exception_outcome_kind):
+        distance = outcome.get("distance_cm") if isinstance(outcome, Mapping) else None
+        returned_outcome_kind = outcome.get("outcome_kind") if isinstance(outcome, Mapping) else None
+        if not isinstance(returned_outcome_kind, str):
+            returned_outcome_kind = None
+        termination = _termination_category(
+            error, success, outcome_kind=exception_outcome_kind or returned_outcome_kind,
+            attempt_outcome=artifacts.last_attempt_outcome)
+        return LiveEpisodeResult(
+            model, model_ids.get(model, model), scenario, seed, modality, success, str(episode_dir), error,
+            time.perf_counter() - episode_started, artifacts.model_requests, artifacts.request_retries,
+            artifacts.accepted_actions, distance, termination)
+
+    complete = False
+    interrupted_by: str | None = None
+    try:
+        tasks = {
+            (scenario, seed): task_factory(scenario, seed)
+            for scenario in scenario_list
+            for seed in seed_list
+        }
+        for model in model_list:
+            for scenario in scenario_list:
+                for seed in seed_list:
+                    episode_started = time.perf_counter()
+                    modality = modality_by_model[model]
+                    episode_dir = run_dir / _safe_component(model) / _safe_component(scenario) / f"seed-{seed}"
+                    manifest = {
+                        "run_id": run_id,
+                        "started_at_utc": datetime.now(timezone.utc).isoformat(),
+                        "model": model,
+                        "model_id": model_ids.get(model, model),
+                        "input_modality": modality,
+                        "task": tasks[(scenario, seed)],
+                        "scenario": scenario,
+                        "seed": seed,
+                        "variation_cm": variation_cm,
+                        "max_turns": max_turns,
+                        "structured_output": structured.get(model, True),
+                        "prompt_version": "bounded-rgbd-next-action-v5",
+                        "endpoint_host": urlparse(endpoint).hostname,
+                        "git_revision": _git_revision(),
+                        "versions": python_packages,
+                    }
+                    artifacts = EpisodeArtifacts(episode_dir, manifest)
+                    outcome: Mapping[str, Any] = {}
+                    success = False
+                    error: str | None = None
+                    exception_outcome_kind = None
+                    finished = False
+                    try:
+                        returned = episode_runner(
+                            model_id=model_ids.get(model, model),
+                            task=manifest["task"],
+                            scenario=scenario,
+                            seed=seed,
+                            variation_cm=variation_cm,
+                            max_turns=max_turns,
+                            include_image=modality == IMAGE_INPUT_MODALITY,
+                            structured_output=structured.get(model, True),
+                            session_id=f"roboarm-eval-{run_id}-{uuid.uuid4().hex}",
+                            on_observation=artifacts.record_observation,
+                            on_request=artifacts.on_request,
+                            on_action_result=artifacts.on_action_result,
+                        )
+                        if isinstance(returned, Mapping):
+                            outcome = returned
+                        elif hasattr(returned, "__dataclass_fields__"):
+                            outcome = asdict(returned)
+                        else:
+                            outcome = {"value": returned}
+                        success = bool(outcome.get("success", False))
+                        error = None
+                        artifacts.finish(success=success, outcome=outcome,
+                                         wall_seconds=time.perf_counter() - episode_started)
+                        finished = True
+                    except Exception as exc:
+                        raw_outcome_kind = getattr(exc, "outcome_kind", None)
+                        exception_outcome_kind = raw_outcome_kind if isinstance(raw_outcome_kind, str) else None
+                        error_outcome = {"outcome_kind": exception_outcome_kind} if exception_outcome_kind else {}
+                        success = False
+                        error = redact_text(f"{type(exc).__name__}: {exc}")
+                        artifacts.finish(success=False, outcome=error_outcome, error=error,
+                                         wall_seconds=time.perf_counter() - episode_started)
+                        finished = True
+                        if not continue_after_error:
+                            results.append(_episode_result(
+                                model=model, scenario=scenario, seed=seed, modality=modality,
+                                episode_dir=episode_dir, success=success, error=error,
+                                episode_started=episode_started, artifacts=artifacts, outcome=outcome,
+                                exception_outcome_kind=exception_outcome_kind))
+                            raise
+                    except BaseException as exc:
+                        success = False
+                        error = redact_text(f"{type(exc).__name__}: {exc}")
+                        if not finished:
+                            try:
+                                artifacts.finish(success=False, outcome={"aborted": True}, error=error,
+                                                 wall_seconds=time.perf_counter() - episode_started)
+                            except Exception:
+                                pass  # never mask the interrupt with a recording failure
+                        results.append(_episode_result(
+                            model=model, scenario=scenario, seed=seed, modality=modality,
+                            episode_dir=episode_dir, success=success, error=error,
+                            episode_started=episode_started, artifacts=artifacts, outcome=outcome,
+                            exception_outcome_kind=exception_outcome_kind))
+                        raise
+                    results.append(_episode_result(
+                        model=model, scenario=scenario, seed=seed, modality=modality,
+                        episode_dir=episode_dir, success=success, error=error,
+                        episode_started=episode_started, artifacts=artifacts, outcome=outcome,
+                        exception_outcome_kind=exception_outcome_kind))
+                    _, payload = _summary_payload(
+                        run_id, model_list, scenario_list, seed_list, results,
+                        complete=False, interrupted_by=None)
+                    _write_summary(run_dir, payload)
+        complete = True
+    except BaseException as exc:
+        interrupted_by = type(exc).__name__
+        raise
+    finally:
+        try:
+            _, payload = _summary_payload(
+                run_id, model_list, scenario_list, seed_list, results,
+                complete=complete, interrupted_by=interrupted_by)
+            _write_summary(run_dir, payload)
+        except Exception:
+            if interrupted_by is None:
+                raise  # normal path: surface summary-write IO errors
+    return LiveMatrixReport(run_id, tuple(results))
+
+
+def _matrix_estimate(*, model_count, scenario_count, seed_count, max_turns, policy) -> dict:
+    """Worst-case pre-run estimate from the resolved model-request policy.
+
+    ``policy.worst_case_seconds`` is nominal (every attempt times out at its
+    per-attempt timeout plus backoff ceilings; the socket timeout is not a
+    total deadline) and excludes simulator overhead. No dollar total is
+    computed: tokens-per-call and price units are unknown pre-run, so a
+    future cost estimate would be
+    ``Σ_models calls_m × (in_tokens × input_price + out_tokens × out_price) / unit``
+    once units/token expectations exist; per-candidate prices are instead
+    printed verbatim in ``main()``.
+    """
+    episodes_per_model = scenario_count * seed_count
+    episodes = model_count * episodes_per_model
+    calls = episodes * max_turns
+    return {
+        "episodes_per_model": episodes_per_model,
+        "episodes": episodes,
+        "max_policy_calls": calls,
+        "max_attempts": calls * policy.max_attempts,
+        "worst_case_seconds_per_turn": policy.worst_case_seconds,
+        "worst_case_seconds": calls * policy.worst_case_seconds,
+    }
 
 
 def main() -> None:
@@ -504,16 +638,44 @@ def main() -> None:
                         help="add image-capable Muse Ember 1.1 (may use paid allowance)")
     parser.add_argument("--model", action="append",
                         help="run an explicit image-capable model ID instead of catalog-discovered free image models")
+    parser.add_argument("--max-models", type=int, default=3,
+                        help="maximum models enrolled from catalog discovery when no --model is given; "
+                             "explicit --model selections are unaffected (default: 3)")
+    parser.add_argument("--yes", action="store_true",
+                        help="acknowledge the printed estimate and run a default enrollment larger than --max-models")
     args = parser.parse_args()
     if args.repeats < 1 or args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
         parser.error("repeats/max-turns must be positive and variation-cm must be in [0, 6]")
+    if args.max_models < 1:
+        parser.error("--max-models must be positive")
 
+    # Preflight: the catalog fetch doubles as the endpoint reachability probe
+    # (DNS/TCP/TLS/HTTP + parseable JSON on the provider host, no extra call).
+    # It does not prove the authenticated inference path accepts calls.
     # VLA capability evaluation requires an image-capable endpoint. Keep the
     # catalog parser broad for reporting, but exclude text-only candidates from
     # every runnable matrix.
-    free_models = tuple(item for item in discover_free_models() if item.supports_image)
+    try:
+        discovered = discover_free_models()
+    except (OSError, ValueError, HTTPException) as exc:
+        discovery_error = exc
+        discovered = ()
+    else:
+        discovery_error = None
+    free_models = tuple(item for item in discovered if item.supports_image)
+    # Unfiltered map for explicit-model verdicts: a known text-only free
+    # model must report "text-only", not "not a current free model".
+    by_id = {item.model_id: item for item in discovered}
+    if discovery_error is not None:
+        if not args.model and not args.include_muse:
+            parser.error(
+                f"live model catalog unavailable ({type(discovery_error).__name__}: {discovery_error}); "
+                f"infrastructure unavailable — retry when the provider is reachable, "
+                f"or use --include-muse to run {MODEL}")
+        print(f"warning: live catalog discovery failed ({type(discovery_error).__name__}: {discovery_error}); "
+              "continuing with explicit models only — catalog preflight did not pass, "
+              "inference calls may fail while the provider is unreachable", file=sys.stderr)
     if args.model:
-        by_id = {item.model_id: item for item in free_models}
         candidates = []
         for model_id in args.model:
             if model_id == MODEL:
@@ -521,6 +683,11 @@ def main() -> None:
                     model_id, MODEL_NAME, tuple(MODEL_INPUT_MODALITIES), MODEL_STRUCTURED_OUTPUT,
                     MODEL_INPUT_PRICE, MODEL_OUTPUT_PRICE,
                 ))
+            elif discovery_error is not None:
+                parser.error(
+                    f"model {model_id!r} cannot be verified: live catalog unavailable "
+                    f"({type(discovery_error).__name__}: {discovery_error}); "
+                    f"use --include-muse for {MODEL} or retry when the catalog is reachable")
             elif model_id in by_id:
                 candidate = by_id[model_id]
                 if not candidate.supports_image:
@@ -542,31 +709,55 @@ def main() -> None:
     model_ids: dict[str, str] = {}
     modalities: dict[str, str] = {}
     structured: dict[str, bool] = {}
+    prices: dict[str, tuple[float, float]] = {}
     for candidate in candidates:
         model_id = candidate.model_id
         if model_id == MODEL:
             label = f"{model_id}:rgb"
             labels.append(label)
             model_ids[label] = model_id
-            modalities[label] = "rgb+sensor_summary"
+            modalities[label] = IMAGE_INPUT_MODALITY
             structured[label] = candidate.structured_output
+            prices[label] = (candidate.input_price, candidate.output_price)
         else:
             labels.append(model_id)
             model_ids[model_id] = model_id
-            modalities[model_id] = "rgb+sensor_summary" if candidate.supports_image else "sensor_summary_only"
+            modalities[model_id] = IMAGE_INPUT_MODALITY
             structured[model_id] = candidate.structured_output
+            prices[model_id] = (candidate.input_price, candidate.output_price)
 
     scenarios = tuple(args.scenario or (
         "two_object_sort", "four_object_clutter", "tall_and_short", "occluded_pair",
         "edge_to_edge", "dense_cluster", "height_variety",
     ))
     seeds = tuple(range(args.seed_start, args.seed_start + args.repeats))
-    max_calls = len(labels) * len(scenarios) * len(seeds) * args.max_turns
+    policy = model_request_policy()
+    estimate = _matrix_estimate(
+        model_count=len(labels), scenario_count=len(scenarios), seed_count=len(seeds),
+        max_turns=args.max_turns, policy=policy)
+    enrollment = "explicit" if args.model else "default"
+    catalog_status = "unavailable-degraded" if discovery_error is not None else "ok"
     print(f"models={len(labels)} scenarios={len(scenarios)} seeds={len(seeds)} "
-          f"max_policy_calls={max_calls} max_turns={args.max_turns}")
+          f"episodes_per_model={estimate['episodes_per_model']} episodes={estimate['episodes']} "
+          f"max_policy_calls={estimate['max_policy_calls']} max_turns={args.max_turns} "
+          f"max_models={args.max_models} enrollment={enrollment} catalog_status={catalog_status}")
+    print(f"estimate_attempts={estimate['max_attempts']} "
+          f"worst_case_seconds_per_turn={estimate['worst_case_seconds_per_turn']:g} "
+          f"worst_case_time_s={estimate['worst_case_seconds']:g} "
+          f"worst_case_time_h={estimate['worst_case_seconds'] / 3600:g} "
+          "(nominal: every turn exhausts all attempts; excludes sim overhead)")
     for label in labels:
+        paid_flag = " paid_allowance_tokens_unknown=true" if model_ids[label] == MODEL else ""
         print(f"candidate={label} api_model={model_ids[label]} input={modalities[label]} "
-              f"structured_output={structured[label]}")
+              f"structured_output={structured[label]} "
+              f"input_price={prices[label][0]:g} output_price={prices[label][1]:g}{paid_flag}")
+
+    if not args.model and len(candidates) > args.max_models and not args.yes:
+        parser.error(
+            f"default enrollment is {len(candidates)} models, exceeding "
+            f"--max-models={args.max_models}: {', '.join(c.model_id for c in candidates)}. "
+            "Re-run with explicit --model <id> per model, a larger --max-models, "
+            "or --yes to acknowledge the estimate above")
 
     def task_factory(scenario: str, seed: int) -> str:
         scene = make_scenario(scenario, seed, args.variation_cm)

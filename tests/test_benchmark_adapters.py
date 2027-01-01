@@ -52,6 +52,30 @@ class BenchmarkAdapterTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     transform.point(bad)
 
+    def test_workspace_transform_rejects_invalid_origin_and_scale_at_construction(self):
+        for bad_origin in ((math.nan, 0, 0), (math.inf, 0, 0), (0, 0), (0, 0, 0, 9)):
+            with self.subTest(origin=bad_origin):
+                with self.assertRaisesRegex(ValueError, "origin"):
+                    WorkspaceTransform(origin_m=bad_origin)
+        for bad_scale in ((math.nan, 100, 100), (math.inf, 100, 100), (100, 100), (100, 100, 100, 9)):
+            with self.subTest(scale=bad_scale):
+                with self.assertRaisesRegex(ValueError, "scale"):
+                    WorkspaceTransform(origin_m=(0, 0, 0), scale=bad_scale)
+        for zero_scale in ((0, 100, 100), (100, 0, 100), (100, 100, 0)):
+            with self.subTest(scale=zero_scale):
+                with self.assertRaisesRegex(ValueError, "nonzero"):
+                    WorkspaceTransform(origin_m=(0, 0, 0), scale=zero_scale)
+        # A negative scale is a legitimate frame flip, not rejected.
+        flipped = WorkspaceTransform(origin_m=(0.6, 0, 0), scale=(-100.0, 100.0, 100.0))
+        self.assertTrue(np.allclose(flipped.point((0.45, 0.1, 0.1)), (15.0, 10.0, 10.0)))
+
+    def test_delta_xyz_action_rejects_invalid_current_point(self):
+        for bad_current in ((math.nan, 10, 10), (10, math.inf, 10), (10, 10, -math.inf),
+                            (10, 10), (10, 10, 10, 10)):
+            with self.subTest(current=bad_current):
+                with self.assertRaisesRegex(ValueError, "current point"):
+                    delta_xyz_action((0, 0, 0), bad_current)
+
     def test_absolute_xyz_action_ignores_orientation_tail(self):
         transform = WorkspaceTransform(origin_m=(0.15, -0.30, 0.625))
         action = absolute_xyz_action((0.45, 0.0, 0.675, 1.0, 2.0, 3.0), transform)

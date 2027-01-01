@@ -68,20 +68,24 @@ jobs:
           python -m benchmarks.live_evaluation --help
 
       - name: Benchmark smoke against a real PyBullet DIRECT frame
-        run: python -m benchmarks.smoke
+        run: python -m coverage run --append --source=roboarm,benchmarks -m benchmarks.smoke
 
-      # Baseline measured locally with coverage 7.18.1 on the commit that
-      # introduced this workflow: 81.2% over roboarm+benchmarks (76.4% before
-      # the accompanying test additions). The 80% floor sits just below that
-      # baseline to absorb tooling jitter; ratchet it up as coverage improves
-      # and never lower it silently -- a drop means tests were lost or new
-      # untested code landed, both of which should be addressed explicitly.
-      - name: Coverage report and threshold
+      # Generate even when an earlier step failed, so the artifacts below
+      # exist exactly when debugging a red run. A missing .coverage means
+      # the job failed before the coverage run started (e.g. compileall or
+      # the whitespace check); skip generation -- with a warning -- instead
+      # of failing again and masking the original error.
+      - name: Generate coverage report
+        if: always()
+        shell: bash
         run: |
+          if [[ ! -f .coverage ]]; then
+            echo "::warning::No .coverage data found; the job failed before the coverage run, so no coverage report can be generated."
+            exit 0
+          fi
           python -m coverage report -m
           python -m coverage report > coverage-report.txt
           python -m coverage xml -o coverage.xml
-          python -m coverage report --fail-under=80
 
       - name: Upload coverage report
         if: always()
@@ -92,3 +96,18 @@ jobs:
             coverage.xml
             coverage-report.txt
           if-no-files-found: warn
+
+      # Ratchet policy: the floor sits ~2 points below the measured
+      # baseline to absorb tooling jitter; ratchet it up as coverage
+      # improves and never lower it silently -- a drop means tests were
+      # lost or new untested code landed, both of which should be
+      # addressed explicitly.
+      # Measured on master 38b0e16 (coverage 7.18.1, 156 tests): unit
+      # tests alone 85.5% (2395/2801) because benchmarks/smoke.py ran
+      # outside `coverage run`; with the smoke step appended under
+      # coverage (smoke.py 41/41) the total is 87.0% (365 miss).
+      # Floor is 85% (~55 statements of headroom), up from 80%.
+      # Local reproduction: run the two coverage commands in order
+      # (the second uses --append) before `coverage report`.
+      - name: Coverage threshold
+        run: python -m coverage report --fail-under=85

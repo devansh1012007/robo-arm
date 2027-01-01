@@ -44,10 +44,15 @@ MODEL_REQUEST_BACKOFF_BASE_ENV = "ROBOARM_MODEL_BACKOFF_BASE_SECONDS"
 MODEL_REQUEST_BACKOFF_MAX_ENV = "ROBOARM_MODEL_BACKOFF_MAX_SECONDS"
 # Upper bounds guard against env typos (e.g. 1e9) turning one turn into an
 # hours-long hang: 600 s is 10x the default timeout and far above any
-# observed latency; 10 attempts is >3x the default count.
+# observed latency; 10 attempts is >3x the default count. Per-field caps
+# alone compose to 10*600 + 9*600 = 11400 s (~3.2 h), so the combined
+# nominal worst case is additionally capped at 600 s -- the same magnitude
+# as the largest single-field cap, ~3.3x the 183 s default, still leaving
+# room for slower endpoints (120 s x 3 attempts = 363 s).
 MODEL_REQUEST_TIMEOUT_UPPER_BOUND_SECONDS = 600.0
 MODEL_REQUEST_MAX_ATTEMPTS_UPPER_BOUND = 10
 MODEL_REQUEST_BACKOFF_UPPER_BOUND_SECONDS = 600.0
+MODEL_REQUEST_WORST_CASE_UPPER_BOUND_SECONDS = 600.0
 
 
 @dataclass(frozen=True)
@@ -107,6 +112,16 @@ class ModelRequestPolicy:
             )
         for attr, number in coerced.items():
             object.__setattr__(self, attr, number)
+        worst_case = self.worst_case_seconds
+        if worst_case > MODEL_REQUEST_WORST_CASE_UPPER_BOUND_SECONDS:
+            raise ValueError(
+                f"model request worst_case_seconds {worst_case!r}s exceeds combined cap "
+                f"{MODEL_REQUEST_WORST_CASE_UPPER_BOUND_SECONDS:g}s "
+                f"(timeout_seconds={timeout!r}, max_attempts={attempts!r}, "
+                f"backoff_base_seconds={coerced['backoff_base_seconds']!r}, "
+                f"backoff_max_seconds={coerced['backoff_max_seconds']!r}); "
+                "lower the combined worst case to fit"
+            )
 
     @staticmethod
     def _coerce_number(name: str, value) -> float:
@@ -161,6 +176,10 @@ def model_request_policy() -> ModelRequestPolicy:
     except ValueError as exc:
         # Re-raise with the offending variable named where validation failed.
         names = {
+            "worst_case_seconds": (
+                f"{MODEL_REQUEST_TIMEOUT_ENV}+{MODEL_REQUEST_MAX_ATTEMPTS_ENV}"
+                f"+{MODEL_REQUEST_BACKOFF_BASE_ENV}+{MODEL_REQUEST_BACKOFF_MAX_ENV}"
+            ),
             "timeout": MODEL_REQUEST_TIMEOUT_ENV,
             "max attempts": MODEL_REQUEST_MAX_ATTEMPTS_ENV,
             "backoff base": MODEL_REQUEST_BACKOFF_BASE_ENV,
@@ -170,6 +189,31 @@ def model_request_policy() -> ModelRequestPolicy:
             if label in str(exc):
                 raise ValueError(f"{env_name}: {exc}") from exc
         raise
+
+
+def model_request_policy_sources() -> dict[str, str]:
+    """Per-field provenance of ``model_request_policy()`` (#40).
+
+    ``"env"`` if the ``ROBOARM_MODEL_*`` variable is present with a
+    non-empty stripped value at resolution time, after
+    ``load_local_env()`` has run -- this includes ``.env``-file-sourced
+    values, which are indistinguishable from shell values by then and
+    must never be read as "shell-exported". ``"default"`` when absent,
+    empty, or whitespace-only, mirroring ``_env_float``/``_env_int``.
+    Presence only; values are never read beyond emptiness, so nothing
+    can leak through this helper.
+    """
+    load_local_env()
+
+    def source(name: str) -> str:
+        return "env" if os.getenv(name, "").strip() else "default"
+
+    return {
+        "timeout_seconds": source(MODEL_REQUEST_TIMEOUT_ENV),
+        "max_attempts": source(MODEL_REQUEST_MAX_ATTEMPTS_ENV),
+        "backoff_base_seconds": source(MODEL_REQUEST_BACKOFF_BASE_ENV),
+        "backoff_max_seconds": source(MODEL_REQUEST_BACKOFF_MAX_ENV),
+    }
 
 
 def supports_image(model_id: str, modalities=None) -> bool:

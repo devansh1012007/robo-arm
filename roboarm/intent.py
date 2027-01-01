@@ -27,7 +27,7 @@ from .settings import (
     load_local_env,
     model_request_policy,
 )
-from .types import Action, Observation
+from .types import Action, Observation, grasp_z_for_height
 
 load_local_env()
 _SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "").strip() or str(uuid.uuid4())
@@ -35,8 +35,15 @@ _SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "").strip() or str(uuid.uuid4())
 # (60 s per attempt, 3 attempts, jittered exponential backoff; ~183 s/turn worst).
 REQUEST_TIMEOUT_SECONDS = MODEL_REQUEST_TIMEOUT_SECONDS
 MAX_REQUEST_ATTEMPTS = MODEL_REQUEST_MAX_ATTEMPTS
-PROMPT_VERSION = "bounded-rgbd-next-action-v4"
+PROMPT_VERSION = "bounded-rgbd-next-action-v5"
 MAX_BATCH_ACTIONS = 5
+
+
+def _summary_median_surface_cm(obj):
+    """Median surface height for the sensor summary; null for legacy fakes
+    without the field (and for no-valid-point estimates)."""
+    median = getattr(obj, "median_surface_height_cm", None)
+    return round(median, 1) if median is not None else None
 
 
 def _backoff_delay(policy, attempt: int, rng) -> float:
@@ -227,7 +234,12 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                    session_id: str | None = None, on_request=None,
                    force_single: bool = False, request_timeout_seconds: float | None = None,
                    max_request_attempts: int | None = None, sleep=None, retry_rng=None) -> tuple[Action, ...]:
-    """Ask for one action or a short sequential plan grounded in this observation."""
+    """Ask for one action or a short sequential plan grounded in this observation.
+
+    ``on_request`` is an observer callback; if it raises, the failure is
+    recorded in the trace as ``callback_error``, a warning is printed, and
+    the return value / in-flight model exception is preserved unchanged.
+    """
     model_id = model_id or MODEL
     if include_image is None:
         include_image = "image" in MODEL_INPUT_MODALITIES
@@ -251,9 +263,13 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
     rng = random.Random() if retry_rng is None else retry_rng
     frame = observation.frame
     details = [{"id": o.object_id, "color": o.color, "workspace_cm": [round(o.x_cm, 1), round(o.y_cm, 1)],
-        "height_cm": round(o.height_cm, 1), "grasp_z_cm": round(max(o.height_cm, o.height_cm / 2 + 3.1), 1),
+        "height_cm": round(o.height_cm, 1), "grasp_z_cm": round(grasp_z_for_height(o.height_cm), 1),
         "width_cm": round(o.width_cm, 1), "depth_valid": o.depth_valid,
-        "segmentation_id": o.segmentation_id, "confidence": round(o.confidence, 2)} for o in observation.objects]
+        "segmentation_id": o.segmentation_id, "confidence": round(o.confidence, 2),
+        "source_frame": getattr(o, "source_frame", "primary"),
+        "visible_px": getattr(o, "visible_px", 0),
+        "depth_valid_fraction": round(getattr(o, "depth_valid_fraction", 1.0), 2),
+        "median_surface_cm": _summary_median_surface_cm(o)} for o in observation.objects]
     camera = {"frame_id": frame.frame_id, "captured_at": frame.captured_at,
         "width_px": frame.camera.width, "height_px": frame.camera.height,
         "depth_units": "metres camera-space Z", "segmentation_ids": "PyBullet body IDs; -1 background",
@@ -286,11 +302,21 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "Use one action when uncertain or when you need to inspect the result. ",
         "Use only the observed object and task. ",
         "Do not invent object coordinates: use metric estimates from the sensor summary. Keep all moves inside stated bounds. ",
-        "Grasp depth: fingertip tips sit about 3.1 cm below commanded z_cm, so descend to the object's grasp_z_cm "
-        "from the sensor summary (about height_cm, and at least height_cm/2+3.1 cm for short objects; "
-        "grasp_z_cm: descend to about this z_cm before closing) before closing, keeping tips below the object "
-        "top but above the table. Near grasp, descend and close as separate checked steps: do not close the "
-        "gripper from a hover z_cm above grasp_z_cm. If the target disappears or becomes a low-confidence "
+        "Grasp depth: height_cm is the estimated object top (highest visible point above the table; "
+        "a lower bound when only a side face is visible, indicated by median_surface_cm well below "
+        "height_cm and/or source_frame \"wrist\"). width_cm is the largest visible horizontal extent, "
+        "not an exact footprint for slivers. Objects with depth_valid=false or visible_px<5 have "
+        "unreliable coordinates: do not descend to or close on them; retain the last reliable "
+        "pose/grasp_z_cm or back off and re-observe; grasp_z_cm in the sensor summary is the "
+        "authoritative descend-to height for each object and already encodes "
+        "max(height_cm, height_cm/2+3.1); do not recompute it. Descend to grasp_z_cm before closing "
+        "- fingertip tips sit about 3.1 cm below commanded z_cm, so this keeps tips below the object "
+        "top but above the table (height_cm/2+3.1 is only how grasp_z_cm is derived for short "
+        "objects, never a separate descend target; do not substitute height_cm). Near grasp, "
+        "descend and close as separate checked steps in separate responses: descend to grasp_z_cm "
+        "in one response, wait for the next observation, then close in a later response. Never batch "
+        "a descend to grasp_z_cm and a close in the same response, and do not close the gripper "
+        "from a hover z_cm above grasp_z_cm. If the target disappears or becomes a low-confidence "
         "sliver at close approach, retain its last reliable x_cm/y_cm and grasp_z_cm from history or the "
         "earlier summary and centre with the wrist image; do not chase sliver x_cm/y_cm/height_cm, and back "
         "off and re-observe if it is lost. ",
@@ -386,6 +412,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "latency_seconds": None,
         "usage": None,
         "error": None,
+        "callback_error": None,
     }
     request = urllib.request.Request(BASE_URL.rstrip("/") + "/chat/completions", data=json.dumps(payload).encode(), headers={
         "Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "roboarm-demo/1.0",
@@ -527,7 +554,12 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         if on_request is not None:
             if request_trace["latency_seconds"] is None:
                 request_trace["latency_seconds"] = time.perf_counter() - request_started
-            on_request(request_trace)
+            try:
+                on_request(request_trace)
+            except Exception as exc:
+                if request_trace.get("callback_error") is None:
+                    request_trace["callback_error"] = f"{type(exc).__name__}: {exc}"
+                print(f"warning: on_request callback failed: {type(exc).__name__}: {exc}")
 
 
 def choose_action(task: str, observation: Observation, history=(), **kwargs) -> Action:

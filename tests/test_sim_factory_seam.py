@@ -14,11 +14,12 @@ from unittest.mock import Mock, patch
 from benchmarks.evaluation import evaluate_matrix
 from roboarm import backends, evaluation, harness
 from roboarm.backends import default_sim_factory
-from roboarm.constants import WORKSPACE_ORIGIN_M
+from roboarm.constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from roboarm.evaluation import evaluate_scenario, run_catalog
 from roboarm.scenarios import make_scenario, scenario_names
 from roboarm.sim import TableSim
 from roboarm.types import ActionResult, ObjectEstimate
+from roboarm.verification import PLACEMENT_SETTLE_STEPS
 
 _BODY_ID = 5
 _SCENE = make_scenario("two_object_sort")
@@ -27,16 +28,27 @@ _ACTION_KINDS = ["move", "move", "gripper", "move", "move", "gripper"]
 
 def _fake_sim(scene):
     """Minimal TableSim stand-in: records calls, accepts every action, and
-    reports the target resting at the scenario goal through a ``p`` shim."""
+    reports the target released, at rest, on the table, and at the scenario
+    goal through a ``p`` shim.
+
+    The shim serves every physics read the shared placement oracle
+    (``roboarm.verification.verify_placement``, reached through
+    ``evaluate_placement``) makes of a simulator: settle steps, pose,
+    velocity, and AABB, each addressed with the sim's ``client``.
+    """
     target = SimpleNamespace(object_id=scene.target_id, body_id=_BODY_ID)
+    at_goal = (WORKSPACE_ORIGIN_M[0] + scene.goal_xy_cm[0] / 100,
+               WORKSPACE_ORIGIN_M[1] + scene.goal_xy_cm[1] / 100, 0.0)
     sim = SimpleNamespace(
-        objects=(target,), held=None, client="fake-client",
+        objects=(target,), held=None, _grasp_constraint=None, client="fake-client",
+        table_z=TABLE_Z_M,
         capture=Mock(return_value=object()), close=Mock(),
-        p=SimpleNamespace(getBasePositionAndOrientation=Mock(return_value=(
-            (WORKSPACE_ORIGIN_M[0] + scene.goal_xy_cm[0] / 100,
-             WORKSPACE_ORIGIN_M[1] + scene.goal_xy_cm[1] / 100, 0.0),
-            (0.0, 0.0, 0.0, 1.0),
-        ))),
+        p=SimpleNamespace(
+            stepSimulation=Mock(),
+            getBasePositionAndOrientation=Mock(return_value=(at_goal, (0.0, 0.0, 0.0, 1.0))),
+            getBaseVelocity=Mock(return_value=((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))),
+            getAABB=Mock(return_value=((0.0, 0.0, TABLE_Z_M), (0.0, 0.0, TABLE_Z_M))),
+        ),
     )
 
     def execute(action):
@@ -64,6 +76,15 @@ def _perceive_target():
 
 
 class SimFactorySeamTests(unittest.TestCase):
+    def _assert_placement_reads_went_to(self, sim):
+        """The placement oracle's every physics read is addressed to the
+        injected sim (its ``p`` and ``client``), never to a PyBullet default."""
+        sim.p.getBasePositionAndOrientation.assert_called_once_with(_BODY_ID, physicsClientId="fake-client")
+        sim.p.getBaseVelocity.assert_called_once_with(_BODY_ID, physicsClientId="fake-client")
+        sim.p.getAABB.assert_called_once_with(_BODY_ID, -1, physicsClientId="fake-client")
+        sim.p.stepSimulation.assert_called_with(physicsClientId="fake-client")
+        self.assertEqual(sim.p.stepSimulation.call_count, PLACEMENT_SETTLE_STEPS)
+
     def test_patch_targets_still_name_the_real_tablesim_class(self):
         self.assertIs(backends.TableSim, TableSim)
         self.assertIs(evaluation.TableSim, TableSim)
@@ -100,7 +121,7 @@ class SimFactorySeamTests(unittest.TestCase):
         factory.assert_called_once_with(_SCENE, gui=True)
         perceive.assert_called_once_with(sim.capture.return_value)
         self.assertEqual([call.args[0].kind for call in sim.execute.call_args_list], _ACTION_KINDS)
-        sim.p.getBasePositionAndOrientation.assert_called_once_with(_BODY_ID, physicsClientId="fake-client")
+        self._assert_placement_reads_went_to(sim)
         sim.close.assert_called_once()
         self.assertIsNone(sim.held)
         self.assertTrue(outcome.success)
@@ -117,7 +138,7 @@ class SimFactorySeamTests(unittest.TestCase):
         self.assertEqual((scene, gui), (_SCENE, False))
         perceive.assert_called_once_with(sim.capture.return_value)
         self.assertEqual([call.args[0].kind for call in sim.execute.call_args_list], _ACTION_KINDS)
-        sim.p.getBasePositionAndOrientation.assert_called_once_with(_BODY_ID, physicsClientId="fake-client")
+        self._assert_placement_reads_went_to(sim)
         sim.close.assert_called_once()
         self.assertEqual((outcome.scenario, outcome.seed, outcome.target_id), ("two_object_sort", 0, "blue-cube"))
         self.assertTrue(outcome.success)

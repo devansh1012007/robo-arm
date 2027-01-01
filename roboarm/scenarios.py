@@ -5,7 +5,8 @@ from dataclasses import dataclass
 import math
 import random
 
-from .constants import WORKSPACE_HEIGHT_CM, WORKSPACE_ORIGIN_M, WORKSPACE_WIDTH_CM
+from .constants import WORKSPACE_HEIGHT_CM, WORKSPACE_WIDTH_CM
+from .verification import CATALOG_PLACEMENT_TOLERANCE_CM, PLACEMENT_SETTLE_STEPS, verify_placement
 
 
 # Jitter-validity constants (spawn rules only; placement-success tolerances
@@ -153,16 +154,28 @@ class PlacementEvaluation:
     actual_xy_cm: tuple[float, float]
     distance_cm: float
     success: bool
+    released: bool = False
+    on_table: bool = False
+    stationary: bool = False
+    level: str = "catalog"
 
 
-def evaluate_placement(sim, object_id: str, target_xy_cm: tuple[float, float], tolerance_cm: float = 5.0) -> PlacementEvaluation:
-    """Score final rigid-body position from physics state, independent of vision."""
+def evaluate_placement(sim, object_id: str, target_xy_cm: tuple[float, float],
+                       tolerance_cm: float = CATALOG_PLACEMENT_TOLERANCE_CM,
+                       *, settle_steps: int = PLACEMENT_SETTLE_STEPS) -> PlacementEvaluation:
+    """Score final placement via the ``catalog`` level of the shared oracle.
+
+    Thin delegate to ``verification.verify_placement``: success requires
+    released, on-table (AABB bottom gap), and stationary after settle, with
+    XY distance within ``tolerance_cm`` (5 cm by default). Catalog success is
+    not harness-strict success — the levels differ only in XY tolerance, and
+    episode success rates across the two harnesses are not comparable (see
+    the ``verification.py`` module docstring).
+    """
     if tolerance_cm < 0:
         raise ValueError("tolerance_cm must be non-negative")
-    obj = next((item for item in sim.objects if item.object_id == object_id), None)
-    if obj is None:
-        raise ValueError(f"unknown object_id {object_id!r}")
-    pos, _ = sim.p.getBasePositionAndOrientation(obj.body_id, physicsClientId=sim.client)
-    actual = ((pos[0] - WORKSPACE_ORIGIN_M[0]) * 100, (pos[1] - WORKSPACE_ORIGIN_M[1]) * 100)
-    distance = ((actual[0] - target_xy_cm[0]) ** 2 + (actual[1] - target_xy_cm[1]) ** 2) ** 0.5
-    return PlacementEvaluation(object_id, target_xy_cm, actual, distance, distance <= tolerance_cm)
+    verified = verify_placement(sim, object_id, target_xy_cm, level="catalog",
+                                tolerance_cm=tolerance_cm, settle_steps=settle_steps)
+    return PlacementEvaluation(object_id, target_xy_cm, verified.actual_xy_cm, verified.distance_cm,
+                               verified.success, verified.released, verified.on_table,
+                               verified.stationary, verified.level)

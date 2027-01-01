@@ -1,8 +1,12 @@
+import inspect
+import math
 import unittest
+from types import SimpleNamespace
 
+from roboarm.constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from roboarm.sim import TableSim
 from roboarm.types import Action
-from roboarm.verification import verify_placement
+from roboarm.verification import STRICT_PLACEMENT_TOLERANCE_CM, verify_placement
 
 
 class SafetyVerificationTests(unittest.TestCase):
@@ -11,6 +15,142 @@ class SafetyVerificationTests(unittest.TestCase):
 
     def tearDown(self):
         self.sim.close()
+
+    def test_verify_placement_strict_level_default_is_strict_constant(self):
+        # G10b (#23): tolerance_cm is a None sentinel resolved per level; the
+        # strict level adopts STRICT_PLACEMENT_TOLERANCE_CM (created by G3/#70),
+        # pinned behaviourally in test_strict_rejects_stationary_4cm_but_accepts_2cm.
+        default = inspect.signature(verify_placement).parameters["tolerance_cm"].default
+        self.assertIsNone(default)
+        self.assertEqual(STRICT_PLACEMENT_TOLERANCE_CM, 3.0)
+
+    def _place(self, sim, obj, x_cm, y_cm, centre_z_cm, velocity=(0, 0, 0), euler=(0, 0, 0)):
+        pos = (WORKSPACE_ORIGIN_M[0] + x_cm / 100, WORKSPACE_ORIGIN_M[1] + y_cm / 100,
+               sim.table_z + centre_z_cm / 100)
+        sim.p.resetBasePositionAndOrientation(obj.body_id, pos, sim.p.getQuaternionFromEuler(euler),
+                                              physicsClientId=sim.client)
+        sim.p.resetBaseVelocity(obj.body_id, velocity, (0, 0, 0), physicsClientId=sim.client)
+
+    def test_strict_rejects_stationary_4cm_but_accepts_2cm(self):
+        obj = self.sim.objects[0]
+        self._place(self.sim, obj, 34, 30, 2.5)
+        outcome = verify_placement(self.sim, obj.object_id, (30, 30))
+        self.assertFalse(outcome.success)
+        self.assertFalse(outcome.at_target)
+        self.assertTrue(outcome.released)
+        self.assertTrue(outcome.on_table)
+        self.assertTrue(outcome.stationary)
+        self.assertEqual(outcome.level, "strict")
+        self.assertAlmostEqual(outcome.distance_cm, 4.0, delta=0.1)
+        self.assertAlmostEqual(outcome.actual_xy_cm[0], 34.0, delta=0.1)
+        self._place(self.sim, obj, 32, 30, 2.5)
+        accepted = verify_placement(self.sim, obj.object_id, (30, 30))
+        self.assertTrue(accepted.success, accepted.detail)
+
+    def test_moving_object_judged_after_settle_not_instantly(self):
+        obj = self.sim.objects[0]
+        self._place(self.sim, obj, 30, 30, 2.5, velocity=(0.5, 0, 0))
+        instant = verify_placement(self.sim, obj.object_id, (30, 30), settle_steps=0)
+        self.assertFalse(instant.stationary)
+        self.assertFalse(instant.success)
+        self._place(self.sim, obj, 30, 30, 2.5, velocity=(0.5, 0, 0))
+        settled = verify_placement(self.sim, obj.object_id, (30, 30))
+        self.assertFalse(settled.success)
+        self.assertFalse(settled.at_target)
+        self.assertTrue(settled.stationary)
+        self.assertGreater(settled.distance_cm, STRICT_PLACEMENT_TOLERANCE_CM)
+        follow_up = verify_placement(self.sim, obj.object_id, (30, 30), settle_steps=0)
+        self.assertEqual(
+            (follow_up.success, follow_up.released, follow_up.at_target,
+             follow_up.on_table, follow_up.stationary),
+            (settled.success, settled.released, settled.at_target,
+             settled.on_table, settled.stationary))
+        self.assertAlmostEqual(follow_up.distance_cm, settled.distance_cm, places=9)
+
+    def test_airborne_at_goal_fails_instantly_passes_after_settle(self):
+        obj = self.sim.objects[0]
+        self._place(self.sim, obj, 30, 30, 12.5)
+        instant = verify_placement(self.sim, obj.object_id, (30, 30), settle_steps=0)
+        self.assertFalse(instant.on_table)
+        self.assertFalse(instant.success)
+        self._place(self.sim, obj, 30, 30, 12.5)
+        settled = verify_placement(self.sim, obj.object_id, (30, 30))
+        self.assertTrue(settled.success, settled.detail)
+        self.assertTrue(settled.on_table)
+
+    def test_tipped_tall_cube_resting_on_table_passes_on_table(self):
+        sim = TableSim([("tall-cube", "red", 30, 30, 10)])
+        try:
+            obj = sim.objects[0]
+            self._place(sim, obj, 30, 30, 2.5, euler=(math.pi / 2, 0, 0))
+            tipped = verify_placement(sim, obj.object_id, (30, 30))
+            self.assertTrue(tipped.on_table)
+            self.assertTrue(tipped.success, tipped.detail)
+            self._place(sim, obj, 30, 30, 5.0)
+            upright = verify_placement(sim, obj.object_id, (30, 30))
+            self.assertTrue(upright.on_table)
+            self.assertTrue(upright.success, upright.detail)
+        finally:
+            sim.close()
+
+    def test_released_requires_no_constraint_at_both_levels(self):
+        obj = self.sim.objects[0]
+        target = (obj.spawn_x_cm, obj.spawn_y_cm)
+        self.sim.held = obj
+        for level in ("strict", "catalog"):
+            held = verify_placement(self.sim, obj.object_id, target, level=level)
+            self.assertFalse(held.released)
+            self.assertFalse(held.success)
+        self.sim.held = None
+        self.sim._grasp_constraint = 999
+        for level in ("strict", "catalog"):
+            constrained = verify_placement(self.sim, obj.object_id, target, level=level,
+                                           settle_steps=0)
+            self.assertFalse(constrained.released)
+            self.assertFalse(constrained.success)
+        self.sim._grasp_constraint = None
+
+    def test_invalid_level_and_negative_settle_raise(self):
+        obj = self.sim.objects[0]
+        with self.assertRaises(ValueError):
+            verify_placement(self.sim, obj.object_id, (30, 30), level="bogus")
+        with self.assertRaises(ValueError):
+            verify_placement(self.sim, obj.object_id, (30, 30), settle_steps=-1)
+        with self.assertRaises(ValueError):
+            verify_placement(self.sim, obj.object_id, (30, 30), tolerance_cm=-1)
+        with self.assertRaises(ValueError):
+            verify_placement(self.sim, obj.object_id, (30, 30), height_tolerance_cm=-1)
+        with self.assertRaises(ValueError):
+            verify_placement(self.sim, "no-such-cube", (30, 30), settle_steps=0)
+
+    def test_on_table_falls_back_to_centre_z_without_getaabb(self):
+        # Stub sims without getAABB use the old upright centre-z formula.
+        class StubPhysics:
+            def __init__(self, pos):
+                self.pos = pos
+
+            def getBasePositionAndOrientation(self, body_id, physicsClientId=None):
+                return self.pos, (0, 0, 0, 1)
+
+            def getBaseVelocity(self, body_id, physicsClientId=None):
+                return (0, 0, 0), (0, 0, 0)
+
+            def getAABB(self, body_id, link_index, physicsClientId=None):
+                raise AttributeError("stub physics has no AABB")
+
+        def stub_sim(centre_z_cm):
+            obj = SimpleNamespace(object_id="stub-cube", body_id=1, height_cm=5.0)
+            pos = (WORKSPACE_ORIGIN_M[0] + 0.30, WORKSPACE_ORIGIN_M[1] + 0.30,
+                   TABLE_Z_M + centre_z_cm / 100)
+            return SimpleNamespace(objects=[obj], p=StubPhysics(pos), client=0,
+                                   table_z=TABLE_Z_M, held=None, _grasp_constraint=None)
+
+        resting = verify_placement(stub_sim(2.5), "stub-cube", (30, 30), settle_steps=0)
+        self.assertTrue(resting.on_table)
+        self.assertTrue(resting.success, resting.detail)
+        airborne = verify_placement(stub_sim(12.5), "stub-cube", (30, 30), settle_steps=0)
+        self.assertFalse(airborne.on_table)
+        self.assertFalse(airborne.success)
 
     def test_move_result_reports_measured_end_effector_error(self):
         result = self.sim.execute(Action("move", 35, 16, 15))

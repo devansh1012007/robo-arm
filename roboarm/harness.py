@@ -12,8 +12,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 import time
 from collections.abc import Callable
+from contextlib import ExitStack, redirect_stdout
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
@@ -31,11 +33,54 @@ from .settings import (
 )
 from .sim import TableSim
 from .types import ActionResult
-from .verification import verify_placement
+from .verification import STRICT_PLACEMENT_TOLERANCE_CM, verify_placement
 
 # Cap recorded diagnostic contact points so a dense contact patch cannot
 # bloat run artifacts; ``contact_points_truncated`` flags any capping.
 _DIAGNOSTIC_CONTACT_POINT_CAP = 32
+
+
+class _Tee:
+    """Fan stdout out to the caller's stream and the run's ``console.log`` (#96).
+
+    The artifact stream is best-effort (a full disk must never crash an
+    episode -- the harness's logging invariant) and flushes per write so
+    the file is live-readable mid-episode, like ``events.jsonl``; the
+    caller's stream keeps plain-print semantics, including propagating
+    its errors. ``console.log`` is unsanitized verbatim stdout by design
+    (scope: Python stdout only -- stderr and native PyBullet output are
+    not captured); file-first ordering means the artifact copy survives
+    a broken-pipe caller stdout. ``fileno`` is deliberately not
+    delegated (nothing in the episode path needs it).
+    """
+
+    def __init__(self, *streams):
+        self._streams = streams
+
+    def write(self, text):
+        for stream in self._streams[1:]:  # artifact file(s)
+            try:
+                stream.write(text)
+                stream.flush()
+            except Exception:
+                pass
+        self._streams[0].write(text)  # caller stdout: errors propagate as usual
+        return len(text)
+
+    def flush(self):
+        for stream in self._streams[1:]:
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        self._streams[0].flush()
+
+    def isatty(self):
+        return bool(getattr(self._streams[0], "isatty", lambda: False)())
+
+    @property
+    def encoding(self):
+        return getattr(self._streams[0], "encoding", None)
 
 
 def _workspace_pose(pos_m, table_z_m: float) -> dict:
@@ -60,8 +105,13 @@ def capture_diagnostic_ground_truth(sim, commanded_action=None) -> dict:
     Schema highlights (all ``not_model_visible``, diagnostic only):
     ``finger_joint_origins`` are the link 9/10 joint origins (NOT tips);
     ``fingertips`` are the true tips = lowest AABB corner per finger link,
-    with ``tip_z_above_table_cm`` and per-object/nearest-object top
-    clearance (negative = tip below the object top); ``objects`` carry
+    with ``tip_z_above_table_cm`` and clearance: the headline
+    ``tip_clearance_cm``/``nearest_object_*`` trio is footprint-gated (the
+    object whose AABB footprint contains the tip corner xy, or failing
+    that lies within one finger-AABB width of it; ``null`` plus a
+    ``tip_clearance_note`` when no footprint qualifies), while
+    ``tip_clearance_vs_objects_cm`` is ungated arithmetic vs every object
+    top (negative = tip below the object top); ``objects`` carry
     ``aabb``/``top_z_above_table_cm``/``size_cm``; ``gripper`` carries
     finger joint positions and the held-object offset; ``contact_points``
     list scene-object contacts capped at ``_DIAGNOSTIC_CONTACT_POINT_CAP``.
@@ -178,7 +228,9 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
         return payload
 
     objects: list[dict] = []
-    object_tops: list[tuple] = []  # (object_id, body_id, top_z_above_table_cm, centre_workspace_cm)
+    # (object_id, body_id, top_z_above_table_cm, centre_workspace_cm,
+    # footprint (min_workspace_cm, max_workspace_cm))
+    object_tops: list[tuple] = []
     try:
         for obj in getattr(sim, "objects", ()) or ():
             try:
@@ -197,7 +249,8 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
                     entry["top_z_above_table_cm"] = payload["top_z_above_table_cm"]
                     entry["size_cm"] = payload["size_cm"]
                     object_tops.append((entry["object_id"], body_id,
-                                        payload["top_z_above_table_cm"], entry["workspace_cm"]))
+                                        payload["top_z_above_table_cm"], entry["workspace_cm"],
+                                        (payload["min_workspace_cm"], payload["max_workspace_cm"])))
                 objects.append(entry)
             except Exception as exc:
                 objects.append({
@@ -242,19 +295,42 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
                 tip["lowest_point"] = _workspace_pose(lowest, table_z)
                 tip["tip_z_above_table_cm"] = tip_z
                 tip["z_above_table_cm"] = tip_z
+                tip_xy = tip["lowest_point"]["workspace_cm"]
+                # The tip point is the finger AABB min corner (#79 wont-fix);
+                # the finger body extends up to its full AABB size from there,
+                # so the near tier expands footprints by that size per axis.
+                sx, sy = float(payload["size_cm"][0]), float(payload["size_cm"][1])
                 clearance: dict = {}
-                nearest = None
-                for object_id, _body_id, top_z, centre_cm in object_tops:
+                winner = None  # (rank, object_id, top_z, value)
+                for order, (object_id, _body_id, top_z, centre_cm, footprint) in enumerate(object_tops):
                     value = round(tip_z - float(top_z), 3)
                     clearance[object_id if object_id is not None else _body_id] = value
-                    dist = math.dist(_workspace_pose(lowest, table_z)["workspace_cm"], centre_cm)
-                    if nearest is None or dist < nearest[0]:
-                        nearest = (dist, object_id, top_z, value)
+                    (min_x, min_y), (max_x, max_y) = footprint
+                    inside = min_x <= tip_xy[0] <= max_x and min_y <= tip_xy[1] <= max_y
+                    near = (min_x - sx <= tip_xy[0] <= max_x + sx
+                            and min_y - sy <= tip_xy[1] <= max_y + sy)
+                    if not (inside or near):
+                        continue
+                    rect_dx = max(min_x - tip_xy[0], 0.0, tip_xy[0] - max_x)
+                    rect_dy = max(min_y - tip_xy[1], 0.0, tip_xy[1] - max_y)
+                    rank = (0 if inside else 1, math.hypot(rect_dx, rect_dy),
+                            math.dist(tip_xy, centre_cm), order)
+                    if winner is None or rank < winner[0]:
+                        winner = (rank, object_id, top_z, value)
                 tip["tip_clearance_vs_objects_cm"] = clearance
-                if nearest is not None:
-                    tip["nearest_object_id"] = nearest[1]
-                    tip["nearest_object_top_z_above_table_cm"] = nearest[2]
-                    tip["tip_clearance_cm"] = nearest[3]
+                if winner is not None:
+                    tip["nearest_object_id"] = winner[1]
+                    tip["nearest_object_top_z_above_table_cm"] = winner[2]
+                    tip["tip_clearance_cm"] = winner[3]
+                else:
+                    tip["nearest_object_id"] = None
+                    tip["nearest_object_top_z_above_table_cm"] = None
+                    tip["tip_clearance_cm"] = None
+                    tip["tip_clearance_note"] = (
+                        "no object footprint contains tip xy or lies within one "
+                        f"finger-AABB width ({sx:.3g} x {sy:.3g} cm) of it; "
+                        "tip_clearance_cm is null (per-object dict remains "
+                        "ungated arithmetic)")
             tips.append(tip)
         gt["finger_joint_origins"] = origins
         gt["fingertips"] = tips
@@ -353,6 +429,12 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
         gt["contact_points_cap"] = _DIAGNOSTIC_CONTACT_POINT_CAP
         gt["contact_points_truncated"] = truncated
     except Exception as exc:
+        gt["contact_points"] = []
+        gt["contacting_body_ids"] = []
+        gt["contacting_object_ids"] = []
+        gt["contact_points_cap"] = _DIAGNOSTIC_CONTACT_POINT_CAP
+        gt["contact_points_truncated"] = False
+        gt["contacts_error"] = f"{type(exc).__name__}: {exc}"
         errors.append(f"contacts: {type(exc).__name__}: {exc}")
 
     if errors:
@@ -453,7 +535,10 @@ def run_episode(
     captured. Logging never alters the model-visible prompt or history,
     and a logging failure warns once and falls back to the null logger.
     Terminal exceptions carry an informational ``outcome_kind`` attribute;
-    their type and message are unchanged.
+    their type and message are unchanged. A user ``on_request`` callback
+    failure likewise warns once per turn, is recorded as ``callback_error``
+    in that turn's model-request event, and does not alter the episode
+    outcome (model errors, terminal outcomes).
     """
     selected_model = model_id or MODEL
     image_enabled = (
@@ -499,12 +584,10 @@ def run_episode(
     if logger is None:
         logger = NULL_LOGGER
     logger_directory = getattr(logger, "directory", None)
-    if logger_directory is not None:
-        print(f"run_artifacts={logger_directory}")
 
     logger_failed = False
     recording_total_s = 0.0
-    diagnostic_total_s = 0.0
+    diagnostic_captures_s: list[float] = []
 
     def _logger_active() -> bool:
         return not logger_failed and bool(getattr(logger, "is_enabled", True))
@@ -532,7 +615,8 @@ def run_episode(
         # The invariant: no active logger => zero simulator GT queries, and
         # a capture failure degrades to an errors payload, never a crash.
         # Capture time is attributed to diagnostic_s (not perception/recording).
-        nonlocal diagnostic_total_s
+        # Each capture's duration is appended individually (#96) so the
+        # summary can report count/max alongside the compat scalar sum.
         if not _logger_active():
             return None
         started = time.perf_counter()
@@ -542,7 +626,7 @@ def run_episode(
             return {"not_model_visible": True, "available": False,
                     "errors": [f"capture failed: {type(exc).__name__}: {exc}"]}
         finally:
-            diagnostic_total_s += time.perf_counter() - started
+            diagnostic_captures_s.append(round(time.perf_counter() - started, 6))
 
     def _timings(perception_s: float, inference_s: float, simulation_s: float) -> dict:
         return {
@@ -550,8 +634,35 @@ def run_episode(
             "inference_s": round(inference_s, 6),
             "simulation_s": round(simulation_s, 6),
             "recording_s": round(recording_total_s, 6),
-            "diagnostic_s": round(diagnostic_total_s, 6),
+            "diagnostic_s": round(sum(diagnostic_captures_s), 6),
+            "diagnostic_captures_s": list(diagnostic_captures_s),
         }
+
+    # Tee harness stdout into the run's console.log (#96), installed only
+    # for an active logger with a directory -- no-logger / disabled /
+    # scripted runs keep today's stdout exactly. The tee captures the
+    # caller's sys.stdout at install time, so caller-side redirection
+    # (e.g. tests wrapping run_episode) still receives every line.
+    # Open failure warns once on the still-unredirected stdout and the
+    # episode continues without a console file.
+    _console_stack = ExitStack()
+    if logger_directory is not None and _logger_active():
+        _console_fh = None
+        try:
+            _console_fh = open(Path(logger_directory) / "console.log", "w",
+                               encoding="utf-8", buffering=1)
+        except Exception as exc:
+            print(f"warning: console.log disabled for {logger_directory}: {exc}")
+        if _console_fh is not None:
+            _console_stack.callback(_console_fh.close)  # registered first ...
+            try:
+                _console_stack.enter_context(
+                    redirect_stdout(_Tee(sys.stdout, _console_fh)))  # ... exits last (LIFO)
+            except Exception as exc:
+                _console_stack.close()
+                print(f"warning: console.log disabled for {logger_directory}: {exc}")
+    if logger_directory is not None:
+        print(f"run_artifacts={logger_directory}")
 
     sim = None
     perception_total_s = 0.0
@@ -568,9 +679,23 @@ def run_episode(
         def _recorder_on_request(turn: int):
             def _callback(trace) -> None:
                 recorded_model_turns.add(turn)
-                _emit("log_model_call", turn, trace)
+                # Snapshot before the user callback so a mutating callback
+                # cannot rewrite the persisted trace (preserves the old
+                # emit-first insulation for top-level keys); the shallow
+                # copy is enough — the only key we merge in afterwards is
+                # callback_error itself.
+                logged_trace = dict(trace) if isinstance(trace, dict) else trace
                 if on_request is not None:
-                    on_request(trace)
+                    try:
+                        on_request(trace)
+                    except Exception as exc:
+                        error = f"{type(exc).__name__}: {exc}"
+                        if isinstance(logged_trace, dict):
+                            logged_trace["callback_error"] = error
+                        if isinstance(trace, dict):
+                            trace["callback_error"] = error
+                        print(f"warning: on_request callback failed on turn {turn}: {error}")
+                _emit("log_model_call", turn, logged_trace)
             return _callback
 
         def _synthesized_model_event(turn: int, observation, actions=(), error=None) -> None:
@@ -604,6 +729,7 @@ def run_episode(
                     "status_code": None,
                     "usage": None,
                     "error": error,
+                    "callback_error": None,
                     "recent_turns": list(history),
                     "sensor_summary": summary,
                     "user_text": json.dumps(summary),
@@ -669,6 +795,7 @@ def run_episode(
                     _synthesized_model_event(turn, observation, error=message)
                 if not message.startswith("model returned an invalid action:"):
                     raise
+                inference_total_s += time.perf_counter() - phase
                 reject_turn(turn, None, message)
                 force_single_next = True
                 continue
@@ -682,7 +809,8 @@ def run_episode(
             for index, action in enumerate(actions, start=1):
                 if action.kind == "done":
                     expected_goal = (
-                        f"expected goal ({scene.goal_xy_cm[0]:g}, {scene.goal_xy_cm[1]:g}) cm within 3 cm"
+                        f"expected goal ({scene.goal_xy_cm[0]:g}, {scene.goal_xy_cm[1]:g}) cm "
+                        f"within {STRICT_PLACEMENT_TOLERANCE_CM:g} cm"
                     )
                     if action.object_id is None or action.goal_xy_cm is None:
                         reject_turn(
@@ -695,24 +823,33 @@ def run_episode(
                     target = next(item for item in sim.objects if item.object_id == scene.target_id)
                     expected_visible_id = f"body-{target.body_id}"
                     if action.object_id != expected_visible_id:
-                        reject_turn(
-                            turn, action,
-                            f"completion claim named {action.object_id}; task target is {expected_visible_id}; {expected_goal}",
-                        )
+                        if target.body_id in {o.segmentation_id for o in observation.objects}:
+                            reason = (
+                                f"completion claim named {action.object_id}; "
+                                f"task target is {expected_visible_id}; {expected_goal}"
+                            )
+                        else:
+                            reason = (
+                                f"completion claim named {action.object_id}; "
+                                f"target is not currently visible — re-observe/re-identify from camera views; {expected_goal}"
+                            )
+                        reject_turn(turn, action, reason)
                         force_single_next = True
                         replan = True
                         break
                     distance = ((action.goal_xy_cm[0] - scene.goal_xy_cm[0]) ** 2 +
                                 (action.goal_xy_cm[1] - scene.goal_xy_cm[1]) ** 2) ** 0.5
-                    if distance > 3:
+                    if distance > STRICT_PLACEMENT_TOLERANCE_CM:
                         reject_turn(
                             turn, action,
-                            f"completion claim named a goal outside the task's 3 cm tolerance; {expected_goal}",
+                            f"completion claim named a goal outside the task's {STRICT_PLACEMENT_TOLERANCE_CM:g} cm tolerance; {expected_goal}",
                         )
                         force_single_next = True
                         replan = True
                         break
-                    verification = verify_placement(sim, scene.target_id, scene.goal_xy_cm)
+                    verification = verify_placement(
+                        sim, scene.target_id, scene.goal_xy_cm,
+                        tolerance_cm=STRICT_PLACEMENT_TOLERANCE_CM)
                     _emit(
                         "log_verification", turn, action, verification,
                         diagnostic=_diagnostic(action),
@@ -808,14 +945,19 @@ def run_episode(
         )
         raise
     finally:
-        if sim is not None:
-            sim.close()
+        # Nested finally (#96): the console tee is restored on every exit
+        # path even if sim.close() raises (the one unguarded call here).
         try:
-            logger.close()
-        except Exception as exc:
-            print(f"warning: run artifact close failed: {exc}")
-        if logger_directory is not None:
-            print(f"run_artifacts={logger_directory}")
+            if sim is not None:
+                sim.close()
+            try:
+                logger.close()
+            except Exception as exc:
+                print(f"warning: run artifact close failed: {exc}")
+            if logger_directory is not None:
+                print(f"run_artifacts={logger_directory}")
+        finally:
+            _console_stack.close()
 
 
 def main() -> None:

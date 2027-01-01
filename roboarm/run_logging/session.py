@@ -2,7 +2,7 @@
 
 ``RunLogger`` is the persistence-owning half of the logging facade. Callers
 (the harness/CLI) issue coarse ``log_*`` commands with plain payloads; this
-module owns file names, JSONL flushing, PNG/``.npz`` saving (via
+module owns file names, per-event JSONL flush+fsync, PNG/``.npz`` saving (via
 ``media``), chat artifacts (via ``chat_history``), diagnostic labelling
 (via ``diagnostics``), secret redaction (via ``sanitize``), and the
 terminal summary. It imports nothing from the simulation/model layers.
@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import numbers
+import os
 import platform
 import re
 import subprocess
@@ -34,7 +36,7 @@ from .chat_history import (
     reasoning_readable,
     reasoning_ref,
 )
-from .diagnostics import label_diagnostic
+from .diagnostics import DIAGNOSTICS_SCHEMA_VERSION, label_diagnostic
 from .media import save_png, save_sensor_npz
 from .sanitize import json_default, sanitize
 
@@ -42,17 +44,28 @@ from .. import settings
 
 
 def _model_request_policy_snapshot() -> dict[str, Any]:
-    """Effective request policy for the manifest; never raises, never leaks env values."""
+    """Effective request policy for the manifest; never raises, never leaks.
+
+    Per-variable ``*_source`` flags (#40) are presence-only ``"env"``
+    (shell or ``.env``-loaded) / ``"default"`` literals from
+    ``settings.model_request_policy_sources()``; computed inside the
+    same ``try`` so any failure yields the exact error shape below.
+    """
     try:
         policy = settings.model_request_policy()
+        sources = settings.model_request_policy_sources()
     except Exception as exc:  # message may embed the offending env value; record type only
         return {"available": False, "error_type": type(exc).__name__}
     return {
         "available": True,
         "timeout_seconds": policy.timeout_seconds,
+        "timeout_seconds_source": sources.get("timeout_seconds", "default"),
         "max_attempts": policy.max_attempts,
+        "max_attempts_source": sources.get("max_attempts", "default"),
         "backoff_base_seconds": policy.backoff_base_seconds,
+        "backoff_base_seconds_source": sources.get("backoff_base_seconds", "default"),
         "backoff_max_seconds": policy.backoff_max_seconds,
+        "backoff_max_seconds_source": sources.get("backoff_max_seconds", "default"),
         "worst_case_seconds": policy.worst_case_seconds,
     }
 
@@ -112,6 +125,38 @@ def _numeric(value: Any) -> float | int | None:
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
     return value
+
+
+def _diagnostic_timing_fields(timings: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Per-capture diagnostic timings (#96): count/max derived, scalar kept/filled.
+
+    Returns ``{}`` when no ``diagnostic_captures_s`` list was supplied
+    (legacy/direct callers), so those summaries are unchanged. When a
+    list is supplied it is normalized to finite non-negative 6-dp
+    floats; ``diagnostic_captures_max_s`` is ``None`` for an empty list
+    (measured-none, distinct from a measured 0.0 capture). A numeric
+    ``diagnostic_s`` supplied by the caller is kept (the harness
+    supplies ``round(sum(list), 6)``); otherwise it is filled from the
+    normalized list sum.
+    """
+    raw = (timings or {}).get("diagnostic_captures_s")
+    if not isinstance(raw, (list, tuple)):
+        return {}
+    values: list[float] = []
+    for value in raw:
+        if _numeric(value) is None:
+            continue
+        number = float(value)
+        if math.isfinite(number) and number >= 0:
+            values.append(round(number, 6))
+    fields: dict[str, Any] = {
+        "diagnostic_captures_s": values,
+        "diagnostic_captures_count": len(values),
+        "diagnostic_captures_max_s": max(values) if values else None,
+    }
+    if _numeric((timings or {}).get("diagnostic_s")) is None:
+        fields["diagnostic_s"] = round(sum(values), 6)
+    return fields
 
 
 # Attempt outcomes the recorder knows how to roll up (unknown outcomes are
@@ -184,10 +229,19 @@ class RunLogger:
         manifest = dict(manifest)
         manifest.setdefault("python_version", platform.python_version())
         manifest.setdefault("pybullet_version", _package_version("pybullet"))
+        # Writer-owned schema stamp (force-assigned, not setdefault): a
+        # stale caller-supplied value must not mislabel a new artifact.
+        # Absent from manifests written before versioning existed; there
+        # the presence of ``finger_joint_origins`` discriminates true
+        # tips from pre-PR#73 joint origins recorded under ``fingertips``
+        # (see diagnostics.py schema notes).
+        manifest["diagnostics_schema_version"] = DIAGNOSTICS_SCHEMA_VERSION
         # The manifest policy snapshot is resolved at episode start; each
         # per-turn trace also repeats the resolved values
         # (request_timeout_seconds/max_attempts/backoff_*), which is the
-        # mitigation for env-override provenance.
+        # mitigation for env-override provenance. The per-variable
+        # ``*_source`` flags in the snapshot are likewise at-start
+        # provenance only.
         manifest.setdefault(
             "timeout_policy_snapshot_source",
             "resolved_at_start_per_turn_trace_repeats_values")
@@ -222,6 +276,8 @@ class RunLogger:
         self._cost_backoff_seen = False
         self._cost_backoff_from_records = False
         self._cost_backoff_from_trace = False
+        self._synthesized_model_events = 0
+        self._events_sync_degraded = False
         self._events = self.events_path.open("w", encoding="utf-8")
         self._append("episode_start", None, {
             "task": self.manifest.get("task"),
@@ -245,10 +301,24 @@ class RunLogger:
             event["diagnostic_ground_truth"] = labelled
         self._event_count += 1
         self._events.write(json.dumps(sanitize(event), sort_keys=True, default=json_default) + "\n")
-        self._events.flush()
+        self._sync_events()
+
+    def _sync_events(self) -> None:
+        # Per-event flush+fsync makes the events timeline survive power
+        # loss, but durability is best-effort: an fsync failure (exotic
+        # filesystem, closed file) must never crash logging. Sets the
+        # degraded flag instead. Directory-entry durability for newly
+        # created files and fsync of other artifacts are a documented
+        # wontfix (#15) -- only events.jsonl data is synced.
+        try:
+            self._events.flush()
+            os.fsync(self._events.fileno())
+        except (OSError, ValueError):
+            self._events_sync_degraded = True
 
     def close(self) -> None:
         if not self._events.closed:
+            self._sync_events()
             self._events.close()
 
     # -- coarse-grained log commands (the caller-facing facade) ------------
@@ -326,6 +396,8 @@ class RunLogger:
         """Persist one full chat exchange (file + linked model_request event)."""
         trace = dict(trace) if isinstance(trace, Mapping) else {}
         self.model_requests += 1
+        if trace.get("synthesized_by_harness"):
+            self._synthesized_model_events += 1
         attempts = _safe_int(trace.get("attempts"))
         retries_raw = trace.get("retry_count")
         retries = _safe_int(retries_raw) if retries_raw is not None else max(0, attempts - 1)
@@ -614,10 +686,12 @@ class RunLogger:
                 "accepted_actions": self.accepted_actions,
                 "rejected_decisions": self.rejected_decisions,
                 "post_action_images": self._post_action_image_count,
+                "synthesized_model_events": self._synthesized_model_events,
             },
             "cost": self._cost_summary(),
             "timings": {
                 **dict(timings or {}),
+                **_diagnostic_timing_fields(timings),
                 "wall_seconds": wall_seconds,
                 "total_model_latency_s": round(self._model_latency_total_s, 6),
             },
@@ -626,13 +700,22 @@ class RunLogger:
                 "simulation_s is sim.execute only; inference_s includes the "
                 "request-trace callback; recording_s is artifact-writing time "
                 "and overlaps the surrounding phases (non-additive); "
-                "diagnostic_s is simulator ground-truth capture time."),
+                "diagnostic_s is simulator ground-truth capture time. "
+                "diagnostic_s is the sum of diagnostic_captures_s (each "
+                "ground-truth capture, in call order; "
+                "diagnostic_captures_count/diagnostic_captures_max_s are its "
+                "length and maximum, max null when there were no captures)."),
             "events_file": "events.jsonl",
             "manifest_file": "manifest.json",
             "images_dir": "images",
             "sensors_dir": "sensors",
             "chat_dir": "chat",
         }
+        # #96: surface the harness tee only when console.log was actually
+        # created (the harness opens it before finish() and closes it in
+        # its finally, so the file exists here exactly when teed).
+        if (self.directory / "console.log").is_file():
+            summary["console_file"] = "console.log"
         self._summary = sanitize(summary)
         try:
             self._append("episode_end", None, self._summary)
@@ -717,6 +800,17 @@ class RunLogger:
             f"Recording s (overlaps phases): {timings.get('recording_s')}  "
             f"Diagnostic s: {timings.get('diagnostic_s')}  "
             f"Model latency s: {timings.get('total_model_latency_s')}",
+        ]
+        if "diagnostic_captures_s" in timings:
+            lines.append(
+                f"- Diagnostic captures: count={timings.get('diagnostic_captures_count')}  "
+                f"max_s={timings.get('diagnostic_captures_max_s')}  "
+                "(per-capture list in summary.json timings.diagnostic_captures_s)")
+        if counts.get("synthesized_model_events"):
+            lines.append(
+                f"- Synthesized model events (no intent trace; system_prompt null by design): "
+                f"{counts.get('synthesized_model_events')}")
+        lines += [
             "",
             "## Cost and usage",
             "",
@@ -758,9 +852,16 @@ class RunLogger:
             "file in machine-readable form.",
             "- Events may carry `diagnostic_ground_truth` (simulator truth, "
             "`not_model_visible: true`). That section is offline diagnosis only and was never "
-            "included in the model prompt or sensor summary.",
-            "",
+            "included in the model prompt or sensor summary; its `fingertips` are true AABB "
+            "tips (`finger_joint_origins` are joint origins) -- see `diagnostics_schema_version` "
+            "in `manifest.json` for that schema.",
         ]
+        if summary.get("console_file"):
+            lines.append(
+                "- `console.log` -- harness stdout for the episode (turn/action/timing "
+                "lines), teed live when logging is enabled; Python stdout only "
+                "(stderr and native simulator output are not captured).")
+        lines.append("")
         return "\n".join(lines)
 
 

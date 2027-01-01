@@ -14,8 +14,8 @@ import argparse
 from dataclasses import dataclass
 from typing import Callable, Iterable, Mapping
 
-from benchmarks.live_evaluation import LiveMatrixReport, run_live_matrix
-from benchmarks.converted.common import write_golden_sidecars
+from benchmarks.converted.common import validate_image_model, write_golden_sidecars
+from benchmarks.live_evaluation import IMAGE_INPUT_MODALITY, LiveMatrixReport, run_live_matrix
 from roboarm.settings import MODEL
 from roboarm.scenarios import make_scenario
 
@@ -125,7 +125,7 @@ def run_calvin_agentic_cases(
         raise ValueError("case_ids must not contain duplicates")
     case_by_id = {case.case_id: case for case in cases}
     case_labels = tuple(case.case_id for case in cases)
-    modality = "rgb+sensor_summary" if include_image else "sensor_summary_only"
+    modality = IMAGE_INPUT_MODALITY
 
     if episode_runner is None:
         from roboarm.harness import run_episode
@@ -165,7 +165,9 @@ def main() -> None:
     )
     parser.add_argument("--case", action="append", choices=tuple(CALVIN_AGENTIC_CASES),
                         help="converted CALVIN lift case; repeat to evaluate both colors")
-    parser.add_argument("--model", default=MODEL)
+    parser.add_argument("--model", default=MODEL,
+                        help=f"image-capable model ID: configured default {MODEL!r} "
+                             "or a current free catalog vision model")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--variation-cm", type=float, default=2.0)
     parser.add_argument("--max-turns", type=int, default=12)
@@ -173,6 +175,10 @@ def main() -> None:
     args = parser.parse_args()
     if args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
         parser.error("--max-turns must be positive and --variation-cm in [0, 6]")
+    try:
+        validate_image_model(args.model)
+    except ValueError as exc:
+        parser.error(str(exc))
     report = run_calvin_agentic_cases(
         case_ids=args.case or ("lift_blue_block_table",), model_id=args.model,
         seeds=(args.seed,), artifact_root=args.artifact_root,
