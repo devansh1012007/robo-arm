@@ -10,6 +10,7 @@ from roboarm.settings import (
     MODEL_INPUT_MODALITIES,
     REQUIRE_IMAGE_INPUT,
     load_local_env,
+    model_request_policy_sources,
     supports_image,
 )
 
@@ -60,6 +61,44 @@ class LoadLocalEnvTests(unittest.TestCase):
                 self.assertEqual(os.environ["ROBOARM_TEST_GAMMA"], "three")
                 self.assertEqual(os.environ["ROBOARM_TEST_WITH_EQUALS"], "a=b")
                 self.assertNotIn("line-without-an-equals-sign", os.environ)
+
+
+class ModelRequestPolicySourceTests(unittest.TestCase):
+    def _sources_in_empty_cwd(self, env):
+        # Empty temp CWD so no repo-root ./.env can setdefault values in.
+        with tempfile.TemporaryDirectory() as tmp:
+            previous = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with patch.dict(os.environ, env, clear=True):
+                    return model_request_policy_sources()
+            finally:
+                os.chdir(previous)
+
+    def test_absent_variables_are_default(self):
+        self.assertEqual(self._sources_in_empty_cwd({}), {
+            "timeout_seconds": "default",
+            "max_attempts": "default",
+            "backoff_base_seconds": "default",
+            "backoff_max_seconds": "default",
+        })
+
+    def test_whitespace_is_default_and_present_value_is_env_per_field(self):
+        sources = self._sources_in_empty_cwd({
+            "ROBOARM_MODEL_TIMEOUT_SECONDS": "  ",
+            "ROBOARM_MODEL_MAX_ATTEMPTS": "60",
+            "ROBOARM_MODEL_BACKOFF_BASE_SECONDS": "1",
+        })
+        self.assertEqual(sources, {
+            "timeout_seconds": "default",
+            "max_attempts": "env",
+            "backoff_base_seconds": "env",
+            "backoff_max_seconds": "default",
+        })
+
+    def test_empty_string_is_default(self):
+        sources = self._sources_in_empty_cwd({"ROBOARM_MODEL_TIMEOUT_SECONDS": ""})
+        self.assertEqual(sources["timeout_seconds"], "default")
 
 
 if __name__ == "__main__":

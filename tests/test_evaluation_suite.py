@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from roboarm.evaluation import evaluate_scenario, run_catalog
 from roboarm.scenarios import make_scenario, scenario_names
-from roboarm.types import ActionResult
+from roboarm.types import ActionResult, grasp_z_for_height
 
 
 class EvaluationSuiteTests(unittest.TestCase):
@@ -60,6 +60,31 @@ class EvaluationSuiteTests(unittest.TestCase):
         self.assertFalse(invisible.success)
         self.assertEqual(invisible.action_count, 0)
         self.assertEqual(invisible.trace, ())
+
+    def test_depth_invalid_target_is_not_visible_to_scripted_baseline(self):
+        from dataclasses import replace
+
+        from roboarm.perception import perceive as real_perceive
+
+        def invalid(frame):
+            obs = real_perceive(frame)
+            return SimpleNamespace(
+                objects=tuple(replace(o, depth_valid=False) for o in obs.objects))
+
+        with patch("roboarm.evaluation.perceive", side_effect=invalid):
+            outcome = evaluate_scenario("two_object_sort")
+        self.assertFalse(outcome.success)
+        self.assertEqual(outcome.action_count, 0)
+        self.assertEqual(outcome.trace, ())
+        self.assertEqual(outcome.detail, "target not visible to camera/perception")
+
+    def test_grasp_z_for_height_matches_pr69_arithmetic(self):
+        self.assertAlmostEqual(grasp_z_for_height(5), 5.6)
+        self.assertAlmostEqual(grasp_z_for_height(8), 8.0)
+        self.assertAlmostEqual(grasp_z_for_height(3), 4.6)
+        self.assertAlmostEqual(grasp_z_for_height(4), 5.1)
+        self.assertAlmostEqual(grasp_z_for_height(0), 3.1)
+        self.assertAlmostEqual(grasp_z_for_height(6.2), 6.2)
 
     def test_catalog_reports_per_stage_for_every_selected_scene(self):
         outcomes = run_catalog(max_tasks=2)

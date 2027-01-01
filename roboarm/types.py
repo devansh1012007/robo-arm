@@ -32,22 +32,47 @@ class CameraFrame:
     auxiliary_frames: tuple[CameraFrame, ...] = ()
 
 
+def grasp_z_for_height(height_cm: float) -> float:
+    """Descend-to height for grasping an object of the given top height.
+
+    ``height_cm`` is the estimated object top (see :class:`ObjectEstimate`);
+    fingertip tips sit about 3.1 cm below the commanded z, so this keeps
+    tips in ``[height_cm / 2, height_cm)`` — below the top and above the
+    table.  Single source of truth for intent and the scripted baseline;
+    the wider tip/table contract remains #20's (sim guard).
+    """
+    return max(height_cm, height_cm / 2 + 3.1)
+
+
 @dataclass(frozen=True)
 class ObjectEstimate:
     """One colour-matched segmented object in a single frame.
 
-    Semantics (audit #19): ``x_cm``/``y_cm``/``height_cm`` are the median
-    unprojected point of the object's valid-depth pixels in the source
-    frame, expressed in workspace cm / above-table cm.  ``height_cm`` is
-    therefore the median visible-surface height: it equals the object's
-    top height when the top face dominates (top-down primary and
-    close-approach wrist views), but can sit below the top for oblique
-    side views.  ``width_cm`` is the visible pixel-bbox width at median
-    depth, not a measured footprint.  ``visible_px`` is the valid-depth
-    pixel count in ``source_frame`` ("primary" or "wrist"), ``bbox_px``
-    is the inclusive ``(min_col, min_row, max_col, max_row)`` of those
-    pixels in the source frame, and ``depth_valid_fraction`` is the
-    fraction of the object's segmented pixels with usable depth.
+    Semantics (audit #19): ``x_cm``/``y_cm`` are the median unprojected
+    point of the object's valid-depth pixels in the source frame, in
+    workspace cm.  ``height_cm`` is the visible top height: the highest
+    valid point above the table (point-cloud top from segmentation+depth,
+    never a ground-truth body AABB).  It equals the object's current top
+    whenever any top pixel is visible; otherwise it is a lower bound
+    (side-only views).  Max-z cannot exceed the true top while
+    segmentation/depth are renderer-exact (#29 oracle sensing); if noisy
+    depth is ever modelled, revisit max-z in favour of a percentile.
+    ``median_surface_height_cm`` (appended last, default ``None``) is the
+    median visible-surface height, retained as a diagnostic: a large
+    ``height_cm - median_surface_height_cm`` gap indicates an oblique or
+    side view.  ``None`` iff there are no valid points.  ``width_cm`` is
+    the largest visible horizontal extent (max world x/y span of valid
+    points, 0.0 with fewer than 2 valid points); for slivers it is a
+    lower bound and for yawed/tipped bodies it overestimates (AABB
+    diagonal).  ``visible_px`` is the valid-depth pixel count in
+    ``source_frame`` ("primary" or "wrist"), ``bbox_px`` is the inclusive
+    ``(min_col, min_row, max_col, max_row)`` of those pixels in the source
+    frame (``None`` iff no valid points), and
+    ``depth_valid_fraction`` is the fraction of the object's segmented
+    pixels with usable depth.  Emission requires >= 5 segmented pixels;
+    ``depth_valid`` is ``visible_px >= 5 and depth_valid_fraction >= 0.5``
+    (objects with 0-4 valid pixels are emitted flagged, with 0.0
+    placeholder coordinates when there are no valid points).
     """
 
     object_id: str
@@ -65,6 +90,7 @@ class ObjectEstimate:
     source_frame: Literal["primary", "wrist"] = "primary"
     bbox_px: tuple[int, int, int, int] | None = None
     depth_valid_fraction: float = 1.0
+    median_surface_height_cm: float | None = None
 
 
 @dataclass(frozen=True)

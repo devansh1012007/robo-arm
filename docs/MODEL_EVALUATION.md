@@ -73,6 +73,16 @@ Run the full seven-scenario, three-seed image-conditioned suite:
 ```
 
 For a shorter diagnostic pilot, pass two scenarios and two seeds explicitly.
+Default (catalog-discovered) enrollment is capped by `--max-models`
+(default 3): a larger default enrollment fails before any episode or
+artifact is created unless `--yes` acknowledges the estimate or
+`--max-models` is raised; explicit `--model` selections are unaffected and
+enrollment is never silently truncated. The runner always prints a pre-run
+estimate (episodes, policy calls, transport attempts, and the nominal
+worst-case time from the resolved model-request policy, excluding sim
+overhead) and each candidate's stored input/output prices verbatim — no
+fabricated dollar total, and the paid Muse allowance token cost is flagged
+as unknown.
 The runner prints the episode count and policy-call upper bound before running,
 then per-scenario successes/denominators, Wilson 95% intervals, request count,
 retry count, accepted actions, and mean episode time. Each episode has a JSONL
@@ -88,21 +98,38 @@ episode record per model/task/seed. Store:
 - run configuration, UTC start, Git commit, Python/dependency versions,
   endpoint hostname, model ID, task, seed, scenario, variation, prompt version,
   call/action budget, and input modality;
-- each RGB frame as PNG and matching metric depth and segmentation arrays;
+- each observation as a compressed `.npz` bundle (`turn-NNN-<stage>.npz`:
+  `rgb` uint8, `depth_m` float32, `segmentation_ids` int32, plus
+  `auxiliary_<i>_*` equivalents for wrist views) with a sibling
+  `<stem>.json` sensor summary (open the array with
+  `numpy.load(path)["rgb"]`);
 - sensor summary and exact system/user text sent, excluding credentials,
-  authorization/session headers, and image base64 (the PNG is stored separately);
+  authorization/session headers, and image base64 (the RGB/depth/segmentation
+  arrays are stored in the `.npz` bundle, not as base64 or PNG);
 - raw model text, parsed action, request status, attempts, latency, and provider
   usage if returned;
 - simulator action result and IK error, plus final independent oracle checks;
 - error/termination reason and episode wall time.
 
+This is the live-benchmark layout written by `EpisodeArtifacts`
+(`benchmarks/live_evaluation.py`). It is distinct from single CLI `--model`
+runs, whose run logger (`roboarm/run_logging/`) additionally writes per-view
+PNGs under `images/` alongside `sensors/*.npz` (see `README.md` §Run logs and
+artifacts); the live matrix's default runner passes no `artifact_dir` to
+`run_episode`, so campaigns get the `.npz`+JSON layout above only.
+
 Input/output artifacts can contain prompts and provider responses. Keep them
 local and do not commit them. These trials use synthetic scenes and should not
 include personal data.
 
-## Current image-conditioned full-suite results
+## 2026-12-31 image-conditioned full-suite results (20 s/attempt policy)
 
-Run completed on 2026-12-31 with run ID `20261231T070005Z-ae6f4c5c`. It used `muse-ember-1.1`, RGB plus the metric sensor summary, seeds 0–2, 2 cm variation, and a 12-turn cap. All seven RoboArm scenarios were run once per seed (21 episodes), with a 20-second per-request timeout, three attempts, and exponential backoff. The fixed physics oracle determined success.
+This section is historical, not a current-policy score: no full-suite
+results under the current 60-second per-attempt policy exist yet, and a
+live re-run is required to produce them. See
+[failure analysis](BENCHMARK_FAILURE_ANALYSIS.md).
+
+Run completed on 2026-12-31 with run ID `20261231T070005Z-ae6f4c5c`. It used `muse-ember-1.1`, RGB plus the metric sensor summary, seeds 0–2, 2 cm variation, and a 12-turn cap. All seven RoboArm scenarios were run once per seed (21 episodes), with a 20-second per-attempt timeout, three attempts, and exponential backoff. The fixed physics oracle determined success.
 
 | Overall | Verified success | 95% Wilson interval | Model requests | Transport retries | Accepted actions | Mean episode time |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -119,6 +146,8 @@ Run completed on 2026-12-31 with run ID `20261231T070005Z-ae6f4c5c`. It used `mu
 | `height_variety` | 1/3 (33.3%) | 6.1–79.2% | 16 | 5 | 13 | 89.0 s |
 
 This is a screening result, not a model ranking: each task has only three seeds, and the model is the sole eligible image-capable candidate found in the current OpenCode Go catalog. The failure causes are material to interpretation: 12 episodes ended on model read timeout, two on DNS lookup failure, three on IK error above the simulator's 2 cm acceptance bound, and one on a missed grasp. Three episodes passed the placement oracle. The retry layer did recover from transient request failures in some episodes; 47 extra transport attempts were recorded across 106 model requests. See [failure analysis](BENCHMARK_FAILURE_ANALYSIS.md) for the action items derived from the event traces.
+
+**Oracle-change note (#23):** the 3/21 above was scored with the pre-#23 harness oracle (upright-centre-z on-table check, instant velocity snapshot). RoboArm now uses one shared placement oracle with `strict` (3 cm, harness) and `catalog` (5 cm, scripted baseline) levels differing only in tolerance; both measure released / AABB on-table / stationary after a 120-step settle. Pre-change catalog scores used a 5 cm XY-only rule. Success rates are not directly comparable across oracle versions or across levels — re-run the campaign (and `benchmarks.evaluation --repeats 5` for the catalog) to refresh baselines under the current oracle before drawing comparisons. Old raw distances in recorded traces remain re-thresholdable for XY, but old traces lack on-table/stationary components and cannot be retroactively rescored.
 
 Artifacts are local at `artifacts/live-evaluation/full-suite/20261231T070005Z-ae6f4c5c/` and remain git-ignored. `summary.json` contains the aggregate counts; each episode's `events.jsonl` preserves model attempts, action results, and its terminal error. These are RoboArm task scores, not official LIBERO, CALVIN, or SIMPLER results.
 

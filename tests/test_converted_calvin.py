@@ -1,16 +1,29 @@
 """Tests for CALVIN instruction probes routed through RoboArm's agentic matrix."""
+import contextlib
+import io
 import json
 from pathlib import Path
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
+from urllib.error import URLError
 
 from benchmarks.converted.calvin_agentic import (
     CALVIN_AGENTIC_CASES,
     adapted_task,
     get_case,
     harness_gold,
+    main,
     run_calvin_agentic_cases,
 )
+from benchmarks.model_catalog import ModelCandidate
+from roboarm.settings import MODEL
+
+
+def _text_candidate(model_id="text-model"):
+    return ModelCandidate(model_id, model_id, ("text",), True, 0.0, 0.0)
 
 
 class ConvertedCalvinTests(unittest.TestCase):
@@ -75,6 +88,33 @@ class ConvertedCalvinTests(unittest.TestCase):
             get_case("open_drawer")
         with self.assertRaisesRegex(ValueError, "supported"):
             run_calvin_agentic_cases(case_ids=("turn_on_led",), episode_runner=lambda **_: {"success": True})
+
+
+    def test_main_rejects_text_only_model_before_run(self):
+        stderr = io.StringIO()
+        with patch("benchmarks.converted.common.discover_free_models",
+                   return_value=(_text_candidate(),)), \
+                patch("benchmarks.converted.calvin_agentic.run_calvin_agentic_cases") as run_mock, \
+                patch.object(sys, "argv", ["prog", "--model", "text-model"]), \
+                contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                main()
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("text-only", stderr.getvalue())
+        self.assertIn("text-model", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertEqual(run_mock.call_count, 0)
+
+    def test_main_default_model_shortcut_skips_discovery(self):
+        discover = Mock(side_effect=URLError("catalog down"))
+        run_mock = Mock(return_value=SimpleNamespace(episodes=()))
+        with patch("benchmarks.converted.common.discover_free_models", discover), \
+                patch("benchmarks.converted.calvin_agentic.run_calvin_agentic_cases", run_mock), \
+                patch.object(sys, "argv", ["prog"]):
+            main()
+        self.assertEqual(discover.call_count, 0)
+        self.assertEqual(run_mock.call_count, 1)
+        self.assertEqual(run_mock.call_args.kwargs["model_id"], MODEL)
 
 
 if __name__ == "__main__":

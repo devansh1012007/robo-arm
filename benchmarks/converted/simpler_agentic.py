@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from roboarm.scenarios import make_scenario
-from benchmarks.live_evaluation import run_live_matrix
-from benchmarks.converted.common import write_golden_sidecars
+from benchmarks.converted.common import validate_image_model, write_golden_sidecars
+from benchmarks.live_evaluation import IMAGE_INPUT_MODALITY, run_live_matrix
 from roboarm.settings import MODEL
 
 
@@ -118,21 +118,20 @@ def run_case(
     variation_cm: float = 2.0,
     max_turns: int = 12,
     artifact_root: str | Path = "artifacts/live-evaluation/simpler-surrogates",
-    modality: str = "rgb+sensor_summary",
+    modality: str = IMAGE_INPUT_MODALITY,
+    episode_runner=None,
 ):
     """Run one converted case through RoboArm's live LLM-action harness.
 
     Model inference is real and requires the credentials configured by RoboArm.
     Callers should use one seed and no more than 12 turns for smoke runs.
     """
-    if "image" not in modality.lower() and "rgb" not in modality.lower():
-        raise ValueError("image input is required for VLA evaluation")
     case = get_case(source_task_id)
     report = run_live_matrix(
         models=(model_id,),
         scenarios=(case.scenario,),
         seeds=(seed,),
-        artifact_root=artifact_root,
+        artifact_root=artifact_root, episode_runner=episode_runner,
         task_factory=lambda _scenario, _seed: case.prompt,
         modality_by_model={model_id: modality},
         model_ids_by_label={model_id: model_id},
@@ -148,7 +147,9 @@ def main() -> None:
         description="Run a SIMPLER-shaped tabletop task through RoboArm's LLM harness"
     )
     parser.add_argument("--case", choices=tuple(SURROGATE_CASES), default="google_robot_pick_coke_can")
-    parser.add_argument("--model", default=MODEL)
+    parser.add_argument("--model", default=MODEL,
+                        help=f"image-capable model ID: configured default {MODEL!r} "
+                             "or a current free catalog vision model")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--variation-cm", type=float, default=2.0)
     parser.add_argument("--max-turns", type=int, default=12)
@@ -156,6 +157,10 @@ def main() -> None:
     args = parser.parse_args()
     if args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
         parser.error("--max-turns must be positive and --variation-cm must be in [0, 6]")
+    try:
+        modality = validate_image_model(args.model)
+    except ValueError as exc:
+        parser.error(str(exc))
     case = get_case(args.case)
     print(f"translated_task={case.source_task_id} model={args.model}")
     print(f"prompt={case.prompt}")
@@ -163,7 +168,7 @@ def main() -> None:
     report = run_case(
         args.case, model_id=args.model, seed=args.seed, variation_cm=args.variation_cm,
         max_turns=args.max_turns, artifact_root=args.artifact_root,
-        modality="rgb+sensor_summary",
+        modality=modality,
     )
     for episode in report.episodes:
         print(f"success={episode.success} error={episode.error} artifact_dir={episode.artifact_dir}")

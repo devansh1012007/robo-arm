@@ -1,4 +1,17 @@
-"""Physics-state checks for completed pick, place, and release operations."""
+"""Shared placement oracle with strict/catalog levels.
+
+Two levels share every measurement below and differ only in XY tolerance:
+``strict`` (3 cm, harness done-claim acceptance — ``harness.py``) and
+``catalog`` (5 cm, scripted-baseline scoring — ``scenarios.evaluate_placement``).
+Strict success implies catalog success at the same settled state; episode
+success *rates* across the two harnesses are still not comparable (different
+callers, surrounding predicates, and agents). ``on_table`` is the AABB bottom
+gap to the table surface; measurement happens after ``settle_steps`` physics
+steps, which advances the whole sim (the arm holds its last motor targets),
+so a rejected done-claim replans from the settled state the next observation
+shows. The ``released`` definition (no held object and no grasp constraint)
+is sound only under the sim's single-grasp-constraint invariant in ``sim.py``.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -16,34 +29,66 @@ class PlacementVerification:
     stationary: bool
     distance_cm: float
     detail: str
+    actual_xy_cm: tuple[float, float] = (0.0, 0.0)  # measured centre, workspace cm
+    level: str = "strict"                            # "strict" | "catalog"
 
 
-def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *,
-                     tolerance_cm: float = 3.0, height_tolerance_cm: float = 1.5,
+# Default XY window of the strict (harness done-claim) level; created by
+# G3/#70 and adopted here as the strict level default — do not redefine.
+STRICT_PLACEMENT_TOLERANCE_CM = 3.0
+CATALOG_PLACEMENT_TOLERANCE_CM = 5.0
+PLACEMENT_SETTLE_STEPS = 120  # 0.5 s at sim's 1/240 timestep, mirrors gripper-open step count
+
+_LEVEL_TOLERANCES_CM = {"strict": STRICT_PLACEMENT_TOLERANCE_CM, "catalog": CATALOG_PLACEMENT_TOLERANCE_CM}
+
+
+def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, level: str = "strict",
+                     tolerance_cm: float | None = None, height_tolerance_cm: float = 1.5,
                      max_linear_speed_m_s: float = 0.03,
-                     max_angular_speed_rad_s: float = 0.5) -> PlacementVerification:
+                     max_angular_speed_rad_s: float = 0.5,
+                     settle_steps: int = PLACEMENT_SETTLE_STEPS) -> PlacementVerification:
     """Verify release and placement from Bullet state, without model-provided claims.
 
     The target uses the simulator's workspace coordinates. Success requires the
     named object to be released, horizontally near the target, supported at the
-    table surface, and moving slowly at the instant of inspection.
+    table surface, and moving slowly. ``level`` selects the XY tolerance when
+    ``tolerance_cm`` is not given explicitly (strict: ``STRICT_PLACEMENT_TOLERANCE_CM``;
+    catalog: ``CATALOG_PLACEMENT_TOLERANCE_CM``). ``height_tolerance_cm`` is the
+    tolerance on the AABB bottom gap to the table surface. Measurement happens
+    after ``settle_steps`` physics steps, which advances the sim; ``settle_steps=0``
+    restores pure-snapshot behaviour.
     """
+    if level not in _LEVEL_TOLERANCES_CM:
+        raise ValueError(f"unknown placement level: {level!r}")
+    resolved_tolerance_cm = _LEVEL_TOLERANCES_CM[level] if tolerance_cm is None else tolerance_cm
+    if resolved_tolerance_cm < 0:
+        raise ValueError("tolerance_cm must be non-negative")
+    if height_tolerance_cm < 0:
+        raise ValueError("height_tolerance_cm must be non-negative")
+    if settle_steps < 0:
+        raise ValueError("settle_steps must be non-negative")
     obj = next((item for item in sim.objects if item.object_id == object_id), None)
     if obj is None:
         raise ValueError(f"unknown object_id: {object_id}")
     p = sim.p
+    for _ in range(settle_steps):
+        p.stepSimulation(physicsClientId=sim.client)
     pos, _ = p.getBasePositionAndOrientation(obj.body_id, physicsClientId=sim.client)
     linear, angular = p.getBaseVelocity(obj.body_id, physicsClientId=sim.client)
-    x_cm, y_cm = (pos[0] - WORKSPACE_ORIGIN_M[0]) * 100, (pos[1] - WORKSPACE_ORIGIN_M[1]) * 100
-    distance_cm = math.hypot(x_cm - target_xy_cm[0], y_cm - target_xy_cm[1])
+    actual_xy_cm = ((pos[0] - WORKSPACE_ORIGIN_M[0]) * 100, (pos[1] - WORKSPACE_ORIGIN_M[1]) * 100)
+    distance_cm = math.hypot(actual_xy_cm[0] - target_xy_cm[0], actual_xy_cm[1] - target_xy_cm[1])
     released = sim.held is None and sim._grasp_constraint is None
-    at_target = distance_cm <= tolerance_cm
-    expected_center_z = sim.table_z + obj.height_cm / 200
-    on_table = abs(pos[2] - expected_center_z) * 100 <= height_tolerance_cm
+    at_target = distance_cm <= resolved_tolerance_cm
+    try:
+        aabb_min, _aabb_max = p.getAABB(obj.body_id, -1, physicsClientId=sim.client)
+        on_table = abs((aabb_min[2] - sim.table_z) * 100) <= height_tolerance_cm
+    except Exception:  # stub sims without getAABB: fall back to upright centre-z
+        on_table = abs(pos[2] - (sim.table_z + obj.height_cm / 200)) * 100 <= height_tolerance_cm
     stationary = (math.sqrt(sum(v * v for v in linear)) <= max_linear_speed_m_s and
                   math.sqrt(sum(v * v for v in angular)) <= max_angular_speed_rad_s)
     success = released and at_target and on_table and stationary
     failed = [name for name, passed in (("released", released), ("at target", at_target),
               ("on table", on_table), ("stationary", stationary)) if not passed]
     detail = "placement verified" if success else "placement failed: " + ", ".join(failed)
-    return PlacementVerification(success, released, at_target, on_table, stationary, distance_cm, detail)
+    return PlacementVerification(success, released, at_target, on_table, stationary, distance_cm, detail,
+                                 actual_xy_cm, level)

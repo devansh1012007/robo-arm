@@ -8,6 +8,7 @@ import platform
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import asdict
@@ -27,6 +28,7 @@ from roboarm.run_logging import (
     default_run_dir,
     sanitize,
 )
+from roboarm.run_logging.diagnostics import DIAGNOSTICS_SCHEMA_VERSION
 from roboarm.run_logging.media import encode_png
 from roboarm.types import Action, ActionResult, CameraInfo, ObjectEstimate, Observation
 from roboarm.verification import PlacementVerification
@@ -34,6 +36,14 @@ from roboarm.verification import PlacementVerification
 
 SECRET = "sk-test-secret-value-98765"
 DONE = (Action("done", object_id="body-5", goal_xy_cm=(54, 8)),)
+
+
+class CallbackBoom(RuntimeError):
+    pass
+
+
+BOOM = CallbackBoom("caller callback exploded")
+CREDENTIAL_ERROR = "model artifact must not contain credentials, session IDs, or request headers"
 
 
 def make_observation(frame_id=1):
@@ -143,15 +153,17 @@ class FakeSim:
         self.closed = True
 
 
-def make_choose(plans, calls, trace_mutator=None):
+def make_choose(plans, calls, trace_mutator=None, call_delay_s: float = 0.0, bypass_turns=()):
     def fake_choose(task, observation, history, **kwargs):
         calls.append(SimpleNamespace(task=task, history=list(history), kwargs=dict(kwargs),
                                      observation=observation))
+        if call_delay_s:
+            time.sleep(call_delay_s)
         plan = plans[len(calls) - 1]
         raw = json.dumps({"plan": str(plan)})
         trace = {
             "model": kwargs.get("model_id"),
-            "prompt_version": "bounded-rgbd-next-action-v4",
+            "prompt_version": "bounded-rgbd-next-action-v5",
             "frame_id": observation.frame.frame_id,
             "input_mode": "rgb_multi_view_plus_sensor_summary",
             "view_count": 2,
@@ -178,7 +190,7 @@ def make_choose(plans, calls, trace_mutator=None):
         }
         if trace_mutator is not None:
             trace_mutator(trace, len(calls))
-        if kwargs.get("on_request") is not None:
+        if kwargs.get("on_request") is not None and len(calls) not in bypass_turns:
             kwargs["on_request"](trace)
         if isinstance(plan, BaseException):
             raise plan
@@ -187,7 +199,8 @@ def make_choose(plans, calls, trace_mutator=None):
 
 
 @contextmanager
-def fake_episode(plans, execute_results=(), trace_mutator=None):
+def fake_episode(plans, execute_results=(), trace_mutator=None, call_delay_s: float = 0.0,
+                 bypass_turns=()):
     sim = FakeSim()
     sim.execute_results = list(execute_results)
     calls = []
@@ -200,7 +213,8 @@ def fake_episode(plans, execute_results=(), trace_mutator=None):
     with patch.object(harness.TableSim, "from_scenario", return_value=sim), \
             patch.object(harness, "perceive", side_effect=fake_perceive), \
             patch.object(harness, "choose_actions",
-                         side_effect=make_choose(plans, calls, trace_mutator)), \
+                         side_effect=make_choose(plans, calls, trace_mutator, call_delay_s,
+                                                 bypass_turns)), \
             patch.object(harness, "verify_placement",
                          return_value=PlacementVerification(
                              True, True, True, True, True, 0.0, "placement verified")) as verify:
@@ -273,6 +287,351 @@ class RunArtifactsTests(unittest.TestCase):
         self.assertEqual(cleaned["usage"], {"total_tokens": 42, "prompt_tokens": 10})
         self.assertIn("page=2", cleaned["link"])
         self.assertEqual(cleaned["fine"], [1, "ok"])
+
+    def test_sanitize_redacts_free_text_credential_forms(self):
+        # Issue #32: planted forms from the triage probe table. Every value
+        # is distinct from every env value, so pattern redaction (not the
+        # env-exact scrub) is what passes. clear=True keeps ambient
+        # *SESSION* desktop values out of the assertions.
+        planted = "planted-value-12345"
+        hint_planted = "hint-planted-session-99"
+        forms = [
+            (f"token={planted}", planted),
+            (f"api_key={planted}", planted),
+            (f"password={planted}", planted),
+            (f"secret={planted}", planted),
+            (f"session={planted}", planted),
+            (f"sig={planted}", planted),
+            (f"x_sig_y={planted}", planted),
+            (f"x-sig-y={planted}", planted),
+            (f"aws_sig_v4={planted}", planted),
+            (f"signature={planted}", planted),
+            (f"token: {planted}", planted),
+            (f"api_key:{planted}", planted),
+            (f'password: "{planted}"', planted),
+            (f"api_key: '{planted}'", planted),
+            (f'{{"api_key":"{planted}"}}', planted),
+            (f'{{"token": "{planted}"}}', planted),
+            (f'{{"outer":{{"password":"{planted}"}}}}', planted),
+            (f'{{"note": "api_key={planted}"}}', planted),
+            (r'{\"api_key\":\"' + planted + r'\"}', planted),
+            (r'{\"token\": \"' + planted + r'\"}', planted),
+            (json.dumps(json.dumps({"api_key": planted})), planted),
+            (r"api_key: \'" + planted + r"\'", planted),
+            (f"https://example.test/cb?sig={planted}&ok=1", planted),
+            (f"https://example.test/cb?a=1&sig={planted}", planted),
+            (f"Authorization: Basic {planted}", planted),
+            (f"Authorization: {planted}", planted),
+            (f"Authorization={planted}", planted),
+            (f"Authorization=Basic {planted}", planted),
+            (f"Authorization: Bearer {planted}", planted),
+            (f"X-Api-Key: {planted}", planted),
+            (f"x-api-key={planted}", planted),
+            (f"x-opencode-session: {planted}", planted),
+            (f"Cookie: session={planted}", planted),
+            (f"https://user:{planted}@h.test/path", planted),
+            (f"https://example.test/token/{planted}/next", planted),
+            (f"https://example.test/reset/{planted}/done", planted),
+            (f"https://example.test/cb#access_token={planted}", planted),
+            (f"provider failed: token={planted}", planted),
+            ("token=" + "a" * 100, "a" * 100),
+            ("token: " + "a" * 100, "a" * 100),
+            ("token=42", "42"),
+            ("password=1234", "1234"),
+            (f"leaked {hint_planted} end", hint_planted),
+        ]
+        env = {"OPENAI_API_KEY": SECRET, "MY_SESSION_ID": hint_planted}
+        with patch.dict("os.environ", env, clear=True):
+            for text, secret_value in forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertNotIn(secret_value, cleaned)
+                    self.assertIn("[REDACTED]", cleaned)
+                    dumped = json.dumps(sanitize({"raw_response": text}))
+                    self.assertNotIn(secret_value, dumped)
+                    self.assertIn("[REDACTED]", dumped)
+            # Escaped delimiters are preserved around the redaction.
+            self.assertEqual(
+                sanitize(r'{\"api_key\":\"' + planted + r'\"}'),
+                r'{\"api_key\":\"[REDACTED]\"}')
+
+    def test_sanitize_preserves_narrative_and_token_counts(self):
+        # Issue #32 preservation controls: narrative prose, benign keys,
+        # numeric token counts, and non-credential URL/text must survive.
+        planted = "planted-value-12345"
+        preserved = [
+            "token count is 3",
+            "token: expected a move action",
+            "session: 3 blocks moved",
+            "token: abc",
+            "password is required",
+            "author=Ada Lovelace",
+            "authority: local only",
+            "total_tokens=42",
+            "total_tokens=" + "1" * 100,
+            "token_count=3",
+            "max_tokens=128",
+            '{"total_tokens": 42}',
+            '{"token_count": 3, "max_tokens": 128}',
+            "?page=2&ok=1",
+            "https://user@h.test/",
+            "https://host:8080/path",
+            f"design={planted}",
+            f"signal={planted}",
+            f"assign={planted}",
+            f"mysig={planted}",
+            "authorization: required",
+            '{"token": ""}',
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+            self.assertEqual(
+                sanitize({"design": "some-value-123", "signal_strength": 88}),
+                {"design": "some-value-123", "signal_strength": 88})
+            # Positive controls beside the sig-substring guards: exact and
+            # interior `_sig_` components redact (issue #125).
+            self.assertEqual(sanitize({"sig": planted}), {"sig": "[REDACTED]"})
+            self.assertEqual(
+                sanitize({"x_sig_y": planted}), {"x_sig_y": "[REDACTED]"})
+            self.assertEqual(
+                sanitize({"x-sig-y": planted}), {"x-sig-y": "[REDACTED]"})
+
+    def test_sanitize_is_idempotent_on_redacted_text(self):
+        # Issue #32: writer paths double-sanitize (manifest/chat/summary),
+        # so redacted output must be a fixed point.
+        planted = "planted-value-12345"
+        forms = [
+            f"token={planted}",
+            f'{{"api_key":"{planted}"}}',
+            f"Authorization: Basic {planted}",
+            f"Authorization={planted}",
+            f"Authorization=Basic {planted}",
+            f"https://user:{planted}@h.test/path",
+            f"https://example.test/token/{planted}/next",
+            f"https://example.test/cb?sig={planted}&ok=1",
+            f"Cookie: session={planted}",
+            r'{\"api_key\":\"' + planted + r'\"}',
+            f"x_sig_y={planted}",
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text in forms:
+                with self.subTest(text=text):
+                    once = sanitize(text)
+                    self.assertEqual(sanitize(once), once)
+                    once_dict = sanitize({"raw_response": text})
+                    self.assertEqual(sanitize(once_dict), once_dict)
+
+    def test_sanitize_long_unspaced_token_is_linear(self):
+        # Issue #124 regression: a 32KB unspaced token took ~12s with the
+        # unbounded key quantifier. Bounded keys keep the scan linear;
+        # the bound is generous so the test stays fast on fixed code.
+        planted = "planted-value-12345"
+        long_token = "a" * 32768
+        quoted = '{"data": "' + long_token + '"}'
+        near_miss = "alpha=1 " * 5000
+        big_json = ('{"data": "' + long_token
+                    + '", "api_key": "' + planted + '"}')
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            start = time.perf_counter()
+            self.assertEqual(sanitize(long_token), long_token)
+            self.assertEqual(sanitize(quoted), quoted)
+            self.assertEqual(sanitize(near_miss), near_miss)
+            self.assertEqual(
+                sanitize(f"{long_token} token={planted}"),
+                f"{long_token} token=[REDACTED]")
+            self.assertEqual(
+                sanitize(big_json),
+                '{"data": "' + long_token + '", "api_key": "[REDACTED]"}')
+            elapsed = time.perf_counter() - start
+            self.assertLess(elapsed, 1.0)
+            # Repeated preserved assignments must not rescan quadratically.
+            self.assertEqual(sanitize("https://a.b/" * 2000), "https://a.b/" * 2000)
+            self.assertEqual(sanitize("author=1" * 5000), "author=1" * 5000)
+
+    def test_sanitize_preserves_usage_detail_breakdowns(self):
+        # Issue #33 (T1): triage probe dict — breakdowns now preserved
+        # verbatim instead of wholesale "[REDACTED]".
+        usage_in = {
+            "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150,
+            "prompt_tokens_details": {"cached_tokens": 80, "audio_tokens": 0},
+            "completion_tokens_details": {
+                "reasoning_tokens": 20, "accepted_prediction_tokens": 5},
+            "opencode": {
+                "allowance": 0.25,
+                "tokens": {"input": 100, "output": 50, "reasoning": 20,
+                           "cache": {"read": 80}}},
+        }
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            self.assertEqual(sanitize({"usage": usage_in}), {"usage": usage_in})
+
+    def test_sanitize_usage_detail_leaf_rules(self):
+        # Issue #33 (T2): inside a detail subtree only numeric/None leaves
+        # survive; strings and bools redact whole (bool is an int subclass
+        # but never a count).
+        redacted = "[REDACTED]"
+        usage_in = {"opencode": {"tokens": {
+            "cache": {"read": 80, "write": 5},
+            "score": 80.5, "zero": 0, "missing": None,
+            "empty_dict": {}, "empty_list": [],
+            "audio_tokens": "80", "note": "hello", "flag": True,
+            "samples": [1, "x", None, True, 2.5],
+            "np_scalar": np.int64(7), "np_array": np.array([1, 2]),
+            "blob": b"bytes-secret", "obj": object()}}}
+        usage_out = {"opencode": {"tokens": {
+            "cache": {"read": 80, "write": 5},
+            "score": 80.5, "zero": 0, "missing": None,
+            "empty_dict": {}, "empty_list": [],
+            "audio_tokens": redacted, "note": redacted, "flag": redacted,
+            "samples": [1, redacted, None, redacted, 2.5],
+            "np_scalar": 7, "np_array": [1, 2],
+            "blob": redacted, "obj": redacted}}}
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            self.assertEqual(sanitize(usage_in), usage_out)
+
+    def test_sanitize_redacts_secret_keys_inside_usage_details(self):
+        # Issue #33 (T3): secret-shaped keys inside a detail dict redact
+        # whole (even numeric/dict values); siblings survive.
+        redacted = "[REDACTED]"
+        planted_values = [
+            "planted-api-key-value", "planted-x-api-value",
+            "planted-headers-session-value", "planted-key-value",
+            "planted-session-value", "planted-auth-token-value",
+        ]
+        details_in = {
+            "api_key": planted_values[0],
+            "x-api-key": planted_values[1],
+            "headers": {"x-opencode-session": planted_values[2]},
+            "key": planted_values[3],
+            "session_id": planted_values[4],
+            "auth_token": planted_values[5],
+            "cached_tokens": 80,
+        }
+        details_out = {
+            "api_key": redacted, "x-api-key": redacted, "headers": redacted,
+            "key": redacted, "session_id": redacted, "auth_token": redacted,
+            "cached_tokens": 80,
+        }
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            cleaned = sanitize({"prompt_tokens_details": details_in})
+            self.assertEqual(cleaned, {"prompt_tokens_details": details_out})
+            dumped = json.dumps(cleaned)
+            for planted in planted_values:
+                self.assertNotIn(planted, dumped)
+            self.assertEqual(
+                sanitize({"prompt_tokens_details": {"api_key": 999, "cached_tokens": 80}}),
+                {"prompt_tokens_details": {"api_key": redacted, "cached_tokens": 80}})
+
+    def test_sanitize_wholesale_redacts_unknown_token_dicts(self):
+        # Issue #33 (T4): unknown token-shaped dicts stay wholesale-
+        # redacted (fail-safe); only *_tokens_details/tokens mappings
+        # recurse counts-only.
+        redacted = "[REDACTED]"
+        cases = [
+            ({"auth_tokens": {"a": 1}}, {"auth_tokens": redacted}),
+            ({"session_tokens": {"a": 1}}, {"session_tokens": redacted}),
+            ({"access_token": {"a": 1}}, {"access_token": redacted}),
+            ({"reasoning_tokens": {"a": 1}}, {"reasoning_tokens": redacted}),
+            ({"token_count": {"a": 1}}, {"token_count": redacted}),
+            ({"max_tokens": {"a": 1}}, {"max_tokens": redacted}),
+            ({"tokens": [1, 2]}, {"tokens": redacted}),
+            ({"tokens": "42"}, {"tokens": redacted}),
+            ({"prompt_tokens": "42"}, {"prompt_tokens": redacted}),
+            ({"total_tokens": True}, {"total_tokens": redacted}),
+            ({"total_tokens": 42, "tokens": 123}, {"total_tokens": 42, "tokens": 123}),
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for given, expected in cases:
+                with self.subTest(given=given):
+                    self.assertEqual(sanitize(given), expected)
+
+    def test_sanitize_usage_detail_root_edges(self):
+        # Issue #33 (T5): non-mapping detail values are not roots; None
+        # detail fields stay None (extends the #89 clause); bare and
+        # normalized detail names recurse; detail-in-detail recurses.
+        redacted = "[REDACTED]"
+        cases = [
+            ({"prompt_tokens_details": 5}, {"prompt_tokens_details": redacted}),
+            ({"prompt_tokens_details": "x"}, {"prompt_tokens_details": redacted}),
+            ({"prompt_tokens_details": [1]}, {"prompt_tokens_details": redacted}),
+            ({"prompt_tokens_details": None}, {"prompt_tokens_details": None}),
+            ({"prompt_tokens_details": {}, "tokens": {}},
+             {"prompt_tokens_details": {}, "tokens": {}}),
+            ({"tokens_details": {"cached_tokens": 1}},
+             {"tokens_details": {"cached_tokens": 1}}),
+            ({"Prompt-Tokens-Details": {"cached_tokens": 1}},
+             {"Prompt-Tokens-Details": {"cached_tokens": 1}}),
+            ({"prompt_tokens_details": {"completion_tokens_details": {"reasoning_tokens": 3}}},
+             {"prompt_tokens_details": {"completion_tokens_details": {"reasoning_tokens": 3}}}),
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for given, expected in cases:
+                with self.subTest(given=given):
+                    cleaned = sanitize(given)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
+    def test_sanitize_usage_details_are_idempotent(self):
+        # Issue #33 (T7): detail-mode outputs are fixed points under the
+        # double-sanitize writer paths.
+        usage_in = {
+            "prompt_tokens": 100,
+            "prompt_tokens_details": {"cached_tokens": 80, "note": "hello"},
+            "opencode": {"allowance": 0.25,
+                         "tokens": {"input": 100, "cache": {"read": "80"}}},
+        }
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            once = sanitize({"usage": usage_in})
+            self.assertEqual(sanitize(once), once)
+
+    def test_sanitize_free_text_secrets_never_reach_any_artifact(self):
+        # Issue #32 end-to-end sweep: secrets planted in free-text trace
+        # fields (and the task prompt / finish error) must appear in no
+        # written artifact file.
+        planted = {
+            "task": "planted-task-secret-111",
+            "error": "planted-error-secret-222",
+            "raw": "planted-raw-secret-333",
+            "reasoning": "planted-reasoning-secret-444",
+            "http": "planted-http-secret-555",
+            "finish": "planted-finish-secret-666",
+        }
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(
+                directory, task=f"pick blue token={planted['task']}",
+                model_id="muse-ember-1.1")
+            logger.log_observation(1, _observation_payload(make_observation(1)))
+            trace = {
+                "model": "muse-ember-1.1", "frame_id": 1,
+                "raw_response": json.dumps({"api_key": planted["raw"]}),
+                "parsed_actions": [],
+                "error": f"provider failed api_key={planted['error']}",
+                "attempt_records": [{
+                    "attempt": 1, "latency_s": 0.1, "outcome": "http_error",
+                    "status_code": 401, "error": None,
+                    "http_error_body": f"401 Authorization: Basic {planted['http']}",
+                }],
+                "response_message": {
+                    "role": "assistant", "content": "{}",
+                    "reasoning_content": f"thinking password={planted['reasoning']}"},
+                "sensor_summary": {"recent_turns": []},
+                "usage": {"total_tokens": 9},
+            }
+            logger.log_model_call(1, trace)
+            logger.finish(
+                success=False, outcome_kind="model_error",
+                error=RuntimeError(f"token={planted['finish']}"),
+                wall_seconds=0.1)
+            blobs = ""
+            for path in sorted(directory.rglob("*")):
+                if path.is_file() and path.suffix in {".json", ".jsonl", ".md"}:
+                    text = path.read_text(errors="ignore")
+                    blobs += text
+                    for value in planted.values():
+                        self.assertNotIn(value, text, path)
+            self.assertIn("[REDACTED]", blobs)
 
     def test_default_run_dir_encodes_timestamp_and_task_slug(self):
         path = default_run_dir("pick up the BLUE block!! and place it center", base=Path("some/root"))
@@ -406,6 +765,9 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(policy["timeout_seconds"], 60.0)
             self.assertEqual(policy["max_attempts"], 3)
             self.assertEqual(policy["worst_case_seconds"], 183.0)
+            for field in ("timeout_seconds", "max_attempts",
+                          "backoff_base_seconds", "backoff_max_seconds"):
+                self.assertEqual(policy[f"{field}_source"], "default", field)
             image_parts = [p for p in chat["request_messages"][1]["content"] if p["type"] == "image_url"]
             self.assertEqual(len(image_parts), 2)
             for part in image_parts:
@@ -424,6 +786,8 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertIn("pick up the blue block", markdown)
             self.assertIn("verified_success", markdown)
             self.assertIn("not_model_visible", markdown)
+            self.assertIn("diagnostics_schema_version", markdown)
+            self.assertIn("finger_joint_origins", markdown)
             self.assertIn("chat/", markdown)
 
     def test_absent_reasoning_records_reasoning_present_false(self):
@@ -469,6 +833,81 @@ class RunArtifactsTests(unittest.TestCase):
             policy = manifest["settings"]["model_request_policy"]
             self.assertEqual(policy["timeout_seconds"], 5.0)
             self.assertEqual(policy["worst_case_seconds"], 18.0)
+            self.assertEqual(policy["timeout_seconds_source"], "env")
+            self.assertEqual(policy["max_attempts_source"], "default")
+            self.assertEqual(policy["backoff_base_seconds_source"], "default")
+            self.assertEqual(policy["backoff_max_seconds_source"], "default")
+
+    def test_manifest_policy_sources_distinguish_explicit_equal_to_default(self):
+        # The triage probe regression (#40): explicit values equal to the
+        # defaults are byte-identical in value but must differ in source.
+        env = {"ROBOARM_MODEL_TIMEOUT_SECONDS": "60",
+               "ROBOARM_MODEL_MAX_ATTEMPTS": "3"}
+        with tempfile.TemporaryDirectory() as tempdir, patch.dict("os.environ", env):
+            directory = Path(tempdir) / "run"
+            create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1").finish(
+                success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            policy = json.loads((directory / "manifest.json").read_text())[
+                "settings"]["model_request_policy"]
+            self.assertEqual(policy["timeout_seconds"], 60.0)
+            self.assertEqual(policy["timeout_seconds_source"], "env")
+            self.assertEqual(policy["max_attempts_source"], "env")
+            self.assertEqual(policy["backoff_base_seconds_source"], "default")
+            self.assertEqual(policy["backoff_max_seconds_source"], "default")
+
+    def test_manifest_policy_sources_count_dotenv_as_env(self):
+        policy_vars = (
+            settings.MODEL_REQUEST_TIMEOUT_ENV,
+            settings.MODEL_REQUEST_MAX_ATTEMPTS_ENV,
+            settings.MODEL_REQUEST_BACKOFF_BASE_ENV,
+            settings.MODEL_REQUEST_BACKOFF_MAX_ENV,
+        )
+
+        def manifest_policy(file_text, shell_env):
+            with tempfile.TemporaryDirectory() as tempdir:
+                Path(tempdir, ".env").write_text(file_text, encoding="utf-8")
+                directory = Path(tempdir) / "run"
+                previous = os.getcwd()
+                os.chdir(tempdir)
+                try:
+                    with patch.dict(os.environ, {}):
+                        # Remove (not ""-set) so ./.env setdefault can fill.
+                        for name in policy_vars:
+                            os.environ.pop(name, None)
+                        os.environ.update(shell_env)
+                        create_run_logger(
+                            directory, task="pick blue",
+                            model_id="muse-ember-1.1").finish(
+                            success=True, outcome_kind="verified_success", wall_seconds=0.1)
+                finally:
+                    os.chdir(previous)
+                return json.loads((directory / "manifest.json").read_text())[
+                    "settings"]["model_request_policy"]
+
+        cases = [
+            (".env value counts as env", "ROBOARM_MODEL_TIMEOUT_SECONDS=7\n", {},
+             7.0, "env"),
+            ("shell wins over .env file", "ROBOARM_MODEL_TIMEOUT_SECONDS=7\n",
+             {"ROBOARM_MODEL_TIMEOUT_SECONDS": "9"}, 9.0, "env"),
+            (".env empty entry is default", "ROBOARM_MODEL_TIMEOUT_SECONDS=\n", {},
+             60.0, "default"),
+        ]
+        for name, file_text, shell_env, expected_value, expected_source in cases:
+            with self.subTest(name=name):
+                policy = manifest_policy(file_text, shell_env)
+                self.assertEqual(policy["timeout_seconds"], expected_value)
+                self.assertEqual(policy["timeout_seconds_source"], expected_source)
+
+    def test_manifest_policy_invalid_env_shape_unchanged(self):
+        with tempfile.TemporaryDirectory() as tempdir, patch.dict(
+                "os.environ", {"ROBOARM_MODEL_TIMEOUT_SECONDS": "soon-not-a-number"}):
+            directory = Path(tempdir) / "run"
+            create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1").finish(
+                success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            manifest_text = (directory / "manifest.json").read_text()
+            policy = json.loads(manifest_text)["settings"]["model_request_policy"]
+            self.assertEqual(policy, {"available": False, "error_type": "ValueError"})
+            self.assertNotIn("soon-not-a-number", manifest_text)
 
     def test_manifest_settings_derive_from_settings_module_at_use_time(self):
         with tempfile.TemporaryDirectory() as tempdir, \
@@ -649,8 +1088,12 @@ class RunArtifactsTests(unittest.TestCase):
         done_json = json.dumps({"kind": "done", "object_id": "body-5", "goal_xy_cm": [54, 8]})
         body = {
             "id": "resp-1",
+            "system_fingerprint": "fp_123",
             "choices": [{
+                "index": 0,
                 "finish_reason": "stop",
+                "logprobs": {"content": [{"text": "x", "logprob": -0.1}]},
+                "extra_field": {"a": 1},
                 "message": {
                     "role": "assistant",
                     "content": done_json,
@@ -718,6 +1161,25 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(chat["usage"], {"total_tokens": 42, "prompt_tokens": 10})
             self.assertEqual(chat["parsed_actions"][0]["kind"], "done")
 
+            # #15: choice fields promoted verbatim into chat, in parity
+            # with the events row; both fingerprint aliases equal.
+            self.assertEqual(chat["response_system_fingerprint"], "fp_123")
+            self.assertEqual(chat["system_fingerprint"], "fp_123")
+            self.assertEqual(chat["response_choice_fields"], {
+                "index": 0,
+                "logprobs": {"content": [{"text": "x", "logprob": -0.1}]},
+                "extra_field": {"a": 1},
+            })
+            self.assertEqual(chat["response_choice_fields"],
+                             model_event["response_choice_fields"])
+            self.assertEqual(chat["response_system_fingerprint"],
+                             model_event["response_system_fingerprint"])
+            self.assertFalse(chat["synthesized_by_harness"])
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["counts"]["synthesized_model_events"], 0)
+            self.assertNotIn("Synthesized model events",
+                             (directory / "summary.md").read_text())
+
             # Correlation: perceived ids agree across observation, summary, chat.
             observation_event = next(e for e in events if e["kind"] == "observation")
             self.assertEqual(chat["perceived_object_ids"], ["body-5"])
@@ -725,6 +1187,129 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(
                 [o["id"] for o in chat["sensor_summary"]["objects_from_rgbd_segmentation"]],
                 ["body-5"])
+
+    def test_chat_artifact_fingerprint_aliases_direct(self):
+        from roboarm.run_logging.chat_history import build_chat_artifact
+
+        cases = [
+            ("only alias supplied", {"system_fingerprint": "fp-only"}, "fp-only"),
+            ("primary empty retained, no fallback",
+             {"response_system_fingerprint": "", "system_fingerprint": "fp-choice"}, ""),
+            ("neither supplied", {}, None),
+        ]
+        for name, extra, expected in cases:
+            with self.subTest(name=name):
+                trace = {"system_prompt": "S", "user_text": "U", **extra}
+                chat = build_chat_artifact(trace, turn=1, call_id="turn-001-call-1")
+                self.assertEqual(chat["response_system_fingerprint"], expected)
+                self.assertEqual(chat["system_fingerprint"], expected)
+                self.assertIsNone(chat["response_choice_fields"])
+                self.assertFalse(chat["synthesized_by_harness"])
+
+    def test_real_intent_oversized_choice_field_ref_is_copied_to_chat(self):
+        done_json = json.dumps({"kind": "done", "object_id": "body-5", "goal_xy_cm": [54, 8]})
+        oversized = {"content": [{"token": "t" * 3000}]}
+        body = {"id": "resp-big", "choices": [{
+            "index": 0, "finish_reason": "stop", "logprobs": oversized,
+            "message": {"role": "assistant", "content": done_json}}]}
+        response_obj = Mock()
+        response_obj.__enter__ = Mock(return_value=response_obj)
+        response_obj.__exit__ = Mock(return_value=False)
+        response_obj.read.return_value = json.dumps(body).encode()
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}), \
+                    patch.object(harness.TableSim, "from_scenario", return_value=FakeSim()), \
+                    patch.object(harness, "perceive", return_value=make_observation(7)), \
+                    patch.object(harness, "verify_placement",
+                                 return_value=PlacementVerification(
+                                     True, True, True, True, True, 0.0, "placement verified")), \
+                    patch.object(intent.urllib.request, "urlopen", return_value=response_obj), \
+                    redirect_stdout(io.StringIO()):
+                result = harness.run_episode(
+                    "pick up the blue block", max_turns=1, artifact_dir=directory)
+            self.assertTrue(result.success)
+            model_event = next(e for e in load_events(directory)
+                               if e["kind"] == "model_request")
+            chat_text = (directory / model_event["chat_file"]).read_text()
+            chat = json.loads(chat_text)
+            ref = chat["response_choice_fields"]["logprobs"]
+            self.assertEqual(ref, model_event["response_choice_fields"]["logprobs"])
+            self.assertEqual(sorted(ref), ["keys", "length", "sha256"])
+            self.assertNotIn("t" * 100, chat_text)
+
+    def test_synthesized_bypass_episode_is_flagged_in_chat_and_summary(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([DONE], bypass_turns={1}):
+                with redirect_stdout(io.StringIO()):
+                    result = harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+            self.assertTrue(result.success)
+            model_event = next(e for e in load_events(directory)
+                               if e["kind"] == "model_request")
+            self.assertIsNone(model_event["system_prompt"])
+            self.assertTrue(model_event["synthesized_by_harness"])
+            chat = json.loads((directory / model_event["chat_file"]).read_text())
+            self.assertIsNone(chat["request_messages"][0]["content"])
+            self.assertTrue(chat["synthesized_by_harness"])
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["counts"]["synthesized_model_events"], 1)
+            self.assertIn(
+                "- Synthesized model events (no intent trace; system_prompt null by design): 1",
+                (directory / "summary.md").read_text())
+
+    def test_synthesized_error_turn_then_real_turn_recovers(self):
+        plans = [RuntimeError("model returned an invalid action: bogus"), DONE]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans, bypass_turns={1}):
+                with redirect_stdout(io.StringIO()):
+                    result = harness.run_episode("pick blue", max_turns=2, artifact_dir=directory)
+            self.assertTrue(result.success)
+            model_events = [e for e in load_events(directory) if e["kind"] == "model_request"]
+            self.assertEqual(len(model_events), 2)
+            first_chat = json.loads((directory / model_events[0]["chat_file"]).read_text())
+            second_chat = json.loads((directory / model_events[1]["chat_file"]).read_text())
+            self.assertTrue(first_chat["synthesized_by_harness"])
+            self.assertIn("invalid action", first_chat["error"])
+            self.assertFalse(second_chat["synthesized_by_harness"])
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["counts"]["synthesized_model_events"], 1)
+
+    def test_events_fsync_per_event_and_close(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with patch("os.fsync") as mock_fsync:
+                logger = create_run_logger(
+                    directory, task="pick blue", model_id="muse-ember-1.1")
+                logger.log_model_call(1, {
+                    "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1,
+                    "retry_count": 0, "raw_response": "{}", "parsed_actions": [],
+                    "error": None, "system_prompt": "S", "user_text": "U",
+                    "sensor_summary": {"recent_turns": []}})
+                logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            events = load_events(directory)
+            # One fsync per _append (episode_start, model_request,
+            # episode_end) plus one from close().
+            self.assertEqual(mock_fsync.call_count, len(events) + 1)
+
+    def test_events_fsync_failure_is_tolerated(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with patch("os.fsync", side_effect=OSError("disk boom")):
+                logger = create_run_logger(
+                    directory, task="pick blue", model_id="muse-ember-1.1")
+                logger.log_model_call(1, {
+                    "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1,
+                    "retry_count": 0, "raw_response": "{}", "parsed_actions": [],
+                    "error": None, "system_prompt": "S", "user_text": "U",
+                    "sensor_summary": {"recent_turns": []}})
+                summary = logger.finish(
+                    success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            self.assertTrue(summary["success"])
+            self.assertTrue(logger._events_sync_degraded)
+            self.assertEqual(len(load_events(directory)), 3)
+            self.assertTrue((directory / "summary.json").is_file())
 
     def test_rejection_feedback_is_logged_verbatim_and_fed_back(self):
         plans = [(Action("gripper", state="closed"),), DONE]
@@ -758,6 +1343,156 @@ class RunArtifactsTests(unittest.TestCase):
                 result = harness.run_episode("pick blue", max_turns=1)  # no artifact_dir
         self.assertTrue(result.success)
         self.assertEqual(calls, [])
+
+    def test_console_log_teed_and_per_capture_diagnostic_timings(self):
+        plans = [
+            (Action("move", 20, 20, 10), Action("gripper", state="closed")),
+            DONE,
+        ]
+        original = harness.capture_diagnostic_ground_truth
+        calls = []
+
+        def counting(sim, action=None):
+            calls.append(action)
+            return original(sim, action)
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans):
+                out = io.StringIO()
+                with patch.object(harness, "capture_diagnostic_ground_truth",
+                                  side_effect=counting), redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick up the blue block and place it at x=54 cm, y=8 cm",
+                        max_turns=2, artifact_dir=directory,
+                        on_request=lambda trace: print("callback-marker"))
+            self.assertTrue(result.success)
+            console = (directory / "console.log").read_text()
+            for line in (f"run_artifacts={directory}", "turn=1 frame=",
+                         "turn=1 planned_actions=2", "turn=1 batch_action="):
+                self.assertIn(line, console)
+                self.assertIn(line, out.getvalue())
+            self.assertIn("turn=2 ", console)
+            self.assertIn("verified=True", console)
+            # Callback prints during the episode are teed too (#96 §2.3).
+            self.assertIn("callback-marker", console)
+
+            summary = json.loads((directory / "summary.json").read_text())
+            captures = summary["timings"]["diagnostic_captures_s"]
+            self.assertEqual(len(calls), 5)
+            self.assertEqual(len(captures), 5)
+            self.assertEqual(summary["timings"]["diagnostic_captures_count"], 5)
+            self.assertEqual(summary["timings"]["diagnostic_captures_max_s"], max(captures))
+            self.assertEqual(summary["timings"]["diagnostic_s"], round(sum(captures), 6))
+            self.assertTrue(all(value >= 0 for value in captures))
+            self.assertEqual(summary["console_file"], "console.log")
+            markdown = (directory / "summary.md").read_text()
+            self.assertIn("console.log", markdown)
+            self.assertIn("Diagnostic captures: count=5", markdown)
+
+    def test_no_console_tee_without_logger(self):
+        with fake_episode([DONE]):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                result = harness.run_episode("pick blue", max_turns=1)
+                self.assertIs(sys.stdout, out)
+        self.assertTrue(result.success)
+        self.assertIn("turn=1 planned_actions=1", out.getvalue())
+
+    def test_console_tee_restores_stdout_on_episode_failure(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([(Action("move", 20, 20, 10),)]):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    with self.assertRaisesRegex(RuntimeError, "did not complete within 1"):
+                        harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+                    self.assertIs(sys.stdout, out)
+            console = (directory / "console.log").read_text()
+            self.assertIn("turn=1 planned_actions=1", console)
+            self.assertTrue((directory / "summary.json").is_file())
+
+    def test_console_tee_restores_stdout_when_sim_close_raises(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([DONE]) as fake:
+                fake.sim.close = Mock(side_effect=RuntimeError("close boom"))
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    with self.assertRaisesRegex(RuntimeError, "close boom"):
+                        harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+                    self.assertIs(sys.stdout, out)
+            self.assertIn("turn=1 planned_actions=1",
+                          (directory / "console.log").read_text())
+
+    def test_tee_file_stream_failure_does_not_break_stdout(self):
+        class BadStream:
+            def write(self, text):
+                raise OSError("disk full")
+
+            def flush(self):
+                raise OSError("disk full")
+
+        caller = io.StringIO()
+        tee = harness._Tee(caller, BadStream())
+        self.assertEqual(tee.write("hello\n"), 6)
+        self.assertEqual(caller.getvalue(), "hello\n")
+        tee.flush()  # must not raise
+        self.assertFalse(tee.isatty())
+
+    def test_session_derives_diagnostic_capture_count_and_max(self):
+        cases = [
+            ("list plus scalar kept",
+             {"diagnostic_captures_s": [0.001, 0.004, 0.002], "diagnostic_s": 0.007},
+             [0.001, 0.004, 0.002], 3, 0.004, 0.007),
+            ("empty list fills scalar zero", {"diagnostic_captures_s": []},
+             [], 0, None, 0.0),
+        ]
+        for name, timings, expected_list, expected_count, expected_max, expected_s in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tempdir:
+                directory = Path(tempdir) / "run"
+                logger = create_run_logger(
+                    directory, task="pick blue", model_id="muse-ember-1.1")
+                logger.finish(success=True, outcome_kind="verified_success",
+                              wall_seconds=0.1, timings=timings)
+                summary = json.loads((directory / "summary.json").read_text())
+                self.assertEqual(summary["timings"]["diagnostic_captures_s"], expected_list)
+                self.assertEqual(summary["timings"]["diagnostic_captures_count"], expected_count)
+                self.assertEqual(summary["timings"]["diagnostic_captures_max_s"], expected_max)
+                self.assertEqual(summary["timings"]["diagnostic_s"], expected_s)
+                self.assertNotIn("console_file", summary)
+                self.assertIn(f"Diagnostic captures: count={expected_count}",
+                              (directory / "summary.md").read_text())
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            logger.finish(success=True, outcome_kind="verified_success",
+                          wall_seconds=0.1, timings={"perception_s": 0.1})
+            summary = json.loads((directory / "summary.json").read_text())
+            for key in ("diagnostic_captures_s", "diagnostic_captures_count",
+                        "diagnostic_captures_max_s", "console_file"):
+                self.assertNotIn(key, summary["timings"])
+            self.assertNotIn("console_file", summary)
+            self.assertNotIn("Diagnostic captures", (directory / "summary.md").read_text())
+
+    def test_console_open_failure_warns_and_episode_continues(self):
+        class StubLogger(NullRunLogger):
+            is_enabled = True
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            file_path = Path(tempdir) / "not-a-directory"
+            file_path.write_text("x", encoding="utf-8")
+            stub = StubLogger()
+            stub.directory = file_path
+            with fake_episode([DONE]):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick blue", max_turns=1, run_logger=stub)
+                    self.assertIs(sys.stdout, out)
+            self.assertTrue(result.success)
+            self.assertIn("warning: console.log disabled", out.getvalue())
 
     def test_gt_capture_raising_does_not_crash_episode_with_recorder(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -945,6 +1680,106 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertTrue(result.success)
             self.assertIn("warning: run artifact logging failed", out.getvalue())
 
+    def test_raising_user_on_request_does_not_crash_success_episode(self):
+        def raising(trace):
+            raise ValueError(CREDENTIAL_ERROR)
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([DONE]):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick blue", max_turns=1, artifact_dir=directory, on_request=raising)
+            self.assertTrue(result.success)
+            self.assertEqual(
+                out.getvalue().count(
+                    f"warning: on_request callback failed on turn 1: ValueError: {CREDENTIAL_ERROR}"), 1)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "verified_success")
+            events = load_events(directory)
+            model_event = next(e for e in events if e["kind"] == "model_request")
+            self.assertEqual(model_event["callback_error"], f"ValueError: {CREDENTIAL_ERROR}")
+
+    def test_raising_user_on_request_preserves_invalid_then_done_recovery(self):
+        def raising(trace):
+            raise BOOM
+
+        plans = [RuntimeError("model returned an invalid action: unsupported action"), DONE]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick blue", max_turns=2, artifact_dir=directory, on_request=raising)
+            self.assertTrue(result.success)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "verified_success")
+            events = load_events(directory)
+            model_events = [e for e in events if e["kind"] == "model_request"]
+            self.assertEqual(model_events[0]["callback_error"], "CallbackBoom: caller callback exploded")
+            self.assertEqual(model_events[1]["callback_error"], "CallbackBoom: caller callback exploded")
+
+    def test_raising_user_on_request_preserves_transport_terminal_error(self):
+        def raising(trace):
+            raise BOOM
+
+        def break_trace(trace, call):
+            trace.update({"attempts": 3, "retry_count": 2, "raw_response": None,
+                          "error": "timed out", "status_code": None})
+
+        transport = RuntimeError("OpenCode vision action request timed out after 3 attempts: slow")
+        plans = [transport]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans, trace_mutator=break_trace):
+                out = io.StringIO()
+                with redirect_stdout(out), self.assertRaises(RuntimeError) as raised:
+                    harness.run_episode(
+                        "pick blue", max_turns=3, artifact_dir=directory, on_request=raising)
+            self.assertIs(raised.exception, transport)
+            self.assertIsNot(raised.exception, BOOM)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "terminal_error")
+            self.assertIn("timed out after 3 attempts", summary["error_message"])
+            events = load_events(directory)
+            model_event = next(e for e in events if e["kind"] == "model_request")
+            self.assertEqual(model_event["error"], "timed out")
+            self.assertEqual(model_event["callback_error"], "CallbackBoom: caller callback exploded")
+
+    def test_invalid_action_turn_counts_toward_summary_inference_s(self):
+        plans = [RuntimeError("model returned an invalid action: unsupported action"), DONE]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans, call_delay_s=0.06):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = harness.run_episode(
+                        "pick blue", max_turns=2, artifact_dir=directory)
+            self.assertTrue(result.success)
+            summary = json.loads((directory / "summary.json").read_text())
+            timings = summary["timings"]
+            self.assertGreaterEqual(timings["inference_s"], 0.11)
+            self.assertLess(timings["inference_s"], timings["wall_seconds"])
+            self.assertEqual(summary["counts"]["model_requests"], 2)
+            self.assertEqual(timings["total_model_latency_s"], 0.02)
+            self.assertIn(
+                "decision_rejected=model returned an invalid action: unsupported action",
+                out.getvalue())
+
+    def test_invalid_action_turn_counts_toward_exhausted_summary_inference_s(self):
+        plans = [RuntimeError("model returned an invalid action: unsupported action")]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans, call_delay_s=0.06):
+                with redirect_stdout(io.StringIO()), \
+                        self.assertRaisesRegex(RuntimeError, "did not complete within 1"):
+                    harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "max_turns_exhausted")
+            self.assertGreaterEqual(summary["timings"]["inference_s"], 0.05)
+
     def test_unwritable_artifact_dir_warns_and_episode_succeeds(self):
         with fake_episode([DONE]):
             out = io.StringIO()
@@ -1028,6 +1863,130 @@ class RunArtifactsTests(unittest.TestCase):
         self.assertIn("centre_delta_vs_end_effector_cm", gt["held_offset"])
         self.assertIn(blue_body, [c["object_body_id"] for c in gt["contact_points"]])
 
+    def test_tip_clearance_headline_null_over_empty_table(self):
+        from roboarm.sim import TableSim
+
+        sim = TableSim()  # blue-cube (35,16,h5), red-cube (42,42,h8)
+        try:
+            moved = sim.execute(Action("move", 10, 10, 10))
+            self.assertTrue(moved.accepted, moved.detail)
+            gt = capture_diagnostic_ground_truth(sim, Action("move", 10, 10, 10))
+        finally:
+            sim.close()
+        self.assertEqual(len(gt["fingertips"]), 2)
+        for tip in gt["fingertips"]:
+            self.assertIsNone(tip["tip_clearance_cm"])
+            self.assertIsNone(tip["nearest_object_id"])
+            self.assertIsNone(tip["nearest_object_top_z_above_table_cm"])
+            self.assertIn("no object footprint", tip["tip_clearance_note"])
+        # The per-object dict stays ungated arithmetic (link 9 pinned).
+        link9_dict = gt["fingertips"][0]["tip_clearance_vs_objects_cm"]
+        self.assertAlmostEqual(link9_dict["blue-cube"], 2.623, delta=0.5)
+        self.assertAlmostEqual(link9_dict["red-cube"], -0.377, delta=0.5)
+
+    def test_tip_clearance_headline_null_between_objects(self):
+        from roboarm.sim import TableSim
+
+        sim = TableSim([("blue", "blue", 22, 20, 5), ("red", "red", 38, 20, 8)])
+        try:
+            moved = sim.execute(Action("move", 30, 20, 10))
+            self.assertTrue(moved.accepted, moved.detail)
+            gt = capture_diagnostic_ground_truth(sim, Action("move", 30, 20, 10))
+        finally:
+            sim.close()
+        self.assertEqual(len(gt["fingertips"]), 2)
+        for tip in gt["fingertips"]:
+            self.assertIsNone(tip["tip_clearance_cm"])
+            self.assertIsNone(tip["nearest_object_id"])
+            self.assertIsNone(tip["nearest_object_top_z_above_table_cm"])
+            self.assertIn("no object footprint", tip["tip_clearance_note"])
+            self.assertAlmostEqual(tip["tip_clearance_vs_objects_cm"]["blue"], 1.91, delta=0.3)
+            self.assertAlmostEqual(tip["tip_clearance_vs_objects_cm"]["red"], -1.09, delta=0.3)
+
+    def test_tip_clearance_headline_selects_footprint_object_over_taller_neighbour(self):
+        from roboarm.sim import TableSim
+
+        sim = TableSim([("blue", "blue", 28, 20, 5), ("red", "red", 34, 20, 8)])
+        try:
+            moved = sim.execute(Action("move", 28, 20, 10))
+            self.assertTrue(moved.accepted, moved.detail)
+            gt = capture_diagnostic_ground_truth(sim, Action("move", 28, 20, 10))
+        finally:
+            sim.close()
+        link9, link10 = gt["fingertips"]
+        # South finger's corner is 4.55 cm from blue's footprint (> one
+        # finger-AABB width in y): gated out, never the taller neighbour.
+        self.assertIsNone(link9["tip_clearance_cm"])
+        self.assertIsNone(link9["nearest_object_id"])
+        self.assertIsNone(link9["nearest_object_top_z_above_table_cm"])
+        self.assertIn("no object footprint", link9["tip_clearance_note"])
+        # North finger is within one finger width of blue (rect-dist 1.07)
+        # and far from red by footprint (5.06): headline is blue's top.
+        self.assertEqual(link10["nearest_object_id"], "blue")
+        self.assertAlmostEqual(link10["tip_clearance_cm"], 1.904, delta=0.3)
+        self.assertAlmostEqual(link10["tip_clearance_cm"],
+                               link10["tip_clearance_vs_objects_cm"]["blue"], delta=0.001)
+        self.assertAlmostEqual(link10["tip_clearance_vs_objects_cm"]["red"], -1.096, delta=0.3)
+        self.assertNotIn("tip_clearance_note", link10)
+
+    def test_tip_clearance_headline_strict_containment_beats_expanded_neighbour(self):
+        from roboarm.sim import TableSim
+
+        sim = TableSim([("blue", "blue", 28, 20, 8), ("red", "red", 28, 26, 5)])
+        try:
+            moved = sim.execute(Action("move", 28, 20, 10))
+            self.assertTrue(moved.accepted, moved.detail)
+            gt = capture_diagnostic_ground_truth(sim, Action("move", 28, 20, 10))
+        finally:
+            sim.close()
+        link9, link10 = gt["fingertips"]
+        self.assertIsNone(link9["tip_clearance_cm"])
+        self.assertIsNone(link9["nearest_object_id"])
+        self.assertIsNone(link9["nearest_object_top_z_above_table_cm"])
+        self.assertIn("no object footprint", link9["tip_clearance_note"])
+        # Link 10's corner is strictly inside red's footprint ([23.501,
+        # 28.501] in y) while only near blue's expanded footprint: strict
+        # containment wins, so the headline is red, not the taller blue.
+        self.assertEqual(link10["nearest_object_id"], "red")
+        self.assertAlmostEqual(link10["tip_clearance_cm"], 1.904, delta=0.3)
+        self.assertAlmostEqual(link10["tip_clearance_cm"],
+                               link10["tip_clearance_vs_objects_cm"]["red"], delta=0.001)
+        self.assertAlmostEqual(link10["tip_clearance_vs_objects_cm"]["blue"], -1.096, delta=0.3)
+        self.assertNotIn("tip_clearance_note", link10)
+
+    def test_tip_clearance_headline_nearest_centre_among_containing_footprints(self):
+        def fake_aabb(self_p, body, link=-1, physicsClientId=None):
+            if body == 5:
+                # ws footprint [15,25]^2, top 5 cm (centre ws (20,20) below).
+                return (0.30, -0.15, 0.625), (0.40, -0.05, 0.675)
+            if body == 6:
+                # ws footprint [17,27]^2, top 7 cm (centre ws (19,19) below).
+                return (0.32, -0.13, 0.625), (0.42, -0.03, 0.695)
+            if link == 11:
+                return (0.34, -0.11, 0.695), (0.36, -0.09, 0.715)
+            # Finger links: corner ws (18,18), tip z 0 above table.
+            return (0.33, -0.12, 0.625), (0.37, -0.08, 0.73)
+
+        def fake_base(self_p, body_id, physicsClientId=None):
+            positions = {5: (0.35, -0.1, 0.65), 6: (0.34, -0.11, 0.66)}
+            return positions[body_id], (0.0, 0.0, 0.0, 1.0)
+
+        with patch.object(FakeP, "getAABB", fake_aabb), \
+                patch.object(FakeP, "getBasePositionAndOrientation", fake_base):
+            gt = capture_diagnostic_ground_truth(FakeSim())
+        self.assertEqual(len(gt["fingertips"]), 2)
+        for tip in gt["fingertips"]:
+            self.assertEqual(tip["lowest_point"]["workspace_cm"], [18.0, 18.0])
+            # Corner (18,18) is strictly inside both footprints, so the
+            # strict tier resolves by nearest centre: red (dist 1.41) beats
+            # blue (2.83) even though blue is first in sim-object order.
+            self.assertEqual(tip["nearest_object_id"], "red-cube")
+            self.assertEqual(tip["nearest_object_top_z_above_table_cm"], 7.0)
+            self.assertEqual(tip["tip_clearance_cm"], -7.0)
+            self.assertEqual(tip["tip_clearance_vs_objects_cm"],
+                             {"blue-cube": -5.0, "red-cube": -7.0})
+            self.assertNotIn("tip_clearance_note", tip)
+
     def test_diagnostic_capture_degrades_per_section_without_aabb_or_joint_state(self):
         sim = FakeSim()
         missing = {"getAABB": AttributeError("no aabb"), "getJointState": AttributeError("no joint state")}
@@ -1047,6 +2006,105 @@ class RunArtifactsTests(unittest.TestCase):
                         result = harness.run_episode(
                             "pick blue", max_turns=1, artifact_dir=directory)
                 self.assertTrue(result.success)
+
+    def test_diagnostic_capture_degrades_without_get_contact_points(self):
+        sim = FakeSim()
+        with patch.object(FakeP, "getContactPoints", side_effect=AttributeError("no gcp")):
+            gt = capture_diagnostic_ground_truth(sim)
+            self.assertTrue(gt["available"], gt.get("errors"))
+            self.assertEqual(gt["contact_points"], [])
+            self.assertEqual(gt["contacting_body_ids"], [])
+            self.assertEqual(gt["contacting_object_ids"], [])
+            self.assertEqual(gt["contact_points_cap"], 32)
+            self.assertIs(gt["contact_points_truncated"], False)
+            self.assertEqual(gt["contacts_error"], "AttributeError: no gcp")
+            self.assertIn("contacts: AttributeError: no gcp", gt["errors"])
+            # Sibling sections unaffected.
+            self.assertEqual(gt["objects"][0]["workspace_cm"], [20.0, 20.0])
+            self.assertEqual(gt["fingertips"][0]["tip_z_above_table_cm"], 0.0)
+            self.assertIn("end_effector", gt)
+            self.assertIsNone(gt["held_offset"])
+            # Defaults survive sanitize/label_diagnostic into a real episode.
+            with tempfile.TemporaryDirectory() as tempdir:
+                directory = Path(tempdir) / "run"
+                with fake_episode([DONE]):
+                    with redirect_stdout(io.StringIO()):
+                        result = harness.run_episode(
+                            "pick blue", max_turns=1, artifact_dir=directory)
+                self.assertTrue(result.success)
+                event = next(e for e in load_events(directory) if e["kind"] == "observation")
+                egt = event["diagnostic_ground_truth"]
+                self.assertEqual(egt["contact_points"], [])
+                self.assertIn("no gcp", egt["contacts_error"])
+
+    def test_diagnostic_capture_degrades_without_invert_transform(self):
+        sim = FakeSim()
+        sim.held = sim.objects[0]  # held_offset EE-frame branch is otherwise unreachable
+        with patch.object(FakeP, "invertTransform", side_effect=AttributeError("no invert")):
+            gt = capture_diagnostic_ground_truth(sim)
+            self.assertTrue(gt["available"], gt.get("errors"))
+            self.assertNotIn("errors", gt)  # per-entry degradation only
+            held_offset = gt["held_offset"]
+            self.assertEqual(held_offset["object_id"], "blue-cube")
+            self.assertEqual(held_offset["centre_world_m"], [0.35, -0.1, 0.65])
+            self.assertIn("centre_delta_vs_end_effector_cm", held_offset)
+            self.assertIn("no invert", held_offset["end_effector_frame_error"])
+            self.assertNotIn("centre_in_end_effector_frame_cm", held_offset)
+            self.assertEqual(gt["gripper"]["held_offset"]["end_effector_frame_error"],
+                             held_offset["end_effector_frame_error"])  # mirrored view
+            self.assertEqual(gt["contacting_object_ids"], [5])  # contacts unaffected
+
+    def test_diagnostic_capture_degrades_without_multiply_transforms(self):
+        sim = FakeSim()
+        sim.held = sim.objects[0]  # held_offset EE-frame branch is otherwise unreachable
+        with patch.object(FakeP, "multiplyTransforms", side_effect=AttributeError("no multiply")):
+            gt = capture_diagnostic_ground_truth(sim)
+            self.assertTrue(gt["available"], gt.get("errors"))
+            self.assertNotIn("errors", gt)  # per-entry degradation only
+            held_offset = gt["held_offset"]
+            self.assertEqual(held_offset["object_id"], "blue-cube")
+            self.assertEqual(held_offset["centre_world_m"], [0.35, -0.1, 0.65])
+            self.assertIn("centre_delta_vs_end_effector_cm", held_offset)
+            self.assertIn("no multiply", held_offset["end_effector_frame_error"])
+            self.assertNotIn("centre_in_end_effector_frame_cm", held_offset)
+            self.assertEqual(gt["gripper"]["held_offset"]["end_effector_frame_error"],
+                             held_offset["end_effector_frame_error"])  # mirrored view
+            self.assertEqual(gt["contacting_object_ids"], [5])  # contacts unaffected
+
+    def test_diagnostic_capture_degrades_without_get_link_state(self):
+        sim = FakeSim()
+        sim.held = sim.objects[0]
+        with patch.object(FakeP, "getLinkState", side_effect=AttributeError("no link")):
+            gt = capture_diagnostic_ground_truth(sim)
+            self.assertIs(gt["available"], False)
+            self.assertNotIn("end_effector", gt)
+            self.assertIn("end_effector: AttributeError: no link", gt["errors"])
+            self.assertEqual(gt["finger_joint_origins"][0]["error"], "AttributeError: no link")
+            # Fingertips still derive from the (intact) AABB, minus joint-origin fields.
+            self.assertEqual(gt["fingertips"][0]["tip_z_above_table_cm"], 0.0)
+            self.assertNotIn("joint_origin_z_above_table_cm", gt["fingertips"][0])
+            self.assertEqual(gt["objects"][0]["workspace_cm"], [20.0, 20.0])
+            self.assertEqual(gt["gripper"]["joint_positions"][0]["link"], 9)  # getJointState intact
+            self.assertNotIn("end_effector_frame_error", gt["held_offset"])  # ee_pos is None
+            self.assertEqual(gt["contacting_object_ids"], [5])
+
+    def test_diagnostic_contact_points_cap_truncates_at_32(self):
+        contact = (1, 2, 5, 9, -1, (0.35, -0.1, 0.65), (0.35, -0.1, 0.66),
+                   (0.0, 0.0, 1.0), 0.0, 10.0) + (0.0,) * 16
+        for count, kept, truncated in [(40, 32, True), (30, 30, False)]:
+            with self.subTest(count=count), \
+                    patch.object(FakeP, "getContactPoints", return_value=[contact] * count):
+                gt = capture_diagnostic_ground_truth(FakeSim())
+                self.assertEqual(len(gt["contact_points"]), kept)
+                self.assertIs(gt["contact_points_truncated"], truncated)
+                self.assertEqual(gt["contact_points_cap"], 32)
+                # Contacting ids come from the full list, computed before capping.
+                self.assertEqual(gt["contacting_object_ids"], [5])
+                self.assertEqual(gt["contacting_body_ids"], [5])
+                self.assertEqual(gt["contact_points"][0]["object_body_id"], 5)
+                self.assertEqual(gt["contact_points"][0]["contact_position_world_m"],
+                                 [0.35, -0.1, 0.66])
+                self.assertNotIn("errors", gt)
 
     def test_record_action_image_records_failures_and_null_logger_is_noop(self):
         self.assertEqual(NULL_LOGGER.record_action_image(1, 2, object()), {})
@@ -1080,6 +2138,60 @@ class RunArtifactsTests(unittest.TestCase):
         self.assertTrue(result.success)
         # One pre-action capture per turn; no post-action capture logged.
         self.assertEqual(len(captures), 2)
+
+    def test_raising_record_action_image_does_not_crash_episode(self):
+        plans = [(Action("gripper", state="closed"),), DONE]
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans) as fake:
+                out = io.StringIO()
+                with redirect_stdout(out), patch.object(
+                        RunLogger, "record_action_image",
+                        side_effect=RuntimeError("record boom")):
+                    result = harness.run_episode("pick blue", max_turns=2, artifact_dir=directory)
+            self.assertTrue(result.success)
+            self.assertTrue(fake.sim.closed)
+            self.assertIn("warning: post-action image capture failed: record boom", out.getvalue())
+            kinds = [e["kind"] for e in load_events(directory)]
+            self.assertIn("action_result", kinds)
+            self.assertIn("episode_end", kinds)
+            self.assertNotIn("action_image", kinds)  # mock replaced the method: no event appended
+            self.assertEqual(list((directory / "images").glob("*post_action*")), [])
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "verified_success")  # successful close still reported
+            self.assertEqual(summary["counts"]["post_action_images"], 0)
+
+    def test_raising_post_action_capture_does_not_crash_episode(self):
+        plans = [(Action("gripper", state="closed"),), DONE]
+        original_capture = FakeSim.capture
+        calls = []
+
+        def flaky(self):
+            calls.append(1)
+            if len(calls) == 2:  # 1st = turn-1 pre-action capture (unguarded);
+                raise RuntimeError("capture boom")  # 2nd = post-action capture (guarded)
+            return original_capture(self)
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode(plans) as fake, patch.object(FakeSim, "capture", flaky):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = harness.run_episode("pick blue", max_turns=2, artifact_dir=directory)
+            self.assertTrue(result.success)
+            self.assertTrue(fake.sim.closed)
+            self.assertIn("warning: post-action image capture failed: capture boom", out.getvalue())
+            kinds = [e["kind"] for e in load_events(directory)]
+            self.assertIn("action_result", kinds)
+            self.assertIn("episode_end", kinds)
+            self.assertNotIn("action_image", kinds)
+            self.assertEqual(list((directory / "images").glob("*post_action*")), [])
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "verified_success")
+            self.assertEqual(summary["counts"]["post_action_images"], 0)
+            # Turn-1 pre-action, failed post-action attempt, turn-2 pre-action.
+            self.assertEqual(len(calls), 3)
+
     def test_reasoning_blob_deduped_in_events_with_hash_ref_matching_chat(self):
         blob = "x" * 60000 + f" {SECRET}"
         with tempfile.TemporaryDirectory() as tempdir, patch.dict(
@@ -1152,9 +2264,11 @@ class RunArtifactsTests(unittest.TestCase):
             {"attempts": 2, "retry_count": 1,
              "attempt_records": [record(1, "timeout"), record(2, "ok")],
              "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150,
-                       "prompt_tokens_details": "[REDACTED]",
-                       "completion_tokens_details": "[REDACTED]",
-                       "opencode": {"allowance": 0.25, "tokens": "[REDACTED]"}}},
+                       "prompt_tokens_details": {"cached_tokens": 80},
+                       "completion_tokens_details": {"reasoning_tokens": 20},
+                       "opencode": {"allowance": 0.25,
+                                     "tokens": {"input": 100, "output": 50, "reasoning": 20,
+                                                "cache": {"read": 80}}}}},
             {"attempts": 3, "retry_count": 2,
              "attempt_records": [record(1, "timeout"), record(2, "transport_error"),
                                  record(3, "http_error")],
@@ -1202,6 +2316,22 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertIn("[REDACTED] = logger-redacted, not provider-redacted", markdown)
             self.assertIn("Backoff total s (from attempt_records): 1.5", markdown)
 
+            # Issue #33 (T6): cost totals above are unchanged (they roll up
+            # from the raw trace), while the preserved breakdowns now read
+            # back verbatim from both the event line and the chat artifact.
+            expected_usage = {
+                "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150,
+                "prompt_tokens_details": {"cached_tokens": 80},
+                "completion_tokens_details": {"reasoning_tokens": 20},
+                "opencode": {"allowance": 0.25,
+                             "tokens": {"input": 100, "output": 50, "reasoning": 20,
+                                        "cache": {"read": 80}}}}
+            events = load_events(directory)
+            model_event = next(e for e in events if e["kind"] == "model_request")
+            self.assertEqual(model_event["usage"], expected_usage)
+            chat = json.loads((directory / model_event["chat_file"]).read_text())
+            self.assertEqual(chat["usage"], expected_usage)
+
     def test_manifest_records_python_pybullet_versions_and_timeout_source(self):
         with tempfile.TemporaryDirectory() as tempdir:
             directory = Path(tempdir) / "run"
@@ -1217,6 +2347,18 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(manifest["pybullet_version"], expected_pybullet)
             self.assertIn("resolved_at_start", manifest["timeout_policy_snapshot_source"])
             self.assertIn("per_turn_trace", manifest["timeout_policy_snapshot_source"])
+
+    def test_manifest_records_diagnostics_schema_version(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1").finish(
+                success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            manifest = json.loads((directory / "manifest.json").read_text())
+            # Literal 1 on purpose: bumping the schema version is a deliberate
+            # change that must come back and update this assertion (see the
+            # bump rule in diagnostics.py).
+            self.assertEqual(manifest["diagnostics_schema_version"], 1)
+            self.assertEqual(manifest["diagnostics_schema_version"], DIAGNOSTICS_SCHEMA_VERSION)
 
     def test_model_request_event_chat_request_parts_join_saved_images(self):
         observation = make_observation(1)

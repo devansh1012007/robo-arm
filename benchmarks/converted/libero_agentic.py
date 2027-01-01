@@ -7,10 +7,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import argparse
-import json
 from pathlib import Path
 
-from benchmarks.live_evaluation import run_live_matrix
+from benchmarks.converted.common import validate_image_model, write_golden_sidecars
+from benchmarks.live_evaluation import IMAGE_INPUT_MODALITY, run_live_matrix
 from roboarm.settings import MODEL
 
 
@@ -108,7 +108,7 @@ def run_case(case_id: str, *, seed: int = 0, variation_cm: float = 2.0,
         raise ValueError("image input is required for VLA evaluation")
     case = get_case(case_id)
     label = f"libero-adapted:{case.case_id}:{model_id}"
-    modality = "rgb+sensor_summary" if include_image else "sensor_summary_only"
+    modality = IMAGE_INPUT_MODALITY
     report = run_live_matrix(
         models=(label,), scenarios=(case.scenario,), seeds=(seed,),
         artifact_root=artifact_root, episode_runner=episode_runner,
@@ -131,9 +131,7 @@ def run_case(case_id: str, *, seed: int = 0, variation_cm: float = 2.0,
         "requires_stationary": case.golden.requires_stationary,
         "tolerance_cm": case.golden.tolerance_cm,
     }
-    for episode in report.episodes:
-        Path(episode.artifact_dir, "golden.json").write_text(
-            json.dumps(golden, indent=2) + "\n", encoding="utf-8")
+    write_golden_sidecars(report, lambda _episode: golden)
     return report
 
 
@@ -143,11 +141,17 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--variation-cm", type=float, default=2.0)
     parser.add_argument("--max-turns", type=int, default=12)
-    parser.add_argument("--model", default=MODEL)
+    parser.add_argument("--model", default=MODEL,
+                        help=f"image-capable model ID: configured default {MODEL!r} "
+                             "or a current free catalog vision model")
     parser.add_argument("--artifact-root", type=Path, default=Path("artifacts/libero-agentic"))
     args = parser.parse_args()
     if args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
         parser.error("--max-turns must be positive and --variation-cm must be in [0, 6]")
+    try:
+        validate_image_model(args.model)
+    except ValueError as exc:
+        parser.error(str(exc))
     case = get_case(args.case)
     print(f"translated_case={case.case_id} source_suite={case.suite} model={args.model}")
     print(f"source_instruction={case.source_instruction}")

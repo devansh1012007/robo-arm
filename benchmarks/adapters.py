@@ -15,12 +15,29 @@ import numpy as np
 from roboarm.types import Action, Observation
 
 
+def _finite_triple(values: Any, label: str) -> np.ndarray:
+    """Return `values` as a shape-(3,) float array or raise ValueError."""
+    try:
+        arr = np.asarray(values, dtype=float).reshape(-1)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be three finite coordinates") from exc
+    if arr.size != 3 or not np.isfinite(arr).all():
+        raise ValueError(f"{label} must be three finite coordinates")
+    return arr
+
+
 @dataclass(frozen=True)
 class WorkspaceTransform:
     """Affine source-metre to RoboArm workspace-centimetre mapping."""
 
     origin_m: tuple[float, float, float]
     scale: tuple[float, float, float] = (100.0, 100.0, 100.0)
+
+    def __post_init__(self) -> None:
+        _finite_triple(self.origin_m, "workspace transform origin")
+        scale = _finite_triple(self.scale, "workspace transform scale")
+        if np.any(scale == 0):
+            raise ValueError("workspace transform scale must be nonzero in every axis")
 
     def point(self, xyz_m: Any) -> tuple[float, float, float]:
         xyz = np.asarray(xyz_m, dtype=float).reshape(-1)
@@ -91,7 +108,8 @@ def delta_xyz_action(values: Any, current_cm: tuple[float, float, float]) -> Act
     a = np.asarray(values, dtype=float).reshape(-1)
     if a.size < 3 or not np.isfinite(a[:3]).all():
         raise ValueError("expected three finite delta coordinates")
-    point = np.asarray(current_cm, dtype=float) + 100.0 * a[:3]
+    current = _finite_triple(current_cm, "current point")
+    point = current + 100.0 * a[:3]
     if np.any(point < (0, 0, 0)) or np.any(point > (60, 60, 30)):
         raise ValueError("delta action falls outside the RoboArm workspace")
     return Action(kind="move", x_cm=float(point[0]), y_cm=float(point[1]), z_cm=float(point[2]))

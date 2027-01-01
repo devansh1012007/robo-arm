@@ -8,10 +8,12 @@ from unittest.mock import patch
 import numpy as np
 
 from roboarm import intent
+from roboarm.constants import WORKSPACE_ORIGIN_M
 from roboarm.perception import perceive
 from roboarm.sim import TableSim, _move_accepted, _orientation_error_deg
 from roboarm.scenarios import Scenario, evaluate_placement, make_scenario, scenario_names
 from roboarm.evaluation import evaluate_scenario, run_catalog
+from roboarm.verification import verify_placement
 from roboarm.types import Action
 
 
@@ -129,6 +131,13 @@ class SimulationTests(unittest.TestCase):
     def _workspace_xy(self, sim, obj):
         pos, _ = sim.p.getBasePositionAndOrientation(obj.body_id, physicsClientId=sim.client)
         return ((pos[0] - 0.15) * 100, (pos[1] + 0.3) * 100)
+
+    def _reset_cube(self, sim, obj, x_cm, y_cm, centre_z_cm, velocity=(0, 0, 0), euler=(0, 0, 0)):
+        pos = (WORKSPACE_ORIGIN_M[0] + x_cm / 100, WORKSPACE_ORIGIN_M[1] + y_cm / 100,
+               sim.table_z + centre_z_cm / 100)
+        sim.p.resetBasePositionAndOrientation(obj.body_id, pos, sim.p.getQuaternionFromEuler(euler),
+                                              physicsClientId=sim.client)
+        sim.p.resetBaseVelocity(obj.body_id, velocity, (0, 0, 0), physicsClientId=sim.client)
 
     def test_double_close_is_rejected_and_grasp_survives(self):
         for pose in ((35, 16, 15), (35, 16, 5)):
@@ -525,6 +534,68 @@ class SimulationTests(unittest.TestCase):
         self.assertFalse(failed.success)
         with self.assertRaises(ValueError):
             make_scenario("missing")
+
+    def test_catalog_strict_tolerance_difference_only(self):
+        # Probe A/B at catalog level (pairs with the strict-level test in
+        # test_safety_verification): same measurements, only tolerance differs.
+        obj = self.sim.objects[0]
+        self._reset_cube(self.sim, obj, 34, 30, 2.5)
+        outcome = evaluate_placement(self.sim, obj.object_id, (30, 30))
+        self.assertTrue(outcome.success)
+        self.assertTrue(outcome.released)
+        self.assertTrue(outcome.on_table)
+        self.assertTrue(outcome.stationary)
+        self.assertEqual(outcome.level, "catalog")
+        self.assertAlmostEqual(outcome.distance_cm, 4.0, delta=0.1)
+        self._reset_cube(self.sim, obj, 32, 30, 2.5)
+        self.assertTrue(evaluate_placement(self.sim, obj.object_id, (30, 30)).success)
+
+    def test_catalog_rejects_moving_and_airborne_instantly(self):
+        # Changed from the pre-#23 XY-only catalog (both passed): the shared
+        # oracle's stationary/on-table components now gate catalog success.
+        obj = self.sim.objects[0]
+        self._reset_cube(self.sim, obj, 30, 30, 2.5, velocity=(0.5, 0, 0))
+        moving = evaluate_placement(self.sim, obj.object_id, (30, 30), settle_steps=0)
+        self.assertFalse(moving.success)
+        self.assertFalse(moving.stationary)
+        self._reset_cube(self.sim, obj, 30, 30, 12.5)
+        airborne = evaluate_placement(self.sim, obj.object_id, (30, 30), settle_steps=0)
+        self.assertFalse(airborne.success)
+        self.assertFalse(airborne.on_table)
+        # Catalog-settled moving (probe C: stops ~4.96 cm vs the 5 cm limit)
+        # is borderline by design and deliberately not pinned here.
+        self._reset_cube(self.sim, obj, 30, 30, 12.5)
+        settled = evaluate_placement(self.sim, obj.object_id, (30, 30))
+        self.assertTrue(settled.success)
+
+    def test_strict_implies_catalog_at_same_state(self):
+        def assert_monotone(sim, obj):
+            strict = verify_placement(sim, obj.object_id, (30, 30), settle_steps=0)
+            catalog = verify_placement(sim, obj.object_id, (30, 30), level="catalog", settle_steps=0)
+            self.assertEqual(
+                (catalog.released, catalog.on_table, catalog.stationary),
+                (strict.released, strict.on_table, strict.stationary))
+            self.assertEqual(catalog.distance_cm, strict.distance_cm)
+            self.assertEqual(catalog.actual_xy_cm, strict.actual_xy_cm)
+            if strict.success:
+                self.assertTrue(catalog.success)
+
+        obj = self.sim.objects[0]
+        for kwargs in (
+            dict(x_cm=34, y_cm=30, centre_z_cm=2.5),                    # A stationary 4 cm
+            dict(x_cm=32, y_cm=30, centre_z_cm=2.5),                    # B stationary 2 cm
+            dict(x_cm=30, y_cm=30, centre_z_cm=2.5, velocity=(0.5, 0, 0)),  # C0 moving
+            dict(x_cm=30, y_cm=30, centre_z_cm=12.5),                   # D0 airborne
+        ):
+            self._reset_cube(self.sim, obj, **kwargs)
+            assert_monotone(self.sim, obj)
+        sim = TableSim([("tall-cube", "red", 30, 30, 10)])
+        try:
+            tall = sim.objects[0]
+            self._reset_cube(sim, tall, 30, 30, 2.5, euler=(math.pi / 2, 0, 0))  # E tipped
+            assert_monotone(sim, tall)
+        finally:
+            sim.close()
 
     def test_empty_objects_list_and_tuple_construct_empty_scene(self):
         for empty in ([], ()):

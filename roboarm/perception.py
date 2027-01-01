@@ -6,30 +6,39 @@ body id.  At close approach the arm covers the primary view (target
 pixels collapse to a sliver or vanish) while the wrist view shows
 thousands of target pixels, so a degraded primary must not win over a
 healthy wrist estimate (#18).  Conversely, at healthy poses the
-top-down primary median is the reliable estimate: wrist views there
-are oblique side views whose median surface point is biased, even
-when they contain more pixels (measured 2027-01-01: initial-view
-wrist red height 2.74 cm vs true 8 cm).  Fusion rule, per body id:
+top-down primary is the reliable estimate: wrist views there are
+oblique side views whose visible surface is biased, even when they
+contain more pixels (measured 2027-01-01: initial-view wrist red
+median surface 2.74 cm, visible top 5.01 cm, vs true top 8 cm; the
+top is out of the wrist frame).  Fusion rule, per body id:
 
 * only one frame sees the object -> that estimate;
 * primary is healthy (>= 100 valid px, bbox aspect >= 0.5, depth
   valid) -> primary, regardless of wrist pixel count;
 * otherwise -> the frame with more valid-depth pixels, primary on tie.
 
-Estimate semantics (#19): x/y/height are medians of the visible
-surface points (height equals the top only when the top face
-dominates) and width is the visible bbox width at median depth.
-Confidence is ``min(1, visible_px / 100) * depth_valid_fraction *
-min(1, bbox_aspect / 0.5)``: 100 px saturates the count factor
-(catalog full primary views measure 169-344 px, so ~100 px is a
-half view; the old 30 px saturation reported confidence 1.0 for a
-37 px sliver already biased ~2.6 cm), the depth factor discounts
-segmented pixels without usable depth, and the aspect factor
-penalises degenerate sliver bboxes (no penalty at aspect >= 0.5).
-``depth_valid`` is computed, not assumed: a majority (>= 50%) of the
-object's segmented pixels must have finite depth strictly between
-the near and far planes (depths clamped at either plane are not
-usable measurements).
+Estimate semantics (#19): x/y are medians of the visible surface
+points, ``height_cm`` is the visible top (max world z of valid points
+above the table; a lower bound when only a side face is visible, with
+the median surface height kept as ``median_surface_height_cm`` so the
+gap is observable), and ``width_cm`` is the largest visible horizontal
+extent (max world x/y span; measured within 0.08 cm of the true 5 cm
+footprint where a full face is visible, vs +22%/+49% for the old
+bbox-at-median-depth width).  Colour-matched objects with >= 5
+segmented pixels are always emitted, even with 0-4 valid-depth pixels
+(flagged via ``depth_valid``/``visible_px``; 0.0 placeholders when no
+valid points), so a seen-but-unmeasurable object is distinguishable
+from absent.  Confidence is ``min(1, visible_px / 100) *
+depth_valid_fraction * min(1, bbox_aspect / 0.5)``: 100 px saturates
+the count factor (catalog full primary views measure 169-344 px, so
+~100 px is a half view; the old 30 px saturation reported confidence
+1.0 for a 37 px sliver already biased ~2.6 cm), the depth factor
+discounts segmented pixels without usable depth, and the aspect
+factor penalises degenerate sliver bboxes (no penalty at aspect
+>= 0.5).  ``depth_valid`` is computed, not assumed: at least 5 valid
+pixels and a majority (>= 50%) of the object's segmented pixels must
+have finite depth strictly between the near and far planes (depths
+clamped at either plane are not usable measurements).
 """
 from typing import Literal
 
@@ -39,6 +48,7 @@ from .constants import COLOR_MATCH_MAX_SQDIST, COLORS
 from .types import ObjectEstimate, Observation
 
 BACKGROUND_SEGMENTATION_ID = (1 << 24) - 1
+_MIN_SEGMENTED_PX = 5
 _MIN_VALID_PX = 5
 _FULL_VIEW_PX = 100
 _MIN_DEPTH_VALID_FRACTION = 0.5
@@ -80,11 +90,7 @@ def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> d
             continue
         mask = instances == body_id
         total_px = int(mask.sum())
-        # Strictly inside (near, far): depths clamped at a plane are not
-        # measurements of this object.
-        valid = mask & np.isfinite(depth) & (depth > near) & (depth < far)
-        count = int(valid.sum())
-        if count < _MIN_VALID_PX:
+        if total_px < _MIN_SEGMENTED_PX:
             continue
         # Classify the visual material from the rendered pixels, while keeping
         # the segmentation ID as the stable instance identity.
@@ -94,18 +100,38 @@ def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> d
         # to one of the deliberately saturated scene-object materials.
         if sum((a-b) ** 2 for a, b in zip(color, color_rgb[name])) > COLOR_MATCH_MAX_SQDIST:
             continue
+        # Strictly inside (near, far): depths clamped at a plane are not
+        # measurements of this object.  Emitted even when count is 0-4
+        # (flagged below), so a colour-matched sighting never vanishes.
+        valid = mask & np.isfinite(depth) & (depth > near) & (depth < far)
+        count = int(valid.sum())
+        depth_fraction = count / total_px if total_px else 0.0
+        depth_valid = count >= _MIN_VALID_PX and depth_fraction >= _MIN_DEPTH_VALID_FRACTION
+        if count == 0:
+            estimates[int(body_id)] = ObjectEstimate(
+                f"body-{body_id}", name, 0.0, 0.0, 0.0, 0.0,
+                0.0, depth_valid, int(body_id),
+                visible_px=0, source_frame=source_frame, bbox_px=None,
+                depth_valid_fraction=float(depth_fraction),
+                median_surface_height_cm=None,
+            )
+            continue
         ys, xs = np.nonzero(valid)
         points = world[valid]
         center = np.median(points, axis=0)
         x_cm = (center[0] - info.workspace_origin_m[0]) * 100
         y_cm = (center[1] - info.workspace_origin_m[1]) * 100
-        height_cm = max(0.0, (center[2] - info.table_z_m) * 100)
-        focal_px = h / (2 * np.tan(np.deg2rad(info.fov_deg) / 2))
-        width_cm = float((xs.max() - xs.min() + 1) * np.median(depth[valid]) / focal_px * 100)
+        median_surface_height_cm = max(0.0, (center[2] - info.table_z_m) * 100)
+        height_cm = max(0.0, (points[:, 2].max() - info.table_z_m) * 100)
+        if count < 2:
+            width_cm = 0.0
+        else:
+            span_m = max(points[:, 0].max() - points[:, 0].min(),
+                         points[:, 1].max() - points[:, 1].min())
+            width_cm = float(span_m * 100)
         bbox_px = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
         span_x, span_y = bbox_px[2] - bbox_px[0] + 1, bbox_px[3] - bbox_px[1] + 1
         aspect = min(span_x, span_y) / max(span_x, span_y)
-        depth_fraction = count / total_px if total_px else 0.0
         confidence = (
             min(1.0, count / _FULL_VIEW_PX)
             * depth_fraction
@@ -113,9 +139,10 @@ def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> d
         )
         estimates[int(body_id)] = ObjectEstimate(
             f"body-{body_id}", name, float(x_cm), float(y_cm), float(height_cm), width_cm,
-            float(confidence), depth_fraction >= _MIN_DEPTH_VALID_FRACTION, int(body_id),
+            float(confidence), depth_valid, int(body_id),
             visible_px=count, source_frame=source_frame, bbox_px=bbox_px,
             depth_valid_fraction=float(depth_fraction),
+            median_surface_height_cm=float(median_surface_height_cm),
         )
     return estimates
 

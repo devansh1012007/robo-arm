@@ -5,11 +5,20 @@ import json
 import os
 import urllib.error
 import unittest
+from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from roboarm import intent, settings
 from roboarm.types import CameraFrame, CameraInfo, ObjectEstimate, Observation
+
+
+class CallbackBoom(RuntimeError):
+    pass
+
+
+BOOM = CallbackBoom("caller callback exploded")
+CREDENTIAL_ERROR = "model artifact must not contain credentials, session IDs, or request headers"
 
 
 class StubRng:
@@ -80,6 +89,103 @@ class IntentHarnessTests(unittest.TestCase):
         urlopen.return_value = response({"kind": "done", "object_id": "body-9", "goal_xy_cm": [40, 42]})
         with self.assertRaisesRegex(RuntimeError, "currently visible"):
             intent.choose_action("place the blue cube at 40,42", observation((target,)))
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_raising_on_request_does_not_replace_success_or_warn_twice(self, urlopen):
+        urlopen.return_value = response({"kind": "gripper", "state": "open"})
+        seen = []
+
+        def raising(trace):
+            seen.append(trace)
+            raise BOOM
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            action = intent.choose_action("sort", observation(), on_request=raising)
+        self.assertEqual(action.kind, "gripper")
+        self.assertEqual(seen[0]["callback_error"], "CallbackBoom: caller callback exploded")
+        self.assertEqual(
+            out.getvalue().count("warning: on_request callback failed: CallbackBoom: caller callback exploded"), 1)
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_value_error_on_request_does_not_replace_success(self, urlopen):
+        urlopen.return_value = response({"kind": "gripper", "state": "open"})
+        seen = []
+
+        def raising(trace):
+            seen.append(trace)
+            raise ValueError(CREDENTIAL_ERROR)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            action = intent.choose_action("sort", observation(), on_request=raising)
+        self.assertEqual(action.kind, "gripper")
+        self.assertEqual(seen[0]["callback_error"], f"ValueError: {CREDENTIAL_ERROR}")
+        self.assertIn(f"warning: on_request callback failed: ValueError: {CREDENTIAL_ERROR}", out.getvalue())
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_non_raising_on_request_leaves_callback_error_none(self, urlopen):
+        urlopen.return_value = response({"kind": "gripper", "state": "open"})
+        seen = []
+        action = intent.choose_action("sort", observation(), on_request=seen.append)
+        self.assertEqual(action.kind, "gripper")
+        self.assertIsNone(seen[0]["callback_error"])
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_raising_on_request_preserves_invalid_action_error(self, urlopen):
+        urlopen.return_value = response({"kind": "teleport"})
+        seen = []
+
+        def raising(trace):
+            seen.append(trace)
+            raise BOOM
+
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(RuntimeError) as raised:
+            intent.choose_action("sort", observation(), on_request=raising)
+        self.assertIsNot(raised.exception, BOOM)
+        self.assertEqual(str(raised.exception), "model returned an invalid action: unsupported action")
+        self.assertIsInstance(raised.exception.__cause__, ValueError)
+        self.assertEqual(str(raised.exception.__cause__), "unsupported action")
+        self.assertEqual(seen[0]["error"], "unsupported action")
+        self.assertEqual(seen[0]["callback_error"], "CallbackBoom: caller callback exploded")
+        self.assertIn("warning: on_request callback failed: CallbackBoom: caller callback exploded", out.getvalue())
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_raising_on_request_preserves_transport_error_identity(self, urlopen):
+        timeout = TimeoutError("slow")
+        urlopen.side_effect = timeout
+        seen = []
+
+        def raising(trace):
+            seen.append(trace)
+            raise BOOM
+
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaisesRegex(RuntimeError, "timed out after 2 attempts") as raised:
+            intent.choose_action("sort", observation(), on_request=raising,
+                                 max_request_attempts=2, sleep=lambda _: None, retry_rng=StubRng())
+        self.assertIsNot(raised.exception, BOOM)
+        self.assertIs(raised.exception.__cause__, timeout)
+        self.assertEqual(seen[0]["attempts"], 2)
+        self.assertEqual(seen[0]["error"], "slow")
+        self.assertEqual(seen[0]["callback_error"], "CallbackBoom: caller callback exploded")
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_keyboard_interrupt_from_on_request_propagates(self, urlopen):
+        urlopen.return_value = response({"kind": "gripper", "state": "open"})
+
+        def raising(trace):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            intent.choose_action("sort", observation(), on_request=raising)
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent, "time")
@@ -621,6 +727,19 @@ class IntentHarnessTests(unittest.TestCase):
         with patch.dict("os.environ", {"ROBOARM_MODEL_MAX_ATTEMPTS": "0"}):
             with self.assertRaisesRegex(ValueError, "ROBOARM_MODEL_MAX_ATTEMPTS"):
                 settings.model_request_policy()
+        # Combined cap via env (#94/G24): timeout=600 alone composes to 1803 s,
+        # and the mapper prefixes all four variables (matched first), not just timeout.
+        combined_prefix = (
+            r"ROBOARM_MODEL_TIMEOUT_SECONDS\+ROBOARM_MODEL_MAX_ATTEMPTS\+"
+            r"ROBOARM_MODEL_BACKOFF_BASE_SECONDS\+ROBOARM_MODEL_BACKOFF_MAX_SECONDS"
+            r": model request worst_case_seconds .* exceeds combined cap 600s"
+        )
+        with patch.dict("os.environ", {"ROBOARM_MODEL_TIMEOUT_SECONDS": "600"}):
+            with self.assertRaisesRegex(ValueError, combined_prefix):
+                settings.model_request_policy()
+        with patch.dict("os.environ", {"ROBOARM_MODEL_MAX_ATTEMPTS": "10"}):
+            with self.assertRaisesRegex(ValueError, combined_prefix):
+                settings.model_request_policy()
 
     def test_settings_policy_validation_bounds_and_messages(self):
         with self.assertRaisesRegex(ValueError, "timeout must be a number"):
@@ -638,6 +757,20 @@ class IntentHarnessTests(unittest.TestCase):
         self.assertEqual(settings.ModelRequestPolicy(max_attempts=2.0).max_attempts, 2)
         with self.assertRaisesRegex(ValueError, "backoff max must be >= backoff base"):
             settings.ModelRequestPolicy(backoff_base_seconds=8, backoff_max_seconds=1)
+        # Combined worst-case cap (#94/G24): per-field-legal compositions whose
+        # nominal budget exceeds 600 s are rejected after coercion.
+        with self.assertRaisesRegex(ValueError, r"worst_case_seconds .* exceeds combined cap 600s"):
+            settings.ModelRequestPolicy(timeout_seconds=600, max_attempts=10,
+                                        backoff_base_seconds=600, backoff_max_seconds=600)
+        with self.assertRaisesRegex(ValueError, r"worst_case_seconds 1803\.0s exceeds combined cap 600s"):
+            settings.ModelRequestPolicy(timeout_seconds=600)
+        with self.assertRaisesRegex(ValueError, r"worst_case_seconds 655\.0s exceeds combined cap 600s"):
+            settings.ModelRequestPolicy(max_attempts=10)
+        # Exactly at the cap is accepted (> not >=), as is a legit slower endpoint.
+        self.assertEqual(
+            settings.ModelRequestPolicy(timeout_seconds=600, max_attempts=1).worst_case_seconds, 600.0)
+        self.assertEqual(
+            settings.ModelRequestPolicy(timeout_seconds=120, max_attempts=3).worst_case_seconds, 363.0)
         with patch.dict("os.environ", {"ROBOARM_MODEL_TIMEOUT_SECONDS": "inf"}):
             with self.assertRaisesRegex(ValueError, "ROBOARM_MODEL_TIMEOUT_SECONDS: model request timeout must be finite"):
                 settings.model_request_policy()
@@ -677,16 +810,27 @@ class IntentHarnessTests(unittest.TestCase):
         )
         events = []
         intent.choose_action("pick up the blue cube", observation(objects), on_request=events.append)
-        # v4 (#24) distinguishes traces carrying the bounded-internal-retries
-        # sentence from v3 grasp-contract traces.
-        self.assertEqual(intent.PROMPT_VERSION, "bounded-rgbd-next-action-v4")
-        self.assertEqual(events[0]["prompt_version"], "bounded-rgbd-next-action-v4")
+        # v5 (#19/#78) distinguishes traces carrying the visible-top/diagnostics
+        # summary and grasp-batching clause from v4 (#24) traces.
+        self.assertEqual(intent.PROMPT_VERSION, "bounded-rgbd-next-action-v5")
+        self.assertEqual(events[0]["prompt_version"], "bounded-rgbd-next-action-v5")
         prompt = events[0]["system_prompt"]
+        self.assertIn("height_cm is the estimated object top", prompt)
+        self.assertIn("median_surface_cm well below height_cm", prompt)
+        self.assertIn('source_frame "wrist"', prompt)
+        self.assertIn("width_cm is the largest visible horizontal extent", prompt)
+        self.assertIn("depth_valid=false or visible_px<5", prompt)
+        self.assertIn("do not descend to or close on them", prompt)
+        self.assertIn("retain the last reliable pose/grasp_z_cm", prompt)
+        self.assertIn("grasp_z_cm in the sensor summary is the authoritative descend-to height", prompt)
         self.assertIn("fingertip tips sit about 3.1 cm below commanded z_cm", prompt)
-        self.assertIn("grasp_z_cm: descend to about this z_cm before closing", prompt)
         self.assertIn("height_cm/2+3.1", prompt)
-        self.assertIn("descend and close as separate checked steps", prompt)
+        self.assertIn("never a separate descend target", prompt)
+        self.assertIn("descend and close as separate checked steps in separate responses", prompt)
+        self.assertIn("Never batch a descend to grasp_z_cm and a close in the same response", prompt)
         self.assertIn("do not close the gripper from a hover z_cm above grasp_z_cm", prompt)
+        self.assertNotIn("descend to about this z_cm", prompt)
+        self.assertNotIn("about height_cm, and at least", prompt)
         self.assertIn("retain its last reliable x_cm/y_cm and grasp_z_cm", prompt)
         self.assertIn("centre with the wrist image", prompt)
         self.assertIn("do not chase sliver x_cm/y_cm/height_cm", prompt)
@@ -698,12 +842,45 @@ class IntentHarnessTests(unittest.TestCase):
         self.assertEqual(by_id["body-5"]["grasp_z_cm"], 5.6)
         self.assertEqual(by_id["body-6"]["grasp_z_cm"], 8.0)
         self.assertEqual(by_id["body-7"]["grasp_z_cm"], 4.6)
+        # Legacy-constructed estimates (dataclass defaults) surface sane
+        # diagnostic defaults; bbox_px is never exposed to the model.
+        for item in by_id.values():
+            self.assertEqual(item["source_frame"], "primary")
+            self.assertEqual(item["visible_px"], 0)
+            self.assertEqual(item["depth_valid_fraction"], 1.0)
+            self.assertIsNone(item["median_surface_cm"])
+            self.assertNotIn("bbox_px", item)
         payload = json.loads(urlopen.call_args.args[0].data)
-        self.assertIn("grasp_z_cm: descend to about this z_cm before closing", payload["messages"][0]["content"])
+        self.assertIn("grasp_z_cm in the sensor summary is the authoritative descend-to height", payload["messages"][0]["content"])
+        self.assertIn("Never batch a descend to grasp_z_cm and a close in the same response", payload["messages"][0]["content"])
         sent_summary = json.loads(payload["messages"][1]["content"][0]["text"])
         sent_by_id = {item["id"]: item for item in sent_summary["objects_from_rgbd_segmentation"]}
         self.assertEqual(sent_by_id["body-5"]["grasp_z_cm"], 5.6)
         self.assertEqual(payload["response_format"], {"type": "json_object"})
+
+    @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
+    @patch.object(intent.urllib.request, "urlopen")
+    def test_summary_exposes_diagnostics_and_tolerates_legacy_fakes(self, urlopen):
+        urlopen.return_value = response({"kind": "gripper", "state": "open"})
+        diagnostic = ObjectEstimate(
+            "body-5", "blue", 35, 16, 5, 5, .5, False, 5,
+            visible_px=7, source_frame="wrist", bbox_px=(0, 0, 1, 9),
+            depth_valid_fraction=0.666, median_surface_height_cm=2.84)
+        legacy_fake = SimpleNamespace(
+            object_id="body-6", color="red", x_cm=42, y_cm=42, height_cm=8,
+            width_cm=5, confidence=.9, depth_valid=True, segmentation_id=6)
+        events = []
+        intent.choose_action("pick", observation((diagnostic, legacy_fake)), on_request=events.append)
+        by_id = {item["id"]: item for item in events[0]["sensor_summary"]["objects_from_rgbd_segmentation"]}
+        self.assertEqual(by_id["body-5"]["source_frame"], "wrist")
+        self.assertEqual(by_id["body-5"]["visible_px"], 7)
+        self.assertEqual(by_id["body-5"]["depth_valid_fraction"], 0.67)
+        self.assertEqual(by_id["body-5"]["median_surface_cm"], 2.8)
+        self.assertNotIn("bbox_px", by_id["body-5"])
+        self.assertEqual(by_id["body-6"]["source_frame"], "primary")
+        self.assertEqual(by_id["body-6"]["visible_px"], 0)
+        self.assertEqual(by_id["body-6"]["depth_valid_fraction"], 1.0)
+        self.assertIsNone(by_id["body-6"]["median_surface_cm"])
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent.urllib.request, "urlopen")

@@ -11,7 +11,7 @@ from roboarm.constants import (
     WORKSPACE_ORIGIN_M,
     WORKSPACE_WIDTH_CM,
 )
-from roboarm.perception import BACKGROUND_SEGMENTATION_ID, perceive
+from roboarm.perception import BACKGROUND_SEGMENTATION_ID, _estimates_from_frame, perceive
 from roboarm.sim import TableSim
 from roboarm.types import Action, CameraFrame, CameraInfo, ObjectEstimate
 
@@ -216,6 +216,78 @@ class SyntheticPerceptionTests(unittest.TestCase):
         self.assertEqual(estimate.visible_px, 64)
         self.assertEqual(estimate.bbox_px, (0, 0, 7, 7))
 
+    def test_height_is_visible_top_not_median_two_plane(self):
+        # Identity camera: depth 0.5 -> z 96.98 cm, depth 0.6 -> z 97.65 cm
+        # (probed). 70px lo + 30px hi: median is lo, max-z top is hi.
+        frame = _frame(((5, slice(0, 10), slice(0, 10), _BLUE),))
+        frame.depth_m[7:10, 0:10] = 0.6
+        estimate = self._body5(frame)
+        self.assertAlmostEqual(estimate.height_cm, 97.65, delta=0.2)
+        self.assertAlmostEqual(estimate.median_surface_height_cm, 96.98, delta=0.2)
+        self.assertGreater(estimate.height_cm, estimate.median_surface_height_cm)
+        # World-span width: cols/rows 0-9 of a 40px identity frame span 45 cm
+        # (old bbox-at-median-depth width would be ~14-17 cm).
+        self.assertAlmostEqual(estimate.width_cm, 45.0, delta=0.35)
+
+    def test_thin_top_still_gives_max_z_height(self):
+        # 98px lo + 2px hi: a p95 estimator would return lo; max-z returns hi.
+        frame = _frame(((5, slice(0, 10), slice(0, 10), _BLUE),))
+        frame.depth_m[9, 0:2] = 0.6
+        estimate = self._body5(frame)
+        self.assertAlmostEqual(estimate.height_cm, 97.65, delta=0.2)
+        self.assertAlmostEqual(estimate.median_surface_height_cm, 96.98, delta=0.2)
+
+    def test_sub5_valid_pixels_emitted_flagged_not_dropped(self):
+        frame = _frame(((5, slice(0, 10), slice(0, 10), _BLUE),))
+        frame.depth_m[0:10, 0:10] = 2.0
+        frame.depth_m[0:2, 0:2] = 0.5
+        estimate = self._body5(frame)
+        self.assertEqual(estimate.visible_px, 4)
+        self.assertAlmostEqual(estimate.depth_valid_fraction, 0.04)
+        self.assertFalse(estimate.depth_valid)
+        # min(1,4/100) * 0.04 * min(1, aspect 1.0/0.5) = 0.0016.
+        self.assertAlmostEqual(estimate.confidence, 0.0016, places=6)
+
+    def test_zero_valid_pixels_emitted_with_placeholders(self):
+        frame = _frame(((5, slice(0, 10), slice(0, 10), _BLUE),))
+        frame.depth_m[0:10, 0:10] = 2.0
+        estimate = self._body5(frame)
+        self.assertEqual(estimate.visible_px, 0)
+        self.assertFalse(estimate.depth_valid)
+        self.assertAlmostEqual(estimate.depth_valid_fraction, 0.0)
+        self.assertAlmostEqual(estimate.confidence, 0.0)
+        self.assertEqual((estimate.x_cm, estimate.y_cm, estimate.height_cm, estimate.width_cm),
+                         (0.0, 0.0, 0.0, 0.0))
+        self.assertIsNone(estimate.bbox_px)
+        self.assertIsNone(estimate.median_surface_height_cm)
+
+    def test_depth_valid_requires_five_valid_pixels_even_at_high_dvf(self):
+        # 6 segmented, 4 valid (dvf 0.67): emitted, but depth_valid False.
+        frame = _frame(((5, slice(0, 2), slice(0, 3), _BLUE),))
+        frame.depth_m[1, 1:3] = 2.0
+        estimate = self._body5(frame)
+        self.assertEqual(estimate.visible_px, 4)
+        self.assertAlmostEqual(estimate.depth_valid_fraction, 4 / 6)
+        self.assertFalse(estimate.depth_valid)
+
+    def test_segmented_speck_below_five_pixels_is_absent(self):
+        frame = _frame(((5, slice(0, 2), slice(0, 2), _BLUE),))
+        self.assertEqual([o for o in perceive(frame).objects if o.segmentation_id == 5], [])
+        # Colour gate still applies to >=5px non-object materials.
+        grey = _frame(((5, slice(0, 10), slice(0, 10), _GREY),))
+        self.assertEqual([o for o in perceive(grey).objects if o.segmentation_id == 5], [])
+
+    def test_single_valid_pixel_width_is_zero_and_legacy_median_defaults_none(self):
+        frame = _frame(((5, slice(0, 10), slice(0, 10), _BLUE),))
+        frame.depth_m[0:10, 0:10] = 2.0
+        frame.depth_m[0, 0] = 0.5
+        estimate = self._body5(frame)
+        self.assertEqual(estimate.visible_px, 1)
+        self.assertEqual(estimate.width_cm, 0.0)
+        self.assertEqual(estimate.bbox_px, (0, 0, 0, 0))
+        legacy = ObjectEstimate("body-5", "blue", 1, 2, 3, 4, 0.5, True, 5)
+        self.assertIsNone(legacy.median_surface_height_cm)
+
 
 class CloseApproachFusionTests(unittest.TestCase):
     def setUp(self):
@@ -286,6 +358,50 @@ class CloseApproachFusionTests(unittest.TestCase):
         self.assertAlmostEqual(estimate.x_cm, red.spawn_x_cm, delta=1.0)
         self.assertAlmostEqual(estimate.y_cm, red.spawn_y_cm, delta=1.0)
         self.assertAlmostEqual(estimate.height_cm, red.height_cm, delta=1.0)
+
+    def test_initial_primary_and_wrist_top_height_and_world_span_width(self):
+        # Probed on this build: primary blue/red max=median=true top,
+        # world-span 4.92/4.95 (old bbox widths 5.22/6.09); wrist blue
+        # max=median=5.0, world-span 5.00 (old bbox width 7.46).
+        frame = self.sim.capture()
+        blue, red = self.sim.objects
+        primary = _estimates_from_frame(frame, "primary")
+        wrist = _estimates_from_frame(frame.auxiliary_frames[0], "wrist")
+        for obj in (blue, red):
+            with self.subTest(source="primary", color=obj.color):
+                estimate = primary[obj.body_id]
+                self.assertAlmostEqual(estimate.height_cm, obj.height_cm, delta=0.25)
+                self.assertAlmostEqual(estimate.median_surface_height_cm, estimate.height_cm, delta=0.25)
+                self.assertAlmostEqual(estimate.width_cm, 5.0, delta=0.35)
+        with self.subTest(source="wrist", color="blue"):
+            estimate = wrist[blue.body_id]
+            self.assertAlmostEqual(estimate.height_cm, blue.height_cm, delta=0.25)
+            self.assertAlmostEqual(estimate.median_surface_height_cm, estimate.height_cm, delta=0.25)
+            self.assertAlmostEqual(estimate.width_cm, 5.0, delta=0.35)
+
+    def test_initial_wrist_red_side_view_height_is_lower_bound(self):
+        # Wrist FOV cuts the tall red cube: no visible point reaches its top.
+        # Probed max 5.01, median 2.74 (true top 8); the gap is the signal.
+        frame = self.sim.capture()
+        _blue, red = self.sim.objects
+        estimate = _estimates_from_frame(frame.auxiliary_frames[0], "wrist")[red.body_id]
+        self.assertAlmostEqual(estimate.height_cm, 5.0, delta=0.5)
+        self.assertAlmostEqual(estimate.median_surface_height_cm, 2.7, delta=0.5)
+        self.assertGreater(estimate.height_cm - estimate.median_surface_height_cm, 1.5)
+        self.assertAlmostEqual(estimate.width_cm, 5.0, delta=0.35)
+
+    def test_primary_sliver_at_blue_close_pose_has_top_height(self):
+        # Probed primary sliver (7px): median 2.84 but max-z 5.00 = true top,
+        # while the fused estimate still comes from the wrist.
+        blue, _red = self.sim.objects
+        self._move(35, 16, 15)
+        self._move(35, 16, 5)
+        frame = self.sim.capture()
+        primary_blue = _estimates_from_frame(frame, "primary")[blue.body_id]
+        self.assertAlmostEqual(primary_blue.height_cm, 5.0, delta=0.35)
+        self.assertLess(primary_blue.median_surface_height_cm, 3.5)
+        fused = self._object(perceive(frame), blue.body_id)
+        self.assertEqual(fused.source_frame, "wrist")
 
 
 class RenderedColourCalibrationTests(unittest.TestCase):
