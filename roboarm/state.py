@@ -40,20 +40,21 @@ class SimState:
 
     ``backend`` names the simulator backend (``"pybullet"`` or
     ``"coppeliasim"``) and ``physics_engine`` the engine behind it
-    (``"Bullet"``, ``"MuJoCo"``, ...). ``step_count`` is the number of physics
-    steps taken since the simulator was built, excluding the steps of the
-    initial arm reset; ``sim_time_s`` is ``step_count * time_step`` because
-    PyBullet keeps no simulated clock of its own. ``joint_positions_rad`` holds
-    the seven arm joints in radians in ``sim.arm_joints`` order and
-    ``finger_positions`` the finger joints in metres in ``sim.gripper_joints``
-    order. ``ee_position_m`` and ``ee_quaternion_xyzw`` are the world-frame
-    pose of ``sim.ee_link``. ``objects`` lists every scene object in
-    ``sim.objects`` order and ``held_id`` is the ``body_id`` of the held object
-    or ``None``.
+    (``"Bullet"``, ``"MuJoCo"``, ...), or ``None`` when the backend cannot
+    name one. ``step_count`` is the number of physics steps taken since the
+    simulator was built, excluding the steps of the initial arm reset;
+    ``sim_time_s`` is the backend's simulated time in seconds (the PyBullet
+    backend derives it as ``step_count * time_step_s`` because PyBullet keeps
+    no clock of its own). ``joint_positions_rad`` holds the seven arm joints
+    in radians in ``sim.arm_joints`` order and ``finger_positions`` the finger
+    joints in metres in ``sim.gripper_joints`` order. ``ee_position_m`` and
+    ``ee_quaternion_xyzw`` are the world-frame pose of ``sim.ee_link``.
+    ``objects`` lists every scene object in ``sim.objects`` order and
+    ``held_id`` is the ``body_id`` of the held object or ``None``.
     """
 
     backend: str
-    physics_engine: str
+    physics_engine: str | None
     sim_time_s: float
     step_count: int
     joint_positions_rad: tuple[float, ...]

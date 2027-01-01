@@ -54,7 +54,9 @@ class TableSim:
     move_orientation_tolerance_deg = 10.0
     backend = "pybullet"        # SimState.backend label for this simulator backend
     physics_engine = "Bullet"   # SimState.physics_engine label
-    time_step_s = 1 / 240       # seconds per physics step (the rate __init__ gives Bullet)
+    time_step_s = 1 / 240       # seconds per physics step; the single source handed to
+                                # Bullet in __init__ and used by read_state for sim_time_s
+    step_count = 0              # physics steps taken through _step (reset to 0 by __init__)
 
     def __init__(self, objects=None, *, gui: bool = False):
         try:
@@ -66,8 +68,8 @@ class TableSim:
         self.client = p.connect(p.GUI if gui else p.DIRECT)
         p.setAdditionalSearchPath(pybullet_data.getDataPath(), physicsClientId=self.client)
         p.setGravity(0, 0, -9.81, physicsClientId=self.client)
-        p.setTimeStep(1 / 240, physicsClientId=self.client)
-        p.setPhysicsEngineParameter(fixedTimeStep=1 / 240, numSolverIterations=100, physicsClientId=self.client)
+        p.setTimeStep(self.time_step_s, physicsClientId=self.client)
+        p.setPhysicsEngineParameter(fixedTimeStep=self.time_step_s, numSolverIterations=100, physicsClientId=self.client)
         p.loadURDF("plane.urdf", physicsClientId=self.client)
         table_collision = p.createCollisionShape(p.GEOM_BOX, halfExtents=(0.30, 0.30, 0.025), physicsClientId=self.client)
         table_visual = p.createVisualShape(p.GEOM_BOX, halfExtents=(0.30, 0.30, 0.025), rgbaColor=(0.72, 0.70, 0.64, 1), physicsClientId=self.client)
@@ -103,11 +105,11 @@ class TableSim:
             table_z_m=self.table_z,
             workspace_origin_m=WORKSPACE_ORIGIN_M,
         )
-        # Physics-step clock. Initialised after _reset_arm() so a freshly built
-        # sim reports 0: the reset's 60 steps go straight to p.stepSimulation,
-        # never through _step, and are deliberately excluded from the count.
+        # Physics-step clock. Reset steps bypass _step (they call p.stepSimulation
+        # directly), so a fresh sim reports 0; the explicit reset keeps it so even
+        # if _reset_arm is ever routed through _step. The class-level default
+        # makes _step safe to call before this point.
         self.step_count = 0
-        self._time_step = self.time_step_s
 
     @classmethod
     def from_scenario(cls, scenario, *, gui: bool = False):
@@ -306,9 +308,11 @@ class TableSim:
     def read_state(self) -> SimState:
         """Backend-neutral snapshot of the simulator state (see roboarm.state).
 
-        Every value is JSON-plain: floats, ints, strs, bools and tuples of
-        them. PyBullet keeps no simulated clock, so ``sim_time_s`` is derived
-        as ``step_count * time_step``. Poses and velocities are world-frame.
+        Simulator ground truth for diagnostics and GUI display only; it is never
+        model-visible (label it ``not_model_visible`` when logged). Every value
+        is JSON-plain: floats, ints, strs, bools, ``None`` and tuples of them.
+        PyBullet keeps no simulated clock, so ``sim_time_s`` is derived as
+        ``step_count * time_step_s``. Poses and velocities are world-frame.
         """
         p = self.p
         link_state = p.getLinkState(self.robot, self.ee_link, computeForwardKinematics=True,
@@ -325,7 +329,7 @@ class TableSim:
         return SimState(
             backend=self.backend,
             physics_engine=self.physics_engine,
-            sim_time_s=self.step_count * self._time_step,
+            sim_time_s=self.step_count * self.time_step_s,
             step_count=self.step_count,
             joint_positions_rad=tuple(
                 float(p.getJointState(self.robot, j, physicsClientId=self.client)[0])
@@ -340,13 +344,31 @@ class TableSim:
         )
 
     def get_body_pose(self, body_id: int) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
-        """World-frame ``(position_m, quaternion_xyzw)`` of a rigid body as plain floats."""
-        position, quaternion = self.p.getBasePositionAndOrientation(body_id, physicsClientId=self.client)
+        """World-frame ``(position_m, quaternion_xyzw)`` of a rigid body as plain floats.
+
+        Raises ``ValueError`` naming the id when the backend knows no such body,
+        so callers need not handle a backend-specific exception type.
+        """
+        try:
+            position, quaternion = self.p.getBasePositionAndOrientation(body_id, physicsClientId=self.client)
+        except self.p.error as exc:
+            if not self.p.isConnected(self.client):
+                raise  # a different failure (simulator closed): keep the backend's own error
+            raise ValueError(f"unknown body_id {body_id!r}") from exc
         return tuple(float(v) for v in position), tuple(float(v) for v in quaternion)
 
     def get_body_velocity(self, body_id: int) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-        """World-frame ``(linear_m_s, angular_rad_s)`` of a rigid body as plain floats."""
-        linear, angular = self.p.getBaseVelocity(body_id, physicsClientId=self.client)
+        """World-frame ``(linear_m_s, angular_rad_s)`` of a rigid body as plain floats.
+
+        Raises ``ValueError`` naming the id when the backend knows no such body
+        (same contract as :meth:`get_body_pose`).
+        """
+        try:
+            linear, angular = self.p.getBaseVelocity(body_id, physicsClientId=self.client)
+        except self.p.error as exc:
+            if not self.p.isConnected(self.client):
+                raise  # a different failure (simulator closed): keep the backend's own error
+            raise ValueError(f"unknown body_id {body_id!r}") from exc
         return tuple(float(v) for v in linear), tuple(float(v) for v in angular)
 
     @property

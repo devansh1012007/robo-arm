@@ -23,7 +23,7 @@ class SimStateTests(unittest.TestCase):
             for item in value:
                 self._assert_json_plain(item)
         elif value is not None:
-            self.assertIn(type(value), (bool, int, float, str), type(value))
+            self.assertIn(type(value), (bool, int, float, str), msg=f"non-plain leaf {value!r}")
 
     def test_fresh_sim_reports_zero_steps_and_initial_state(self):
         state = self.sim.read_state()
@@ -101,6 +101,57 @@ class SimStateTests(unittest.TestCase):
                          [obj.object_id for obj in self.sim.objects])
         self.assertEqual([obj.body_id for obj in state.objects],
                          [obj.body_id for obj in self.sim.objects])
+
+    def test_engine_time_step_is_the_class_attribute(self):
+        """time_step_s is the single source: a backend that retunes it must not
+        leave sim_time_s derived from a value the engine never received."""
+        class HalfRateSim(TableSim):
+            time_step_s = 1 / 120
+
+        sim = HalfRateSim()
+        try:
+            engine_step = sim.p.getPhysicsEngineParameters(physicsClientId=sim.client)["fixedTimeStep"]
+            self.assertEqual(engine_step, HalfRateSim.time_step_s)
+        finally:
+            sim.close()
+
+    def test_rejected_action_does_not_advance_step_count(self):
+        before = self.sim.read_state().step_count
+        rejected = [
+            Action("move", 200, 16, 15),      # outside the workspace
+            Action("move", 35, 16, 1),        # fingertip clearance guard
+            Action("gripper", state="half"),  # malformed action
+        ]
+        for action in rejected:
+            result = self.sim.execute(action)
+            self.assertFalse(result.accepted, result.detail)
+        self.assertEqual(self.sim.read_state().step_count, before)
+
+    def test_failed_grasp_advances_clock_without_holding(self):
+        result = self.sim.execute(Action("move", 35, 16, 15))
+        self.assertTrue(result.accepted, result.detail)
+        before = self.sim.read_state().step_count
+        result = self.sim.execute(Action("gripper", state="closed"))  # closes in mid-air
+        self.assertFalse(result.accepted, result.detail)
+        state = self.sim.read_state()
+        self.assertEqual(state.step_count - before, 120)
+        self.assertEqual(state.sim_time_s, state.step_count / 240)
+        self.assertIsNone(state.held_id)
+        self.assertFalse(any(obj.held for obj in state.objects))
+        self.assertFalse(self.sim.grasp_constraint_active)
+
+    def test_unknown_body_id_raises_value_error_naming_the_id(self):
+        for method in (self.sim.get_body_pose, self.sim.get_body_velocity):
+            with self.assertRaises(ValueError) as ctx:
+                method(999)
+            self.assertIn("999", str(ctx.exception))
+            self.assertIsInstance(ctx.exception.__cause__, self.sim.p.error)
+
+    def test_closed_simulator_keeps_the_backend_error(self):
+        self.sim.close()
+        for method in (self.sim.get_body_pose, self.sim.get_body_velocity):
+            with self.assertRaises(self.sim.p.error):
+                method(0)
 
 
 if __name__ == "__main__":
