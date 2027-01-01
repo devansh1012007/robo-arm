@@ -324,7 +324,8 @@ def _assert_build_stable(test, name, fixture, trace, report):
     every action; (c) the final oracle booleans, outcome and placement; and
     (d) the end-effector trajectory within ``DEFAULT_TOLERANCES``.  Object
     position and orientation deltas are printed per fixture, not gated here.
-    ``compare_traces`` itself stays strict -- it is what ``python -m
+    ``compare_traces`` itself stays strict for every gated snapshot (the
+    initial state is reported, not gated) -- it is what ``python -m
     roboarm.parity compare`` applies, and the right comparison whenever both
     traces come from one build.
     """
