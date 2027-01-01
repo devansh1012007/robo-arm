@@ -63,6 +63,7 @@ import numpy as np
 
 from . import evaluation
 from .backends import package_version, resolve_sim_backend, sim_factory_for, simulator_metadata
+from .constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from .evaluation import ActionEvent, TaskOutcome, evaluate_scenario
 from .scenarios import PlacementEvaluation, evaluate_placement, make_scenario, scenario_names
 from .settings import (
@@ -513,8 +514,14 @@ class Violation:
     ``object_missing``/``object_unexpected`` (object set), ``stage_accepted``,
     ``stage_held``, ``action_missing`` (stage), or ``final_<field>`` (an
     outcome boolean; ``reference``/``candidate`` are the two values).
+    ``state`` names the snapshot (``initial``, ``action <i>``, ``settled``,
+    or ``final``) and ``action_index`` the action for action-scoped kinds.
+    Positions in ``reference``/``candidate`` are workspace cm (Z above the
+    table); ``object_z`` carries the Z component and ``object_xy`` the
+    ``(X, Y)`` pair.
     """
     kind: str
+    state: str
     action_index: int | None
     object_id: str | None
     error: float | None
@@ -581,7 +588,13 @@ def _quaternion_angle_deg(a: Iterable[float], b: Iterable[float]) -> float:
     return math.degrees(2.0 * math.acos(min(1.0, dot / norm)))
 
 
-def _compare_state(label: str, action_index: int | None, reference: SimState, candidate: SimState,
+def _workspace_cm(position_m: Iterable[float]) -> tuple[float, float, float]:
+    """A world-frame position as workspace cm: ``(x, y, height above the table)``."""
+    x, y, z = position_m
+    return ((x - WORKSPACE_ORIGIN_M[0]) * 100, (y - WORKSPACE_ORIGIN_M[1]) * 100, (z - TABLE_Z_M) * 100)
+
+
+def _compare_state(state: str, action_index: int | None, reference: SimState, candidate: SimState,
                    tol: Tolerances) -> tuple[StateComparison, list[Violation]]:
     violations: list[Violation] = []
     errors: list[ObjectError] = []
@@ -590,51 +603,52 @@ def _compare_state(label: str, action_index: int | None, reference: SimState, ca
         cand = by_id.pop(ref.object_id, None)
         if cand is None:
             violations.append(Violation(
-                "object_missing", action_index, ref.object_id, None, None, ref.position_m, None,
-                f"{label}: object {ref.object_id!r} missing in candidate"))
+                "object_missing", state, action_index, ref.object_id, None, None, _workspace_cm(ref.position_m), None,
+                f"{state}: object {ref.object_id!r} missing in candidate"))
             continue
-        rx, ry, rz = (v * 100 for v in ref.position_m)
-        cx, cy, cz = (v * 100 for v in cand.position_m)
+        rx, ry, rz = _workspace_cm(ref.position_m)
+        cx, cy, cz = _workspace_cm(cand.position_m)
         xy = math.hypot(cx - rx, cy - ry)
         z = abs(cz - rz)
         angle = _quaternion_angle_deg(ref.quaternion_xyzw, cand.quaternion_xyzw)
         errors.append(ObjectError(ref.object_id, xy, z, angle))
         if xy > tol.object_xy_cm:
             violations.append(Violation(
-                "object_xy", action_index, ref.object_id, xy, tol.object_xy_cm, (rx, ry), (cx, cy),
-                f"{label} {ref.object_id}: XY error {xy:.3f} cm exceeds {tol.object_xy_cm} cm "
+                "object_xy", state, action_index, ref.object_id, xy, tol.object_xy_cm, (rx, ry), (cx, cy),
+                f"{state} {ref.object_id}: XY error {xy:.3f} cm exceeds {tol.object_xy_cm} cm "
                 f"(reference ({rx:.2f}, {ry:.2f}) cm, candidate ({cx:.2f}, {cy:.2f}) cm)"))
         if z > tol.object_z_cm:
             violations.append(Violation(
-                "object_z", action_index, ref.object_id, z, tol.object_z_cm, rz, cz,
-                f"{label} {ref.object_id}: Z error {z:.3f} cm exceeds {tol.object_z_cm} cm "
-                f"(reference {rz:.3f} cm, candidate {cz:.3f} cm)"))
+                "object_z", state, action_index, ref.object_id, z, tol.object_z_cm, rz, cz,
+                f"{state} {ref.object_id}: Z error {z:.3f} cm exceeds {tol.object_z_cm} cm "
+                f"(reference {rz:.3f} cm, candidate {cz:.3f} cm above the table)"))
         if angle > tol.object_angle_deg:
             violations.append(Violation(
-                "object_angle", action_index, ref.object_id, angle, tol.object_angle_deg, ref.quaternion_xyzw,
+                "object_angle", state, action_index, ref.object_id, angle, tol.object_angle_deg, ref.quaternion_xyzw,
                 cand.quaternion_xyzw,
-                f"{label} {ref.object_id}: orientation error {angle:.2f} deg exceeds {tol.object_angle_deg} deg"))
+                f"{state} {ref.object_id}: orientation error {angle:.2f} deg exceeds {tol.object_angle_deg} deg"))
     for object_id, obj in by_id.items():
         violations.append(Violation(
-            "object_unexpected", action_index, object_id, None, None, None, obj.position_m,
-            f"{label}: object {object_id!r} present only in candidate"))
+            "object_unexpected", state, action_index, object_id, None, None, None, _workspace_cm(obj.position_m),
+            f"{state}: object {object_id!r} present only in candidate"))
     ee = math.dist(reference.ee_position_m, candidate.ee_position_m) * 100
     ee_angle = _quaternion_angle_deg(reference.ee_quaternion_xyzw, candidate.ee_quaternion_xyzw)
     if ee > tol.ee_position_cm:
         violations.append(Violation(
-            "ee_position", action_index, None, ee, tol.ee_position_cm, reference.ee_position_m,
-            candidate.ee_position_m,
-            f"{label}: end-effector position error {ee:.3f} cm exceeds {tol.ee_position_cm} cm"))
+            "ee_position", state, action_index, None, ee, tol.ee_position_cm, _workspace_cm(reference.ee_position_m),
+            _workspace_cm(candidate.ee_position_m),
+            f"{state}: end-effector position error {ee:.3f} cm exceeds {tol.ee_position_cm} cm"))
     if ee_angle > tol.ee_orientation_deg:
         violations.append(Violation(
-            "ee_orientation", action_index, None, ee_angle, tol.ee_orientation_deg, reference.ee_quaternion_xyzw,
+            "ee_orientation", state, action_index, None, ee_angle, tol.ee_orientation_deg, reference.ee_quaternion_xyzw,
             candidate.ee_quaternion_xyzw,
-            f"{label}: end-effector orientation error {ee_angle:.2f} deg exceeds {tol.ee_orientation_deg} deg"))
+            f"{state}: end-effector orientation error {ee_angle:.2f} deg exceeds {tol.ee_orientation_deg} deg"))
     comparison = StateComparison(
-        label, action_index, tuple(errors),
+        state, action_index, tuple(errors),
         max((e.xy_cm for e in errors), default=0.0), max((e.z_cm for e in errors), default=0.0),
         max((e.angle_deg for e in errors), default=0.0), ee, ee_angle)
     return comparison, violations
+
 
 
 def compare_traces(reference: Trace, candidate: Trace, *, tolerances: Tolerances = DEFAULT_TOLERANCES) -> ParityReport:
@@ -661,18 +675,19 @@ def compare_traces(reference: Trace, candidate: Trace, *, tolerances: Tolerances
         if ref is None or cand is None:
             issued_in = "reference" if cand is None else "candidate"
             violations.append(Violation(
-                "action_missing", index, None, None, None, len(reference.actions), len(candidate.actions),
+                "action_missing", f"action {index}", index, None, None, None, len(reference.actions),
+                len(candidate.actions),
                 f"action {index}: issued in {issued_in} only (reference {len(reference.actions)} actions, "
                 f"candidate {len(candidate.actions)} actions)"))
             actions.append(ActionComparison(index, (ref or cand).action.kind, None, None, None, None, None))
             continue
         if ref.accepted != cand.accepted:
             violations.append(Violation(
-                "stage_accepted", index, None, None, None, ref.accepted, cand.accepted,
+                "stage_accepted", f"action {index}", index, None, None, None, ref.accepted, cand.accepted,
                 f"action {index}: reference accepted={ref.accepted}, candidate accepted={cand.accepted}"))
         if ref.held_object_id != cand.held_object_id:
             violations.append(Violation(
-                "stage_held", index, None, None, None, ref.held_object_id, cand.held_object_id,
+                "stage_held", f"action {index}", index, None, None, None, ref.held_object_id, cand.held_object_id,
                 f"action {index}: held object reference={ref.held_object_id!r}, "
                 f"candidate={cand.held_object_id!r}"))
         after, found = _compare_state(f"action {index}", index, ref.after, cand.after, tolerances)
@@ -690,7 +705,7 @@ def compare_traces(reference: Trace, candidate: Trace, *, tolerances: Tolerances
     for name in _OUTCOME_FIELDS:
         if not final.agrees(name):
             violations.append(Violation(
-                f"final_{name}", None, None, None, None, getattr(reference.outcome, name),
+                f"final_{name}", "final", None, None, None, None, getattr(reference.outcome, name),
                 getattr(candidate.outcome, name),
                 f"final {name}: reference={getattr(reference.outcome, name)}, "
                 f"candidate={getattr(candidate.outcome, name)}"))
