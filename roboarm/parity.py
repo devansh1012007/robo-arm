@@ -16,7 +16,11 @@ This module is that separation for the scripted baseline
    ``--variation-cm 2``, so every seed is a distinct seeded scene and the set
    keeps its honest failures (episodes the oracle rejects, with the rejected
    action and no placement).  ``tests/test_parity.py`` re-records them on
-   every run and fails with the exact deltas when the default backend drifts.
+   every run; because pybullet is not bit-reproducible across builds, that
+   test gates only the build-stable measures (the action list, the accepted
+   and held flags, the oracle booleans, and the end-effector trajectory) and
+   prints the object deltas, while :func:`compare_traces` itself compares
+   everything, strictly.
    ``variation_cm`` is part of every trace, and :func:`compare_traces` (so the
    ``compare`` and ``replay`` commands) refuses traces whose variation
    differs: a trace recorded at another variation is another scene.
