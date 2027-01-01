@@ -42,6 +42,7 @@ git diff --check origin/master...HEAD
 - **Coverage install/floor:** `coverage>=7,<8` is CI-only — deliberately absent from `requirements.txt`, so install it locally only to reproduce this gate. `--fail-under=85` snapshots ci.yml's floor as landed by G11/#44 (up from 80%, with `benchmarks.smoke` now under coverage via `--append`), not an independent policy: ratchet it up as coverage improves, never lower it silently (a drop means lost tests or new untested code), and change it only together with ci.yml. CI's `coverage-report.txt`/`coverage.xml` outputs are upload artifacts, not gates.
 - **Whitespace:** CI runs `git diff --check <base>...HEAD` over changed lines (PR base SHA or push-before SHA; skipped if no usable base). Bare `git diff --check` checks only unstaged working-tree changes, so use the branch form above.
 - **Not a gate:** `.venv/bin/python -m benchmarks.evaluation --repeats 5` is optional repeated deterministic evaluation for evaluation changes; it is not a CI step.
+- **Parity fixtures:** `tests/fixtures/parity/*.json` freeze the PyBullet scripted baseline and `tests/test_parity.py` compares them on every run; regenerate them with `python -m roboarm.parity record` (or `catalog --seeds 0,1,2 --out-dir tests/fixtures/parity` for the whole set) only when the default backend's behaviour intentionally changes, and quote the diff in the PR.
 
 ## Commits and Pull Requests
 
