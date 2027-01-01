@@ -1,0 +1,1377 @@
+"""CoppeliaSim backend with the ``TableSim`` surface (ZMQ remote API, simulation only).
+
+Target: CoppeliaSim Edu 4.10.0 rev0 driven through ``coppeliasim-zmqremoteapi-client``
+2.0.4.  Nothing here controls real hardware.  Units are metres, radians and seconds
+in a right-handed Z-up world frame; quaternions are ``[x, y, z, w]``, which is both
+CoppeliaSim's native order (``sim.getObjectQuaternion``) and PyBullet's, so no
+conversion happens anywhere.
+
+* :class:`CoppeliaTableSim` mirrors :class:`roboarm.sim.TableSim`: the same workspace
+  geometry and class attributes, the same ``execute`` semantics and detail strings,
+  the ``objects``/``held``/``_grasp_constraint``/``p`` surface the placement oracle
+  reads, and the RGB + metric-depth + segmentation frame contract.  Segmentation is
+  a coded-handle pass (``segmentation_scheme="coded_handle"``) whose ids are the
+  CoppeliaSim object handles, so ``body_id``s, ``body-N`` ids and mask values agree.
+* Every remote call lives in :class:`_CoppeliaSession`; everything else is pure Python
+  and is unit-tested against a fake client (``tests/test_coppelia_sim.py``).
+* The remote client package is imported lazily inside :meth:`_CoppeliaSession.connect`,
+  so ``import roboarm.coppelia_sim`` succeeds without it (CI installs neither the
+  package nor the application).  The PyBullet backend remains the default.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import functools
+import math
+import os
+import socket
+import time
+
+import numpy as np
+
+from .constants import (
+    COLORS,
+    TABLE_Z_M,
+    WORKSPACE_HEIGHT_CM,
+    WORKSPACE_MAX_Z_CM,
+    WORKSPACE_ORIGIN_M,
+    WORKSPACE_WIDTH_CM,
+)
+from .sim import SimObject, _move_accepted, _orientation_error_deg
+from .state import ObjectState, SimState
+from .types import Action, ActionResult, CameraFrame, CameraInfo
+
+DEFAULT_HOST = "localhost"
+DEFAULT_PORT = 23000
+PORT_CHECK_TIMEOUT_S = 2.0          # TCP probe; the 2.0.4 REQ socket would otherwise block forever
+RECEIVE_TIMEOUT_MS = 30_000         # ms; client.socket.RCVTIMEO for clients the backend creates
+STOP_TIMEOUT_S = 10.0               # wait for sim.simulation_stopped after stopSimulation()
+CLIENT_PACKAGE = "coppeliasim_zmqremoteapi_client"
+INSTALL_HINT = ("Install requirements-coppelia.txt (coppeliasim-zmqremoteapi-client==2.0.4) "
+                "and start CoppeliaSim Edu 4.10.0 rev0 with its ZMQ remote API to use the CoppeliaSim backend")
+
+ENGINES = {"mujoco": 4, "bullet": 0}     # lower-case canonical names (docs/ADR 0001)     # verified raw values of sim.intparam_dynamic_engine (4.10.0 rev0)
+TIME_STEP_S = 1 / 240
+HOME_JOINTS = (0.0, -0.5, 0.0, -2.3, 0.0, 1.8, 0.8)   # TableSim._reset_arm initial pose
+ARM_MAX_FORCE_N = 120.0
+FINGER_MAX_FORCE_N = 40.0
+GRIPPER_OPEN_M = 0.04
+GRIPPER_CLOSED_M = 0.0
+RESET_SETTLE_S = 0.25       # TableSim._reset_arm steps 60 x 1/240 s
+MOVE_BLOCK_S = 0.75         # TableSim move settle block: 180 steps
+GRIPPER_SETTLE_S = 0.5      # TableSim gripper settle: 120 steps
+IK_METHOD = "method_damped_least_squares"
+IK_DAMPING = 0.1
+IK_MAX_ITERATIONS = 200
+
+PANDA_MODEL_ENV = "ROBOARM_COPPELIA_PANDA_MODEL"
+PANDA_MODEL_RELATIVE_PATH = os.path.join("models", "robots", "non-mobile", "FrankaEmikaPanda.ttm")
+ROBOT_BASE_M = (0.0, -0.40, TABLE_Z_M)   # TableSim mounts the arm at the near table edge
+
+TABLE_SIZES_M = (0.60, 0.60, 0.05)      # full extents; top face at 0.625 m = TABLE_Z_M
+TABLE_CENTRE_M = (0.45, 0.0, 0.600)
+TABLE_COLOR_RGB = (0.72, 0.70, 0.64)
+OBJECT_SIDE_M = 0.05
+OBJECT_MASS_KG = 0.08
+
+# Gripper built in code on the native Panda's flange force sensor.  The hand frame
+# equals the flange frame; hand +z is the approach axis (world -Z at a move target).
+HAND_SIZES_M = (0.06, 0.08, 0.09)       # spans hand z 0..0.09
+HAND_MASS_KG = 0.7
+HAND_COLOR_RGB = (0.35, 0.35, 0.38)
+EE_IN_HAND_M = (0.0, 0.0, 0.105)        # EE dummy: PyBullet's panda_grasptarget offset
+FINGER_JOINT_SIZES_M = (0.1, 0.02)      # createJoint visual sizes [length, diameter]
+FINGER_TRAVEL_M = 0.04                  # prismatic interval [0, 0.04]: 0 closed, 0.04 open
+PAD_SIZES_M = (0.02, 0.01, 0.054)       # full extents in the hand frame
+PAD_MASS_KG = 0.02
+PAD_OFFSET_Y_M = 0.005                  # pad centre off the hand centre line when closed
+PAD_TIP_BELOW_EE_M = 0.011              # fingertip sits 1.1 cm past the EE plane, as TableSim's guard sees it
+PAD_COLOR_RGB = (0.9, 0.9, 0.2)
+PAD_CENTRE_IN_HAND_M = EE_IN_HAND_M[2] + PAD_TIP_BELOW_EE_M - PAD_SIZES_M[2] / 2   # 0.089
+GRASP_SENSOR_IN_HAND_M = (0.0, 0.0, 0.05)
+
+FRAME_WIDTH = 320
+FRAME_HEIGHT = 240
+WORKSPACE_CAMERA = {"eye": (0.45, 0.0, 1.45), "target": (0.45, 0.0, TABLE_Z_M), "up": (0.0, 1.0, 0.0),
+                    "fov_deg": 60.0, "near_m": 0.05, "far_m": 2.0}
+WRIST_CAMERA = {"fov_deg": 75.0, "near_m": 0.015, "far_m": 0.8,
+                "eye_local_m": (0.05, 0.0, -0.105), "target_local_m": (0.05, 0.0, 0.095),
+                "up_local": (1.0, 0.0, 0.0)}      # EE-frame mount, identical to TableSim.capture
+CODED_RENDER_MODE = 2                  # legacy OpenGL colour-coded handles (verified headless; the
+                                        # sim.rendermode_* constants are not exported by the 2.0.4 client)
+WRIST_SENSOR_QUATERNION = (0.0, 0.0, -math.sqrt(0.5), math.sqrt(0.5))   # sensor +z = hand +z, +y = hand +x
+BACKGROUND_SEGMENTATION_ID = (1 << 24) - 1
+
+
+# ----------------------------------------------------------------------------------------
+# Pure helpers: quaternions ([x, y, z, w]), transforms, camera matrices, gripper geometry
+# ----------------------------------------------------------------------------------------
+
+def quat_to_matrix(q) -> np.ndarray:
+    """Rotation matrix of a unit quaternion ``[x, y, z, w]`` (columns = rotated axes)."""
+    x, y, z, w = (float(v) for v in q)
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def matrix_to_quat(R) -> tuple[float, float, float, float]:
+    """Unit quaternion ``[x, y, z, w]`` of a proper rotation matrix (Shepperd's method)."""
+    R = np.asarray(R, dtype=float)
+    t = float(np.trace(R))
+    if t > 0:
+        s = math.sqrt(t + 1.0) * 2
+        w, x, y, z = 0.25 * s, (R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s
+    else:
+        i = int(np.argmax(np.diag(R)))
+        if i == 0:
+            s = math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2
+            w, x, y, z = (R[2, 1] - R[1, 2]) / s, 0.25 * s, (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s
+        elif i == 1:
+            s = math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2
+            w, x, y, z = (R[0, 2] - R[2, 0]) / s, (R[0, 1] + R[1, 0]) / s, 0.25 * s, (R[1, 2] + R[2, 1]) / s
+        else:
+            s = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2
+            w, x, y, z = (R[1, 0] - R[0, 1]) / s, (R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s
+    return (float(x), float(y), float(z), float(w))
+
+
+def quaternion_multiply(a, b) -> tuple[float, float, float, float]:
+    """Hamilton product ``a * b`` of ``[x, y, z, w]`` quaternions."""
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz)
+
+
+def quaternion_conjugate(q) -> tuple[float, float, float, float]:
+    x, y, z, w = q
+    return (-x, -y, -z, w)
+
+
+def rotate_vector(q, v) -> tuple[float, float, float]:
+    """Rotate vector ``v`` by unit quaternion ``q`` (both in PyBullet/CoppeliaSim xyzw order)."""
+    r = quat_to_matrix(q) @ np.asarray(v, dtype=float)
+    return (float(r[0]), float(r[1]), float(r[2]))
+
+
+def invert_transform(pos, orn) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+    """Inverse of a rigid transform, with ``p.getBasePositionAndOrientation`` shapes."""
+    inv_orn = quaternion_conjugate(tuple(float(v) for v in orn))
+    return rotate_vector(inv_orn, tuple(-float(v) for v in pos)), inv_orn
+
+
+def multiply_transforms(pos_a, orn_a, pos_b, orn_b):
+    """Compose two rigid transforms (``a`` then ``b``), PyBullet's ``multiplyTransforms``."""
+    pos_a, orn_a = tuple(float(v) for v in pos_a), tuple(float(v) for v in orn_a)
+    pos_b, orn_b = tuple(float(v) for v in pos_b), tuple(float(v) for v in orn_b)
+    rotated = rotate_vector(orn_a, pos_b)
+    return ((pos_a[0] + rotated[0], pos_a[1] + rotated[1], pos_a[2] + rotated[2]),
+            quaternion_multiply(orn_a, orn_b))
+
+
+def euler_from_quaternion(q) -> tuple[float, float, float]:
+    """(roll, pitch, yaw) of an xyzw quaternion in PyBullet's ``getEulerFromQuaternion`` convention
+    (``R = Rz(yaw) * Ry(pitch) * Rx(roll)``)."""
+    x, y, z, w = (float(v) for v in q)
+    roll = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+    pitch = math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x))))
+    yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    return (roll, pitch, yaw)
+
+
+def look_at(eye, target, up) -> tuple[float, ...]:
+    """OpenGL view matrix (16 floats, column-major, like ``p.computeViewMatrix``)."""
+    eye, target, up = (np.asarray(v, dtype=float) for v in (eye, target, up))
+    f = target - eye
+    f /= np.linalg.norm(f)
+    s = np.cross(f, up)
+    s /= np.linalg.norm(s)
+    u = np.cross(s, f)
+    m = np.eye(4)
+    m[0, :3], m[1, :3], m[2, :3] = s, u, -f
+    m[0, 3], m[1, 3], m[2, 3] = -s @ eye, -u @ eye, f @ eye
+    return tuple(float(v) for v in m.flatten(order="F"))
+
+
+def perspective(fov_deg: float, aspect: float, near: float, far: float) -> tuple[float, ...]:
+    """OpenGL perspective projection (16 floats, column-major) from a VERTICAL field of view,
+    matching ``p.computeProjectionMatrixFOV``."""
+    t = 1.0 / math.tan(math.radians(fov_deg) / 2)
+    m = np.zeros((4, 4))
+    m[0, 0], m[1, 1] = t / aspect, t
+    m[2, 2], m[2, 3], m[3, 2] = (far + near) / (near - far), 2 * far * near / (near - far), -1.0
+    return tuple(float(v) for v in m.flatten(order="F"))
+
+
+def sensor_angle_rad(fov_deg: float, width: int, height: int) -> float:
+    """``createVisionSensor`` perspective angle for a PyBullet-style VERTICAL field of view.
+
+    CoppeliaSim's perspective angle is the opening angle of the LARGER image axis (verified
+    on 4.10.0: a 320x240 sensor with angle a has vertical fov ``2*atan(tan(a/2)*240/320)``),
+    so a vertical fov ``F`` needs ``2*atan(tan(F/2) * width/height)`` on a landscape sensor.
+    """
+    aspect = max(width, height) / min(width, height)
+    return 2 * math.atan(math.tan(math.radians(fov_deg) / 2) * aspect)
+
+
+def sensor_pose(eye, target, up) -> tuple[float, ...]:
+    """CoppeliaSim vision-sensor pose ``[x, y, z, qx, qy, qz, qw]`` looking from ``eye`` at ``target``.
+
+    A vision sensor looks along its local +z with image up along local +y and image right
+    along local -x (verified convention), so the axes are ``z = view direction``,
+    ``y = up`` and ``x = y x z``.
+    """
+    eye, target, up = (np.asarray(v, dtype=float) for v in (eye, target, up))
+    z = target - eye
+    z /= np.linalg.norm(z)
+    y = up - (up @ z) * z
+    y /= np.linalg.norm(y)
+    x = np.cross(y, z)
+    q = matrix_to_quat(np.stack([x, y, z], axis=1))
+    return (float(eye[0]), float(eye[1]), float(eye[2])) + q
+
+
+def workspace_target_m(x_cm: float, y_cm: float, z_cm: float, table_z: float = TABLE_Z_M):
+    """World move target of workspace centimetres; identical to ``TableSim.execute``.
+
+    ``z_cm`` is the object-bottom clearance; the EE frame sits 2 cm lower.
+    """
+    return (WORKSPACE_ORIGIN_M[0] + x_cm / 100, WORKSPACE_ORIGIN_M[1] + y_cm / 100,
+            table_z + z_cm / 100 - 0.02)
+
+
+def target_orientation_quaternion(closing_axis_in_ee) -> tuple[float, float, float, float]:
+    """Commanded EE orientation ``[x, y, z, w]``: approach axis (EE +z) -> world -Z and the
+    finger-closing axis -> world +Y (the Phase-0 spike's construction)."""
+    z_t = np.array([0.0, 0.0, -1.0])
+    y_t = np.array([0.0, 1.0, 0.0])
+    R_t = np.stack([np.cross(y_t, z_t), y_t, z_t], axis=1)
+    c = np.asarray(closing_axis_in_ee, dtype=float)
+    c /= np.linalg.norm(c)
+    if abs(float(c @ y_t)) < 0.9:
+        # Closing axis is not EE y: rotate about the approach axis so that it maps to +Y.
+        angle = math.atan2(c[1], c[0]) - math.pi / 2
+        cos_a, sin_a = math.cos(-angle), math.sin(-angle)
+        R_t = R_t @ np.array([[cos_a, -sin_a, 0], [sin_a, cos_a, 0], [0, 0, 1]])
+    return matrix_to_quat(R_t)
+
+
+def pad_corners_in_ee(finger_positions) -> list[tuple[float, float, float]]:
+    """The two pads' eight corner points each, expressed in the EE frame, for finger joint
+    positions (metres along the hand +/-y axes; 0 closed, 0.04 open).
+
+    Pads are ``PAD_SIZES_M`` boxes centred at hand ``(0, side * (PAD_OFFSET_Y_M + q), z)``,
+    so they span EE-local z ``[-0.043, +0.011]``: the fingertip is 1.1 cm past the EE plane.
+    """
+    hx, hy, hz = (size / 2 for size in PAD_SIZES_M)
+    z_centre = PAD_CENTRE_IN_HAND_M - EE_IN_HAND_M[2]
+    corners = []
+    for side, q in zip((+1, -1), finger_positions):
+        y_centre = side * (PAD_OFFSET_Y_M + float(q))
+        for dx in (-hx, hx):
+            for dy in (-hy, hy):
+                for dz in (-hz, hz):
+                    corners.append((dx, y_centre + dy, z_centre + dz))
+    return corners
+
+
+def lowest_point_z(position, quaternion, points) -> float:
+    """World z of the lowest of ``points`` (frame-local metres) under a frame pose."""
+    rotated = quat_to_matrix(quaternion) @ np.asarray(points, dtype=float).T
+    return float((rotated[2] + float(position[2])).min())
+
+
+def decode_coded_image(rgb: np.ndarray) -> np.ndarray:
+    """int32 handle mask of a colour-coded-handle image: ``r + g*256 + b*65536`` per pixel."""
+    channels = np.asarray(rgb, dtype=np.int32)
+    return (channels[..., 0] + channels[..., 1] * 256 + channels[..., 2] * 65536).astype(np.int32)
+
+
+def engine_code(engine: str) -> int:
+    """Remote value of ``sim.intparam_dynamic_engine`` for ``"MuJoCo"`` or ``"Bullet"``."""
+    try:
+        return ENGINES[str(engine).lower()]
+    except KeyError:
+        raise ValueError(f"unknown physics engine {engine!r}; choose from {sorted(ENGINES)}") from None
+
+
+def port_open(host: str, port: int, timeout: float = PORT_CHECK_TIMEOUT_S) -> bool:
+    """True when a TCP listener accepts a connection at ``host:port`` within ``timeout``."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(timeout)
+        return probe.connect_ex((host, int(port))) == 0
+
+
+def _remote(method):
+    """Turn any failure of a remote call into a ``RuntimeError`` that keeps the server text."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"CoppeliaSim remote call {method.__name__} failed: {self._describe(exc)}") from exc
+    return wrapper
+
+
+# ----------------------------------------------------------------------------------------
+# The single remote-call wrapper
+# ----------------------------------------------------------------------------------------
+
+class _CoppeliaSession:
+    """Every CoppeliaSim remote call, behind one thin class.
+
+    ``client`` is a ``RemoteAPIClient``-like object exposing ``require(name)``; when it is
+    ``None`` the client is created lazily (after a TCP port probe) by importing
+    ``coppeliasim_zmqremoteapi_client``.  Failures are classified: a missing package is an
+    install hint, a closed port names host and port, a transport timeout names the receive
+    timeout, and any other server error keeps the server's text inside a ``RuntimeError``.
+    """
+
+    def __init__(self, client=None, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT):
+        self.host, self.port = host, int(port)
+        self.client = client
+        self.sim = None
+        self.simIK = None
+        self._owns_client = False
+        self._open = False
+
+    def connect(self) -> None:
+        """Create (if needed) the client and fetch the ``sim`` and ``simIK`` namespaces."""
+        if self.client is None:
+            try:
+                from coppeliasim_zmqremoteapi_client import RemoteAPIClient
+            except ImportError as exc:
+                raise RuntimeError(INSTALL_HINT) from exc
+            if not port_open(self.host, self.port):
+                raise RuntimeError(
+                    f"CoppeliaSim's ZMQ remote API is not reachable at {self.host}:{self.port} "
+                    f"(no TCP listener within {PORT_CHECK_TIMEOUT_S:g} s); start CoppeliaSim Edu 4.10.0 rev0 "
+                    "with the ZMQ remote API add-on first")
+            try:
+                self.client = RemoteAPIClient(self.host, self.port)
+            except Exception as exc:
+                raise RuntimeError(f"could not create the ZMQ remote API client for {self.host}:{self.port}: "
+                                   f"{type(exc).__name__}: {exc}") from exc
+            self.client.socket.RCVTIMEO = RECEIVE_TIMEOUT_MS
+            self._owns_client = True
+        self.sim = self._require("sim")
+        self.simIK = self._require("simIK")
+        self._open = True
+
+    def _require(self, name):
+        try:
+            return self.client.require(name)
+        except Exception as exc:
+            raise RuntimeError(f"CoppeliaSim remote API at {self.host}:{self.port} could not provide the "
+                               f"{name!r} namespace: {self._describe(exc)}") from exc
+
+    def _describe(self, exc: Exception) -> str:
+        if type(exc).__module__.split(".")[0] == "zmq":
+            return (f"the app at {self.host}:{self.port} did not answer ({type(exc).__name__}: {exc}); "
+                    f"the receive timeout is {RECEIVE_TIMEOUT_MS} ms for clients the backend creates")
+        return f"{type(exc).__name__}: {exc}"
+
+    @property
+    def open(self) -> bool:
+        """True while the simulation state can be read from the app."""
+        if not self._open or self.sim is None:
+            return False
+        try:
+            self.sim.getSimulationState()
+        except Exception:
+            return False
+        return True
+
+    def close(self) -> None:
+        """Release the namespaces; a client the backend created is shut down, an injected one is left alone."""
+        self._open = False
+        if self._owns_client and self.client is not None:
+            try:
+                self.client.socket.close()
+                self.client.context.term()
+            except Exception as exc:
+                raise RuntimeError(f"closing the ZMQ remote API client for {self.host}:{self.port} failed: "
+                                   f"{type(exc).__name__}: {exc}") from exc
+            self._owns_client = False
+        self.sim = self.simIK = None
+
+    # -- simulation lifecycle ---------------------------------------------------------
+    @_remote
+    def simulation_state(self) -> int:
+        return int(self.sim.getSimulationState())
+
+    @_remote
+    def simulation_time(self) -> float:
+        return float(self.sim.getSimulationTime())
+
+    @_remote
+    def set_stepping(self) -> None:
+        self.sim.setStepping(True)
+
+    @_remote
+    def start_simulation(self) -> None:
+        self.sim.startSimulation()
+
+    @_remote
+    def stop_simulation(self) -> None:
+        self.sim.stopSimulation()
+
+    def stop_and_wait(self) -> None:
+        """Stop the simulation and block until the app reports ``sim.simulation_stopped``."""
+        self.stop_simulation()
+        deadline = time.monotonic() + STOP_TIMEOUT_S
+        while self.simulation_state() != self.sim.simulation_stopped:
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"CoppeliaSim at {self.host}:{self.port} did not stop within {STOP_TIMEOUT_S:g} s")
+            time.sleep(0.05)
+
+    @_remote
+    def step(self) -> None:
+        """Trigger exactly one simulation step (no-op while the simulation is stopped)."""
+        self.sim.step()
+
+    @_remote
+    def set_time_step(self, dt: float) -> None:
+        self.sim.setFloatParam(self.sim.floatparam_simulation_time_step, float(dt))
+
+    @_remote
+    def set_engine(self, code: int) -> None:
+        self.sim.setInt32Param(self.sim.intparam_dynamic_engine, int(code))
+
+    @_remote
+    def engine_code(self) -> int:
+        return int(self.sim.getInt32Param(self.sim.intparam_dynamic_engine))
+
+    @_remote
+    def program_version(self) -> tuple[int, int]:
+        """``(version, revision)`` with ``version`` = major*10000 + minor*100 + patch (4.10.0 -> 41000)."""
+        return (int(self.sim.getInt32Param(self.sim.intparam_program_version)),
+                int(self.sim.getInt32Param(self.sim.intparam_program_revision)))
+
+    @staticmethod
+    def version_string(version: int, revision: int) -> str:
+        """``"4.10.0 rev0"`` from the application's integer version and revision."""
+        return f"{version // 10000}.{(version % 10000) // 100}.{version % 100} rev{revision}"
+
+    @_remote
+    def string_param(self, name: str) -> str:
+        return str(self.sim.getStringParam(getattr(self.sim, name)))
+
+    # -- scene objects ----------------------------------------------------------------
+    @_remote
+    def create_cuboid(self, sizes, color_rgb, *, static: bool, respondable: bool, mass=None, alias=None) -> int:
+        handle = int(self.sim.createPrimitiveShape(self.sim.primitiveshape_cuboid, [float(s) for s in sizes], 0))
+        self.sim.setObjectInt32Parameter(handle, self.sim.shapeintparam_static, int(static))
+        self.sim.setObjectInt32Parameter(handle, self.sim.shapeintparam_respondable, int(respondable))
+        if mass is not None:
+            self.sim.setShapeMass(handle, float(mass))
+        self.sim.setShapeColor(handle, None, self.sim.colorcomponent_ambient_diffuse, [float(c) for c in color_rgb])
+        if alias is not None:
+            self.sim.setObjectAlias(handle, alias)
+        return handle
+
+    @_remote
+    def create_dummy(self, size: float, alias: str, parent: int, position_in_parent) -> int:
+        handle = int(self.sim.createDummy(float(size)))
+        self.sim.setObjectAlias(handle, alias)
+        self.sim.setObjectParent(handle, int(parent), False)
+        self.sim.setObjectPosition(handle, [float(v) for v in position_in_parent], int(parent))
+        return handle
+
+    @_remote
+    def create_prismatic_joint(self, alias: str, parent: int, position_in_parent, orientation_in_parent,
+                               interval) -> int:
+        handle = int(self.sim.createJoint(self.sim.joint_prismatic, self.sim.jointmode_dynamic, 0,
+                                          [float(v) for v in FINGER_JOINT_SIZES_M]))
+        self.sim.setObjectAlias(handle, alias)
+        self.sim.setObjectParent(handle, int(parent), False)
+        self.sim.setObjectPosition(handle, [float(v) for v in position_in_parent], int(parent))
+        self.sim.setObjectOrientation(handle, [float(v) for v in orientation_in_parent], int(parent))
+        self.sim.setJointInterval(handle, False, [float(interval[0]), float(interval[1])])
+        return handle
+
+    @_remote
+    def set_joint_position_control(self, handle: int, max_force: float) -> None:
+        self.sim.setJointMode(int(handle), self.sim.jointmode_dynamic)
+        self.sim.setObjectInt32Parameter(int(handle), self.sim.jointintparam_dynctrlmode, self.sim.jointdynctrl_position)
+        self.sim.setJointMaxForce(int(handle), float(max_force))
+
+    @_remote
+    def set_joint_target(self, handle: int, position: float) -> None:
+        self.sim.setJointTargetPosition(int(handle), float(position))
+
+    @_remote
+    def joint_position(self, handle: int) -> float:
+        return float(self.sim.getJointPosition(int(handle)))
+
+    @_remote
+    def joint_velocity(self, handle: int) -> float:
+        return float(self.sim.getJointVelocity(int(handle)))
+
+    @_remote
+    def load_model(self, path: str) -> int:
+        return int(self.sim.loadModel(path))
+
+    @_remote
+    def remove_model(self, root: int) -> None:
+        self.sim.removeModel(int(root))
+
+    @_remote
+    def remove_objects(self, handles) -> None:
+        handles = [int(h) for h in handles]
+        if handles:
+            self.sim.removeObjects(handles)
+
+    @_remote
+    def tree_objects(self, root: int, object_type=None) -> list[int]:
+        type_filter = self.sim.handle_all if object_type is None else object_type
+        return [int(h) for h in self.sim.getObjectsInTree(int(root), type_filter, 0)]
+
+    @_remote
+    def alias(self, handle: int, options: int = 1) -> str:
+        return str(self.sim.getObjectAlias(int(handle), int(options)))
+
+    @_remote
+    def object_type(self, handle: int) -> int:
+        return int(self.sim.getObjectType(int(handle)))
+
+    @_remote
+    def joint_type(self, handle: int) -> int:
+        return int(self.sim.getJointType(int(handle)))
+
+    @_remote
+    def object_pose(self, handle: int):
+        pose = self.sim.getObjectPose(int(handle), self.sim.handle_world)
+        return (tuple(float(v) for v in pose[:3]), tuple(float(v) for v in pose[3:7]))
+
+    @_remote
+    def object_position(self, handle: int, relative_to=None) -> tuple[float, float, float]:
+        rel = self.sim.handle_world if relative_to is None else int(relative_to)
+        return tuple(float(v) for v in self.sim.getObjectPosition(int(handle), rel))
+
+    @_remote
+    def set_object_position(self, handle: int, position, relative_to=None) -> None:
+        rel = self.sim.handle_world if relative_to is None else int(relative_to)
+        self.sim.setObjectPosition(int(handle), [float(v) for v in position], rel)
+
+    @_remote
+    def set_object_orientation(self, handle: int, euler, relative_to=None) -> None:
+        rel = self.sim.handle_world if relative_to is None else int(relative_to)
+        self.sim.setObjectOrientation(int(handle), [float(v) for v in euler], rel)
+
+    @_remote
+    def set_object_pose(self, handle: int, pose, relative_to=None) -> None:
+        rel = self.sim.handle_world if relative_to is None else int(relative_to)
+        self.sim.setObjectPose(int(handle), [float(v) for v in pose], rel)
+
+    @_remote
+    def set_object_parent(self, handle: int, parent: int, keep_in_place: bool) -> None:
+        self.sim.setObjectParent(int(handle), int(parent), bool(keep_in_place))
+
+    @_remote
+    def object_velocity(self, handle: int):
+        linear, angular = self.sim.getObjectVelocity(int(handle) | self.sim.handleflag_axis)
+        return (tuple(float(v) for v in linear), tuple(float(v) for v in angular))
+
+    @_remote
+    def shape_bb(self, handle: int):
+        size, pose = self.sim.getShapeBB(int(handle))
+        return tuple(float(v) for v in size), tuple(float(v) for v in pose)
+
+    @_remote
+    def set_int32_parameter(self, handle: int, name: str, value: int) -> None:
+        self.sim.setObjectInt32Parameter(int(handle), getattr(self.sim, name), int(value))
+
+    @_remote
+    def int32_parameter(self, handle: int, name: str) -> int:
+        # Parameter getters return (flag, value) over the remote API.
+        flag, value = self.sim.getObjectInt32Parameter(int(handle), getattr(self.sim, name))
+        if not flag:
+            raise RuntimeError(f"object {handle} has no int32 parameter {name}")
+        return int(value)
+
+    # -- vision sensors ---------------------------------------------------------------
+    @_remote
+    def create_vision_sensor(self, width: int, height: int, near: float, far: float, fov_deg: float,
+                             alias: str) -> int:
+        """Perspective sensor (options bit 1; options 0 would be ORTHOGRAPHIC) with the
+        PyBullet-equivalent vertical field of view ``fov_deg`` (see :func:`sensor_angle_rad`)."""
+        handle = int(self.sim.createVisionSensor(2, [int(width), int(height), 0, 0, 0, 0],
+                                                 [float(near), float(far), sensor_angle_rad(fov_deg, width, height),
+                                                  0, 0, 0, 0, 0, 0, 0, 0],
+                                                 None))
+        self.sim.setObjectAlias(handle, alias)
+        self.sim.setExplicitHandling(handle, 1)
+        return handle
+
+    @_remote
+    def set_render_mode(self, handle: int, mode: int) -> None:
+        self.sim.setObjectInt32Parameter(int(handle), self.sim.visionintparam_render_mode, int(mode))
+
+    @_remote
+    def render(self, handle: int) -> None:
+        self.sim.handleVisionSensor(int(handle))
+
+    @_remote
+    def vision_image(self, handle: int) -> np.ndarray:
+        """RGB ``(height, width, 3)`` uint8 image with row 0 at the TOP.
+
+        CoppeliaSim returns rows bottom-up; the vertical flip keeps RGB, depth and
+        segmentation pixel-aligned with the PyBullet frames.
+        """
+        data, resolution = self.sim.getVisionSensorImg(int(handle))
+        width, height = int(resolution[0]), int(resolution[1])
+        pixels = np.asarray(self.sim.unpackUInt8Table(data), dtype=np.uint8)
+        if pixels.size != width * height * 3:
+            raise RuntimeError(f"vision sensor {handle} returned {pixels.size} bytes for {width}x{height} RGB")
+        return pixels.reshape(height, width, 3)[::-1].copy()
+
+    @_remote
+    def vision_depth(self, handle: int) -> np.ndarray:
+        """Planar camera-space depth in metres, ``(height, width)`` float32, row 0 at the top; background = far."""
+        data, resolution = self.sim.getVisionSensorDepth(int(handle), 1)
+        width, height = int(resolution[0]), int(resolution[1])
+        values = np.asarray(self.sim.unpackFloatTable(data), dtype=np.float32)
+        if values.size != width * height:
+            raise RuntimeError(f"vision sensor {handle} returned {values.size} depth values for {width}x{height}")
+        return values.reshape(height, width)[::-1].copy()
+
+    # -- contacts and grasp -----------------------------------------------------------
+    @_remote
+    def contact_pairs(self, handle: int) -> list[tuple[int, int]]:
+        """``(object1, object2)`` pairs of every contact involving ``handle``
+        (``sim.getContactInfo(sim.handle_all, handle, index)`` iterated until empty)."""
+        pairs = []
+        index = 0
+        while True:
+            coll, _point, _force, _normal = self.sim.getContactInfo(self.sim.handle_all, int(handle), index)
+            if not coll or coll[0] is None or int(coll[0]) < 0:
+                return pairs
+            pairs.append((int(coll[0]), int(coll[1])))
+            index += 1
+
+    @_remote
+    def create_force_sensor(self) -> int:
+        return int(self.sim.createForceSensor(0, [0] * 5, [0.0] * 5))
+
+    # -- simIK ------------------------------------------------------------------------
+    @_remote
+    def ik_setup(self, root: int, tip: int, target_dummy: int, chain_joints):
+        """Create the IK environment/group mirroring the arm and return
+        ``(env, group, ik_joints, ik_tip, ik_target)``; the scene is never written by IK.
+
+        Only the joints on the base-to-tip chain are mapped by ``addElementFromScene``
+        (the finger joints hang off the hand beside the EE, not on the chain)."""
+        simIK = self.simIK
+        env = int(simIK.createEnvironment())
+        group = int(simIK.createGroup(env))
+        _element, sim_to_ik, _ik_to_sim = simIK.addElementFromScene(env, group, int(root), int(tip),
+                                                                    int(target_dummy), simIK.constraint_pose)
+        simIK.setGroupCalculation(env, group, getattr(simIK, IK_METHOD), IK_DAMPING, IK_MAX_ITERATIONS)
+        return env, group, [int(sim_to_ik[int(j)]) for j in chain_joints], int(sim_to_ik[int(tip)]), \
+            int(sim_to_ik[int(target_dummy)])
+
+    @_remote
+    def ik_sync(self, env: int, group: int) -> None:
+        self.simIK.syncFromSim(env, [group])
+
+    @_remote
+    def ik_set_target_pose(self, env: int, ik_target: int, pose) -> None:
+        self.simIK.setObjectPose(env, ik_target, [float(v) for v in pose], self.simIK.handle_world)
+
+    @_remote
+    def ik_handle_group(self, env: int, group: int) -> int:
+        return int(self.simIK.handleGroup(env, group)[0])
+
+    @_remote
+    def ik_joint_positions(self, env: int, ik_joints) -> list[float]:
+        return [float(self.simIK.getJointPosition(env, int(j))) for j in ik_joints]
+
+    @_remote
+    def ik_set_joint_positions(self, env: int, ik_joints, positions) -> None:
+        for j, q in zip(ik_joints, positions):
+            self.simIK.setJointPosition(env, int(j), float(q))
+
+    @_remote
+    def ik_tip_pose(self, env: int, ik_tip: int):
+        pose = self.simIK.getObjectPose(env, int(ik_tip), self.simIK.handle_world)
+        return (tuple(float(v) for v in pose[:3]), tuple(float(v) for v in pose[3:7]))
+
+    @_remote
+    def ik_erase(self, env: int) -> None:
+        self.simIK.eraseEnvironment(int(env))
+
+
+# ----------------------------------------------------------------------------------------
+# PyBullet-shaped read API over the session
+# ----------------------------------------------------------------------------------------
+
+class _PyBulletShim:
+    """The subset of the ``pybullet`` client API that ``verification``, ``scenarios`` and the
+    harness diagnostics reach through ``sim.p``.
+
+    Body ids and link indices are CoppeliaSim object handles (``sim.gripper_joints`` are
+    joint handles, ``sim.ee_link`` the EE dummy), quaternions are xyzw, units are metres and
+    radians.  ``physicsClientId`` arguments are accepted and ignored.
+    """
+
+    def __init__(self, session: _CoppeliaSession):
+        self._session = session
+        self._robot_root = None        # set by the backend once the arm model is loaded
+        self._robot_shapes: set[int] = set()
+
+    def getBasePositionAndOrientation(self, body_id, physicsClientId=None):
+        return self._session.object_pose(int(body_id))
+
+    def getBaseVelocity(self, body_id, physicsClientId=None):
+        return self._session.object_velocity(int(body_id))
+
+    def getLinkState(self, robot, link, computeForwardKinematics=True, physicsClientId=None):
+        """Six-tuple; ``[4]``/``[5]`` are the link frame's world position/quaternion as in PyBullet."""
+        position, quaternion = self._session.object_pose(int(link))
+        return (position, quaternion, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), position, quaternion)
+
+    @staticmethod
+    def getEulerFromQuaternion(quaternion, physicsClientId=None):
+        return euler_from_quaternion(quaternion)
+
+    def getAABB(self, body, link=-1, physicsClientId=None):
+        """World-axis-aligned bounding box ``(min, max)`` of a shape.
+
+        ``link`` defaults to the base body; any other value is read as the shape handle
+        itself (this backend has no numeric link indices), e.g. ``getAABB(robot, pad)``.
+        """
+        handle = int(body) if link is None or int(link) == -1 else int(link)
+        size, bb_pose = self._session.shape_bb(handle)
+        position, quaternion = self._session.object_pose(handle)
+        centre = np.asarray(position) + quat_to_matrix(quaternion) @ np.asarray(bb_pose[:3])
+        rotation = quat_to_matrix(quaternion) @ quat_to_matrix(bb_pose[3:7])
+        half = np.asarray(size) / 2
+        corners = np.array([rotation @ (half * np.array(sgn)) for sgn in
+                            ((sx, sy, sz) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1))])
+        world = corners + centre
+        return (tuple(float(v) for v in world.min(axis=0)), tuple(float(v) for v in world.max(axis=0)))
+
+    def getJointState(self, robot, joint, physicsClientId=None):
+        """``(position, velocity, reaction_forces[6], motor_torque)``; only position and velocity are measured."""
+        return (self._session.joint_position(int(joint)), self._session.joint_velocity(int(joint)),
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0)
+
+    @staticmethod
+    def invertTransform(position, quaternion):
+        return invert_transform(position, quaternion)
+
+    @staticmethod
+    def multiplyTransforms(position_a, quaternion_a, position_b, quaternion_b):
+        return multiply_transforms(position_a, quaternion_a, position_b, quaternion_b)
+
+    def getContactPoints(self, bodyA=None, bodyB=None, linkIndexA=None, linkIndexB=None, physicsClientId=None):
+        """Contacts in PyBullet's tuple layout ``(flag, bodyA, bodyB, linkA, linkB, posOnA, posOnB,
+        normalOnB, distance, normalForce, latFriction1, latDir1, latFriction2, latDir2)``.
+
+        ``bodyA``/``bodyB`` select the contacts of one shape handle, or of every shape in the
+        robot model when the arm root handle is given; ``linkIndexA``/``linkIndexB`` narrow
+        that to one shape handle.  A robot contact reports the root handle as its body and
+        the contacting shape handle as the link index.
+        """
+        shapes_a = self._contact_shapes(bodyA, linkIndexA)
+        shapes_b = self._contact_shapes(bodyB, linkIndexB)
+        points = []
+        for shape in shapes_a:
+            for first, second in self._session.contact_pairs(shape):
+                if shapes_b and first not in shapes_b and second not in shapes_b:
+                    continue
+                shape_handle, other = (first, second) if first == shape else (second, first)
+                body_a, link_a = self._body_and_link(shape_handle)
+                body_b, link_b = self._body_and_link(other)
+                points.append((0, body_a, body_b, link_a, link_b, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),
+                               (0.0, 0.0, 0.0), 0.0, 0.0, 0.0, (0.0, 0.0, 0.0), 0.0, (0.0, 0.0, 0.0)))
+        return points
+
+    def _contact_shapes(self, body, link):
+        if body is None:
+            return []
+        if link is not None and int(link) != -1:
+            return [int(link)]
+        if int(body) == self._robot_root:
+            return sorted(self._robot_shapes)
+        return [int(body)]
+
+    def _body_and_link(self, shape_handle):
+        if self._robot_root is not None and shape_handle in self._robot_shapes:
+            return self._robot_root, shape_handle
+        return shape_handle, -1
+
+    def stepSimulation(self, physicsClientId=None):
+        """Advance exactly one 1/240 s physics step."""
+        self._session.step()
+
+    def isConnected(self, physicsClientId=None) -> bool:
+        return self._session.open
+
+
+@dataclass
+class _Camera:
+    """One view: its RGB+depth sensor, its co-located coded-handle sensor, calibration and frame counter."""
+    rgb_sensor: int
+    coded_sensor: int
+    info: CameraInfo
+    frame_id: int = 0
+
+
+# ----------------------------------------------------------------------------------------
+# The backend
+# ----------------------------------------------------------------------------------------
+
+class CoppeliaTableSim:
+    """``TableSim``-compatible tabletop scene running inside a CoppeliaSim application.
+
+    The PyBullet backend stays the default; this class is duck-typed against
+    :class:`roboarm.sim.TableSim` so ``evaluate_scenario(..., sim_factory=...)`` and the
+    shared placement oracle run unchanged.  Differences that matter to callers:
+
+    * construction connects to a running app (``host``/``port``) and builds the scene while
+      the simulation is stopped; ``gui`` is accepted for signature parity but the app's
+      display mode is decided by how it was launched;
+    * ``physics_engine`` is ``"mujoco"`` (default) or ``"bullet"`` (either case is accepted for
+      ``engine``) and ``simulator_version`` is the application version string;
+    * segmentation ids are CoppeliaSim object handles (``segmentation_scheme="coded_handle"``);
+    * ``client`` is the remote API client (or an injected test double);
+    * ``read_state()``/``get_body_pose``/``get_body_velocity``/``grasp_constraint_active``
+      mirror ``TableSim`` (``step_count`` counts ``_step`` calls; ``sim_time_s`` is the
+      application clock since the arm reset), and ``_step(count)`` advances ``count`` steps;
+    * ``reset()`` rebuilds the scene; ``close()`` removes exactly the handles this instance
+      created and leaves the rest of the application's scene alone.
+    """
+
+    backend = "coppeliasim"
+    physics_engine = "mujoco"
+    width_cm = WORKSPACE_WIDTH_CM
+    height_cm = WORKSPACE_HEIGHT_CM
+    table_z = TABLE_Z_M
+    move_tolerance_m = 0.02
+    move_max_rounds = 4        # IK rounds per commanded move
+    move_settle_blocks = 3     # 0.75 s blocks per round
+    move_stall_cm = 0.1        # <0.1 cm improvement over a block/round = stalled
+    min_tip_clearance_cm = 0.2
+    move_orientation_tolerance_deg = 10.0
+    time_step_s = TIME_STEP_S  # seconds per physics step, handed to the app while stopped
+    step_count = 0             # physics steps taken through _step since the build/reset (reset steps excluded)
+
+    def __init__(self, objects=None, *, gui: bool = False, client=None, host: str = DEFAULT_HOST,
+                 port: int = DEFAULT_PORT, engine: str = "mujoco", panda_model: str | None = None):
+        self.physics_engine = str(engine).lower()   # "mujoco" | "bullet" (canonical lower case)
+        engine_code(engine)  # validate before touching the application
+        self.gui = gui
+        self._scene_spec = [tuple(entry) for entry in objects] if objects is not None else [
+            ("blue-cube", "blue", 35, 16, 5), ("red-cube", "red", 42, 42, 8)]
+        self._panda_model = panda_model
+        self._session = _CoppeliaSession(client, host, port)
+        self.p = _PyBulletShim(self._session)
+        self.objects: list[SimObject] = []
+        self.body_colors: dict[int, str] = {}
+        self.held: SimObject | None = None
+        self._grasp_constraint: int | None = None
+        self._attached_body_id: int | None = None   # body carried by the grasp sensor, if any
+        self._tracked: list[int] = []      # scene-level handles created by this instance
+        self._closed = False
+        self.simulator_version: str | None = None   # e.g. "4.10.0 rev0", read from the application
+        self.step_count = 0
+        self._clock_origin_s = 0.0         # app clock reading when the arm reset finished
+        self.robot = None
+        self.ee_link = None
+        self.arm_joints: list[int] = []
+        self.gripper_joints: list[int] = []
+        self.pads: list[int] = []
+        self.hand = None
+        self.table = None
+        self.camera = None
+        self.wrist_camera = None
+        self._ik = None
+        self._orientation = target_orientation_quaternion((0.0, -1.0, 0.0))
+        try:
+            self._session.connect()
+            self.simulator_version = self._session.version_string(*self._session.program_version())
+            self._build()
+        except Exception as exc:
+            self._teardown_after_failure(exc)
+
+    @property
+    def client(self):
+        """The remote API client in use (injected, or created by the backend)."""
+        return self._session.client
+
+    @classmethod
+    def from_scenario(cls, scenario, *, gui: bool = False, **kwargs) -> "CoppeliaTableSim":
+        """Build a simulator from a :class:`roboarm.scenarios.Scenario`."""
+        return cls(scenario.objects, gui=gui, **kwargs)
+
+    # -- construction -----------------------------------------------------------------
+    def _track(self, handle: int) -> int:
+        self._tracked.append(int(handle))
+        return int(handle)
+
+    def _untrack(self, handle: int) -> None:
+        if int(handle) in self._tracked:
+            self._tracked.remove(int(handle))
+
+    def _panda_model_path(self) -> str:
+        path = self._panda_model or os.environ.get(PANDA_MODEL_ENV, "")
+        if not path:
+            app_path = self._session.string_param("stringparam_application_path")
+            base = os.path.dirname(app_path) if (os.path.isfile(app_path) or os.path.splitext(app_path)[1]) else app_path
+            path = os.path.join(base, PANDA_MODEL_RELATIVE_PATH)
+        if not os.path.isfile(path):
+            raise RuntimeError(f"Franka Emika Panda model not found at {path!r}; pass panda_model= or set "
+                               f"{PANDA_MODEL_ENV} to the FrankaEmikaPanda.ttm inside the CoppeliaSim 4.10.0 install")
+        return path
+
+    def _build(self) -> None:
+        session = self._session
+        session.stop_and_wait()   # objects created while the simulation runs vanish when it stops
+        session.set_engine(engine_code(self.physics_engine))
+        session.set_time_step(TIME_STEP_S)
+        self.table = self._track(session.create_cuboid(TABLE_SIZES_M, TABLE_COLOR_RGB, static=True,
+                                                       respondable=True, alias="roboarm_table"))
+        session.set_object_position(self.table, TABLE_CENTRE_M)
+        for name, color, x_cm, y_cm, height_cm in self._scene_spec:
+            if color not in COLORS:
+                raise ValueError(f"unknown scene colour {color!r} for object {name!r}; choose from {sorted(COLORS)}")
+            height_m = float(height_cm) / 100
+            handle = self._track(session.create_cuboid((OBJECT_SIDE_M, OBJECT_SIDE_M, height_m),
+                                                       COLORS[color][0][:3], static=False, respondable=True,
+                                                       mass=OBJECT_MASS_KG))
+            session.set_object_position(handle, (WORKSPACE_ORIGIN_M[0] + float(x_cm) / 100,
+                                                 WORKSPACE_ORIGIN_M[1] + float(y_cm) / 100,
+                                                 self.table_z + height_m / 2))
+            self.objects.append(SimObject(name, color, handle, float(x_cm), float(y_cm), float(height_cm)))
+            self.body_colors[handle] = color
+        self._build_robot()
+        self._build_cameras()
+        session.set_stepping()
+        session.start_simulation()
+        self.step_count = 0
+        self._reset_arm()
+
+    def _build_robot(self) -> None:
+        session, sim = self._session, self._session.sim
+        self.robot = session.load_model(self._panda_model_path())
+        # The model's child script overrides external joint targets; it belongs to the model
+        # this instance loaded, so removing it keeps direct joint control possible.
+        session.remove_objects([h for h in session.tree_objects(self.robot) if session.alias(h, -1) == "Script"])
+        arm = [j for j in session.tree_objects(self.robot, sim.object_joint_type)
+               if session.joint_type(j) == sim.joint_revolute]
+        if len(arm) != len(HOME_JOINTS):
+            raise RuntimeError(f"expected {len(HOME_JOINTS)} revolute arm joints in the Panda model, found {len(arm)}")
+        self.arm_joints = arm
+        flange = [h for h in session.tree_objects(self.robot, sim.object_forcesensor_type)
+                  if session.alias(h).endswith("connection")]
+        if len(flange) != 1:
+            raise RuntimeError(f"expected one flange force sensor ending in 'connection', found {len(flange)}")
+        session.set_object_position(self.robot, ROBOT_BASE_M)
+        hand = session.create_cuboid(HAND_SIZES_M, HAND_COLOR_RGB, static=False, respondable=False,
+                                     mass=HAND_MASS_KG, alias="roboarm_hand")
+        flange_position, flange_quaternion = session.object_pose(flange[0])
+        session.set_object_pose(hand, flange_position + flange_quaternion)
+        session.set_object_parent(hand, flange[0], True)
+        self.hand = hand
+        self.ee_link = session.create_dummy(0.005, "roboarm_ee", hand, EE_IN_HAND_M)
+        finger_z = PAD_CENTRE_IN_HAND_M
+        for side, name in ((+1, "left"), (-1, "right")):
+            joint = session.create_prismatic_joint(f"roboarm_finger_{name}", hand, (0.0, 0.0, finger_z),
+                                                   (-side * math.pi / 2, 0.0, 0.0), (0.0, FINGER_TRAVEL_M))
+            pad = session.create_cuboid(PAD_SIZES_M, PAD_COLOR_RGB, static=False, respondable=True,
+                                        mass=PAD_MASS_KG, alias=f"roboarm_pad_{name}")
+            session.set_object_parent(pad, joint, False)
+            session.set_object_position(pad, (0.0, side * PAD_OFFSET_Y_M, finger_z), hand)
+            session.set_object_orientation(pad, (0.0, 0.0, 0.0), hand)
+            self.gripper_joints.append(joint)
+            self.pads.append(pad)
+        for joint in self.arm_joints + self.gripper_joints:
+            session.set_joint_position_control(joint, ARM_MAX_FORCE_N if joint in self.arm_joints else FINGER_MAX_FORCE_N)
+        self.p._robot_root = self.robot
+        self.p._robot_shapes = set(session.tree_objects(self.robot, sim.object_shape_type))
+        target_dummy = self._track(session.create_dummy(0.01, "roboarm_ik_target", sim.handle_world, (0.0, 0.0, 0.0)))
+        self._ik = session.ik_setup(self.robot, self.ee_link, target_dummy, self.arm_joints)
+        left = session.object_position(self.pads[0], self.ee_link)
+        right = session.object_position(self.pads[1], self.ee_link)
+        self._orientation = target_orientation_quaternion(tuple(l - r for l, r in zip(left, right)))
+
+    def _build_cameras(self) -> None:
+        session = self._session
+        workspace = WORKSPACE_CAMERA
+        primary = self._create_camera("workspace", workspace["near_m"], workspace["far_m"], workspace["fov_deg"])
+        # Looks along world -Z with image right = world +X and image up = world +Y (verified:
+        # quaternion (0, 1, 0, 0), i.e. a rotation of pi about world Y).
+        session.set_object_pose(primary.rgb_sensor, tuple(workspace["eye"]) + (0.0, 1.0, 0.0, 0.0))
+        primary.info = self._camera_info(primary, workspace["eye"], workspace["target"], workspace["up"],
+                                         workspace["fov_deg"], workspace["near_m"], workspace["far_m"])
+        self.camera = primary
+        self.wrist_camera = self._create_camera("wrist", WRIST_CAMERA["near_m"], WRIST_CAMERA["far_m"],
+                                                WRIST_CAMERA["fov_deg"])
+        # Mounted once in the EE frame (TableSim's eye local (0.05, 0, -0.105), optical axis
+        # along the approach axis, image up = hand +X); it then follows the EE without per-capture
+        # pose calls.  Verified live: quaternion (0, 0, -sqrt(0.5), sqrt(0.5)) = Rz(-pi/2).
+        for handle in (self.wrist_camera.rgb_sensor, self.wrist_camera.coded_sensor):
+            session.set_object_parent(handle, self.ee_link, False)
+            session.set_object_pose(handle, WRIST_CAMERA["eye_local_m"] + WRIST_SENSOR_QUATERNION, self.ee_link)
+
+    def _create_camera(self, name: str, near: float, far: float, fov_deg: float) -> _Camera:
+        rgb = self._track(self._session.create_vision_sensor(FRAME_WIDTH, FRAME_HEIGHT, near, far, fov_deg,
+                                                             f"roboarm_{name}_rgb"))
+        coded = self._session.create_vision_sensor(FRAME_WIDTH, FRAME_HEIGHT, near, far, fov_deg,
+                                                   f"roboarm_{name}_coded")   # untracked: removed with its parent
+        self._session.set_render_mode(coded, CODED_RENDER_MODE)
+        self._session.set_object_parent(coded, rgb, False)          # co-located coded twin
+        self._session.set_object_pose(coded, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0), rgb)
+        return _Camera(rgb, coded, self._camera_info(None, (0.0, 0.0, 0.0), (0.0, 0.0, -0.1), (0.0, 1.0, 0.0),
+                                                     fov_deg, near, far))
+
+    def _camera_info(self, camera, eye, target, up, fov_deg, near, far) -> CameraInfo:
+        return CameraInfo(
+            FRAME_WIDTH, FRAME_HEIGHT, float(near), float(far),
+            look_at(eye, target, up), perspective(fov_deg, FRAME_WIDTH / FRAME_HEIGHT, near, far),
+            tuple(float(v) for v in eye), tuple(float(v) for v in target), float(fov_deg), self.table_z,
+            WORKSPACE_ORIGIN_M, segmentation_scheme="coded_handle",
+            instance_colors=tuple((o.body_id, o.color) for o in self.objects))
+
+    def _reset_arm(self) -> None:
+        """Drive the arm to the home pose with open fingers and let it settle (0.25 s).
+
+        Like ``TableSim._reset_arm``, the reset steps bypass the ``step_count`` clock, so a
+        fresh simulator reports 0 steps and ``sim_time_s`` 0.
+        """
+        for joint, q in zip(self.arm_joints, HOME_JOINTS):
+            self._session.set_joint_target(joint, q)
+        for joint in self.gripper_joints:
+            self._session.set_joint_target(joint, GRIPPER_OPEN_M)
+        self._advance(RESET_SETTLE_S, self._raw_steps)
+        self.step_count = 0
+        self._clock_origin_s = self._session.simulation_time()
+
+    # -- stepping ---------------------------------------------------------------------
+    def _raw_steps(self, count: int) -> None:
+        """Trigger ``count`` remote simulation steps without touching the step clock."""
+        for _ in range(int(count)):
+            self._session.step()
+
+    def _step(self, count: int) -> None:
+        """Advance ``count`` physics steps of 1/240 s; the stepping choke point ``_advance``,
+        the shim and the placement oracle's settle all go through (and it feeds ``step_count``)."""
+        self._raw_steps(count)
+        self.step_count += int(count)
+
+    def _advance(self, seconds: float, stepper=None) -> int:
+        """Step until the simulation clock advances by ``seconds`` (guard: expected steps + 40)."""
+        stepper = self._step if stepper is None else stepper
+        start = self._session.simulation_time()
+        limit = int(seconds / TIME_STEP_S) + 40
+        steps = 0
+        while self._session.simulation_time() - start < seconds - 1e-9 and steps < limit:
+            stepper(1)
+            steps += 1
+        return steps
+
+    # -- state ------------------------------------------------------------------------
+    def read_state(self) -> SimState:
+        """Backend-neutral snapshot of the simulator state (see :mod:`roboarm.state`).
+
+        Simulator ground truth for diagnostics and GUI display only; never model-visible.
+        ``sim_time_s`` is the application's simulation clock (``sim.getSimulationTime()``)
+        measured from the end of the arm reset, and ``step_count`` the steps taken through
+        ``_step`` since then.  Poses and velocities are world-frame, JSON-plain tuples.
+        """
+        position, quaternion = self._session.object_pose(self.ee_link)
+        held_id = self.held.body_id if self.held is not None else None
+        objects = []
+        for obj in self.objects:
+            obj_position, obj_quaternion = self.get_body_pose(obj.body_id)
+            linear, angular = self.get_body_velocity(obj.body_id)
+            objects.append(ObjectState(int(obj.body_id), obj.object_id, obj.color, obj_position, obj_quaternion,
+                                       linear, angular, obj.body_id == held_id))
+        return SimState(
+            backend=self.backend,
+            physics_engine=self.physics_engine,
+            sim_time_s=self._session.simulation_time() - self._clock_origin_s,
+            step_count=self.step_count,
+            joint_positions_rad=tuple(self._session.joint_position(j) for j in self.arm_joints),
+            finger_positions=tuple(self._session.joint_position(j) for j in self.gripper_joints),
+            ee_position_m=tuple(float(v) for v in position),
+            ee_quaternion_xyzw=tuple(float(v) for v in quaternion),
+            objects=tuple(objects),
+            held_id=held_id,
+        )
+
+    def get_body_pose(self, body_id: int) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+        """World-frame ``(position_m, quaternion_xyzw)`` of a scene object as plain floats.
+
+        Raises ``ValueError`` naming the id when the application knows no such object and
+        the session is still connected; a transport failure keeps its ``RuntimeError``.
+        """
+        try:
+            position, quaternion = self._session.object_pose(int(body_id))
+        except RuntimeError as exc:
+            if not self._session.open or "did not answer" in str(exc):
+                raise   # transport failure: keep the backend's own error
+            raise ValueError(f"unknown body_id {body_id!r}") from exc
+        return tuple(float(v) for v in position), tuple(float(v) for v in quaternion)
+
+    def get_body_velocity(self, body_id: int) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        """World-frame ``(linear_m_s, angular_rad_s)`` of a scene object (same contract as
+        :meth:`get_body_pose`)."""
+        try:
+            linear, angular = self._session.object_velocity(int(body_id))
+        except RuntimeError as exc:
+            if not self._session.open or "did not answer" in str(exc):
+                raise
+            raise ValueError(f"unknown body_id {body_id!r}") from exc
+        return tuple(float(v) for v in linear), tuple(float(v) for v in angular)
+
+    @property
+    def grasp_constraint_active(self) -> bool:
+        """True while the gripper holds an object through the grasp attachment."""
+        return self._grasp_constraint is not None
+
+    # -- sensing ----------------------------------------------------------------------
+    def capture(self) -> CameraFrame:
+        """Render the fixed workspace view and the EE-mounted wrist view (RGB, depth, coded handles)."""
+        position, quaternion = self._session.object_pose(self.ee_link)
+        rotation = quat_to_matrix(quaternion)
+        eye, target, up = (tuple(rotation @ np.asarray(WRIST_CAMERA[key])) for key in
+                           ("eye_local_m", "target_local_m", "up_local"))
+        eye = tuple(float(position[i]) + eye[i] for i in range(3))
+        target = tuple(float(position[i]) + target[i] for i in range(3))
+        primary = self._capture_view(self.camera)
+        wrist = self._capture_view(self.wrist_camera, eye, target, up)
+        return replace(primary, auxiliary_frames=(wrist,))
+
+    def _capture_view(self, camera: _Camera, eye=None, target=None, up=None) -> CameraFrame:
+        session = self._session
+        if eye is not None:
+            camera.info = self._camera_info(camera, eye, target, up, camera.info.fov_deg,
+                                            camera.info.near_m, camera.info.far_m)
+        # Depth is read right after the NORMAL sensor is handled (a coded render leaves a
+        # different depth buffer behind); rendering needs the simulation to be advancing.
+        if not self._session.simulation_state() & self._session.sim.simulation_advancing:
+            raise RuntimeError("CoppeliaTableSim.capture needs a running simulation (vision sensors only render while advancing)")
+        session.render(camera.rgb_sensor)
+        depth = session.vision_depth(camera.rgb_sensor)
+        rgb = session.vision_image(camera.rgb_sensor)
+        session.render(camera.coded_sensor)
+        segmentation = decode_coded_image(session.vision_image(camera.coded_sensor))
+        camera.frame_id += 1
+        return CameraFrame(camera.frame_id, time.time(), rgb, depth, segmentation, camera.info)
+
+    # -- actions ----------------------------------------------------------------------
+    def _ee_pose(self):
+        return self._session.object_pose(self.ee_link)
+
+    def _solve_ik(self, target, orientation) -> list[float]:
+        """One damped-least-squares IK round seeded from the CURRENT joint state (the IK world
+        is synced from the scene first); returns the arm joint positions it found."""
+        env, group, ik_joints, _ik_tip, ik_target = self._ik
+        self._session.ik_sync(env, group)
+        self._session.ik_set_target_pose(env, ik_target, tuple(target) + tuple(orientation))
+        self._session.ik_handle_group(env, group)
+        return self._session.ik_joint_positions(env, ik_joints)
+
+    def _predicted_min_tip_z_above_table_cm(self, joints) -> float:
+        """Lowest pad corner (cm above the table) at the IK candidate pose.
+
+        Forward kinematics runs in the IK world only (the scene is untouched): the IK joints
+        are set to the candidate, the EE pose read from the IK tip, and the pads' corner
+        points (with the fingers' CURRENT positions) transformed by that pose.
+        """
+        env, _group, ik_joints, ik_tip, _ik_target = self._ik
+        self._session.ik_set_joint_positions(env, ik_joints, [float(q) for q in joints[:len(self.arm_joints)]])
+        position, quaternion = self._session.ik_tip_pose(env, ik_tip)
+        fingers = [self._session.joint_position(j) for j in self.gripper_joints]
+        return (lowest_point_z(position, quaternion, pad_corners_in_ee(fingers)) - self.table_z) * 100
+
+    def execute(self, action: Action) -> ActionResult:
+        """Same protocol, bounds, settle logic and detail strings as ``TableSim.execute``."""
+        if action.kind == "move":
+            if None in (action.x_cm, action.y_cm, action.z_cm):
+                return ActionResult(False, "move requires x, y, z in workspace cm")
+            x, y, z = action.x_cm, action.y_cm, action.z_cm
+            if not (0 <= x <= self.width_cm and 0 <= y <= self.height_cm and 0 <= z <= WORKSPACE_MAX_Z_CM):
+                return ActionResult(False, f"target is outside the {WORKSPACE_WIDTH_CM:g} x {WORKSPACE_HEIGHT_CM:g} x "
+                                           f"{WORKSPACE_MAX_Z_CM:g} cm workspace")
+            target = workspace_target_m(x, y, z, self.table_z)
+            orientation = self._orientation
+            prev_round_err_m = None
+            error = math.inf
+            orientation_error = math.inf
+            for _round in range(self.move_max_rounds):
+                joints = self._solve_ik(target, orientation)
+                if len(joints) >= len(self.arm_joints):
+                    try:
+                        min_tip_cm = self._predicted_min_tip_z_above_table_cm(joints)
+                    except Exception as exc:  # fail closed: the guard is a safety invariant
+                        return ActionResult(False, f"move rejected: fingertip clearance check failed "
+                                                   f"({type(exc).__name__}: {exc})")
+                    if min_tip_cm < self.min_tip_clearance_cm:
+                        return ActionResult(False,
+                            f"move rejected before execution: predicted fingertip height {min_tip_cm:.2f} cm "
+                            f"above the table (minimum {self.min_tip_clearance_cm:.2f} cm); increase z_cm")
+                for joint, q in zip(self.arm_joints, joints[:len(self.arm_joints)]):
+                    self._session.set_joint_target(joint, q)
+                prev_block_err_m = None
+                for _block in range(self.move_settle_blocks):
+                    self._advance(MOVE_BLOCK_S)   # first block == the pre-rounds behaviour
+                    position, quaternion = self._ee_pose()
+                    error = math.dist(position, target)
+                    orientation_error = _orientation_error_deg(quaternion, orientation)
+                    # Both gates must pass; orientation is judged only when position passes.
+                    if _move_accepted(error, orientation_error, self.move_tolerance_m,
+                                      self.move_orientation_tolerance_deg):
+                        return ActionResult(True, f"Panda arm reached target (position error {error * 100:.1f} cm, "
+                                                  f"orientation error {orientation_error:.1f} deg)")
+                    if error <= self.move_tolerance_m:
+                        break  # position passes, orientation fails -> next re-IK round
+                    if prev_block_err_m is not None and (prev_block_err_m - error) * 100 < self.move_stall_cm:
+                        break  # settling stalled -> fresh IK round
+                    prev_block_err_m = error
+                if error <= self.move_tolerance_m:
+                    continue  # orientation-only failure: all rounds before terminal reject
+                if prev_round_err_m is not None and (prev_round_err_m - error) * 100 < self.move_stall_cm:
+                    break  # re-IK stopped helping -> reject below
+                prev_round_err_m = error
+            if error > self.move_tolerance_m:
+                return ActionResult(False, f"move failed: end-effector position error {error * 100:.1f} cm "
+                                           f"exceeds 2.0 cm")
+            return ActionResult(False, f"move failed: end-effector orientation error {orientation_error:.1f} deg "
+                                       f"exceeds {self.move_orientation_tolerance_deg:.1f} deg "
+                                       f"(position error {error * 100:.1f} cm)")
+        if action.kind == "gripper" and action.state in ("open", "closed"):
+            if action.state == "closed" and (self.held is not None or self._grasp_constraint is not None):
+                held_id = self.held.object_id if self.held is not None else "an object"
+                return ActionResult(False, f"grasp failed: gripper already holding {held_id}; "
+                                           f"open the gripper before closing again")
+            width = GRIPPER_OPEN_M if action.state == "open" else GRIPPER_CLOSED_M
+            for joint in self.gripper_joints:
+                self._session.set_joint_target(joint, width)
+            self._advance(GRIPPER_SETTLE_S)
+            if action.state == "closed":
+                candidates = self._grasp_candidates()
+                if len(candidates) == 0:
+                    return ActionResult(False, "grasp failed: gripper closed without both fingers "
+                                               "contacting a single scene object")
+                if len(candidates) > 1:
+                    return ActionResult(False, "grasp failed: gripper closed with both fingers contacting "
+                                               "multiple scene objects (ambiguous grasp)")
+                # Contact is required first; the force sensor then carries the object as a
+                # rigid link (a dynamic body, never frozen) exactly like PyBullet's fixed constraint.
+                held = candidates[0]
+                self._release_grasp()   # defensive: at most one attachment can ever exist
+                self.held = held
+                self._grasp_constraint = self._attach(held)
+            else:
+                self._release_grasp()   # fingers open while still attached, then the object is released
+            return ActionResult(True, "parallel jaw gripper " + action.state)
+        return ActionResult(False, "unknown or malformed action")
+
+    def _grasp_candidates(self) -> list[SimObject]:
+        """Scene objects contacted by BOTH pads (a single pad touching is not a grasp)."""
+        pads = set(self.pads)
+        contacting: dict[int, set[int]] = {}
+        for pad in self.pads:
+            for first, second in self._session.contact_pairs(pad):
+                other = second if first == pad else first
+                if other in self.body_colors:
+                    contacting.setdefault(other, set()).add(pad)
+        return [o for o in self.objects if pads <= contacting.get(o.body_id, set())]
+
+    def _attach(self, obj: SimObject) -> int:
+        """Rigidly carry ``obj`` through a force sensor parented to the hand; returns the sensor handle."""
+        session = self._session
+        sensor = self._track(session.create_force_sensor())
+        session.set_object_parent(sensor, self.hand, False)
+        session.set_object_position(sensor, GRASP_SENSOR_IN_HAND_M, self.hand)
+        session.set_object_parent(obj.body_id, sensor, True)
+        self._attached_body_id = int(obj.body_id)
+        return sensor
+
+    def _release_grasp(self) -> None:
+        """Detach the held object from its force sensor (keep-in-place) and clear the grasp state."""
+        if self._grasp_constraint is not None:
+            if self._attached_body_id is not None:
+                self._session.set_object_parent(self._attached_body_id, self._session.sim.handle_world, True)
+            self._session.remove_objects([self._grasp_constraint])
+            self._untrack(self._grasp_constraint)
+            self._grasp_constraint = None
+        self._attached_body_id = None
+        self.held = None
+
+    # -- lifecycle --------------------------------------------------------------------
+    def reset(self) -> None:
+        """Stop, remove everything this instance created, and rebuild the scene from the same object list."""
+        self._ensure_usable("reset")
+        self._teardown(close_session=False)
+        self._build()
+
+    def close(self) -> None:
+        """Stop the simulation, remove exactly the tracked handles and the arm model, and disconnect.
+
+        Idempotent.  A cleanup failure is reported (as ``RuntimeError``) after every stage
+        has been attempted.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self._teardown()
+
+    def _ensure_usable(self, operation: str) -> None:
+        if self._closed:
+            raise RuntimeError(f"cannot {operation} a closed CoppeliaTableSim")
+
+    def _teardown_after_failure(self, exc: Exception) -> None:
+        try:
+            self._teardown()
+        except RuntimeError as cleanup_exc:
+            raise RuntimeError(f"{exc}; cleanup after this failure also failed: {cleanup_exc}") from exc
+        raise exc
+
+    def _teardown(self, close_session: bool = True) -> None:
+        session = self._session
+        errors: list[str] = []
+        if session.sim is not None:
+            for stage in self._teardown_stages():
+                try:
+                    stage()
+                except RuntimeError as cleanup_exc:
+                    errors.append(f"{stage.__name__}: {cleanup_exc}")
+        self.objects, self.body_colors = [], {}
+        self.held = self._grasp_constraint = self._attached_body_id = None
+        self._tracked = []
+        self.robot = self.ee_link = self.hand = self.table = None
+        self.arm_joints, self.gripper_joints, self.pads = [], [], []
+        self.camera = self.wrist_camera = None
+        self._ik = None
+        self.simulator_version = None
+        if close_session:
+            session.close()
+        if errors:
+            raise RuntimeError("CoppeliaTableSim cleanup failed: " + "; ".join(errors))
+
+    def _teardown_stages(self):
+        session = self._session
+        yield session.stop_and_wait
+        # Tracked handles first: some (the wrist sensors) are parented inside the model tree
+        # and would vanish with the model, making a second removal fail.
+        yield lambda: session.remove_objects(list(self._tracked))
+        if self.robot is not None:
+            yield lambda: session.remove_model(self.robot)
+        if self._ik is not None:
+            yield lambda: session.ik_erase(self._ik[0])
+
+    def __enter__(self) -> "CoppeliaTableSim":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()

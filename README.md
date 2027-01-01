@@ -29,6 +29,18 @@ Run the full live model matrix with `.venv/bin/python -m benchmarks.live_evaluat
 
 `roboarm.harness.run_episode` is the shared model/simulator episode interface. The standalone harness module, CLI, and benchmark adapters all delegate to it; model ID and modality defaults live in `roboarm/settings.py`.
 
+### CoppeliaSim backend (optional)
+
+`roboarm/coppelia_sim.py` adds a second, duck-typed simulator backend (`CoppeliaTableSim`) that
+mirrors the PyBullet `TableSim` surface (same workspace, `execute` semantics and detail
+strings, RGB + metric depth + segmentation frames, `read_state()`). It stays out of the default
+path and out of CI. To try it locally: install the ZMQ remote API client with
+`.venv/bin/pip install -r requirements-coppelia.txt`, start CoppeliaSim Edu 4.10.0 rev0 with its
+ZMQ remote API add-on (headless recipe and the setup guide are documented in the upcoming
+`docs/COPPELIASIM_SETUP.md`), then run `.venv/bin/python -m benchmarks.coppelia_smoke`, pass
+`sim_factory` to `roboarm.evaluation.evaluate_scenario`, or run the opt-in live tests with
+`ROBOARM_COPPELIA_TEST=1 .venv/bin/python -m unittest tests.test_coppelia_live`.
+
 ## Run logs and artifacts
 
 Every `--model` CLI run (headless or `--gui`) automatically writes a timestamped run directory and prints its path (`run_artifacts=...`) at start and end:

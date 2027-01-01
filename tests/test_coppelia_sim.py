@@ -1,0 +1,1660 @@
+"""Fake remote client tests for ``roboarm.coppelia_sim`` (no CoppeliaSim app, no zmq package).
+
+``FakeRemoteClient`` is a compact in-memory model of the CoppeliaSim surface the backend
+uses: a handle registry with a parent/pose hierarchy, a code-built Panda chain with
+modified-DH kinematics and a damped-least-squares ``simIK`` stand-in, a stepping clock,
+AABB contacts, gravity-settled cuboids and ray-cast vision buffers (RGB, planar depth and
+colour-coded handles) rendered in CoppeliaSim's sensor convention (bottom-up rows, image
+right = sensor -x, image up = sensor +y).  Every remote call is recorded in ``client.calls``
+as ``(function, args)`` so tests assert call order and step accounting.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict
+import json
+import math
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from benchmarks import coppelia_smoke
+from roboarm import coppelia_sim as cs
+from roboarm.constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
+from roboarm.evaluation import evaluate_scenario
+from roboarm.perception import BACKGROUND_SEGMENTATION_ID, perceive
+from roboarm.scenarios import make_scenario
+from roboarm.sim import TableSim
+from roboarm.state import SimState
+from roboarm.types import Action, ActionResult, ObjectEstimate
+from roboarm.verification import PLACEMENT_SETTLE_STEPS, verify_placement
+
+DEFAULT_SCENE = (("blue-cube", "blue", 35, 16, 5), ("red-cube", "red", 42, 42, 8))
+# A fake application directory holding an (empty) Panda model file, so the backend's
+# local "model file exists" check passes without a CoppeliaSim install.
+APP_DIR = tempfile.mkdtemp(prefix="roboarm-fake-coppelia-")
+PANDA_MODEL = os.path.join(APP_DIR, cs.PANDA_MODEL_RELATIVE_PATH)
+os.makedirs(os.path.dirname(PANDA_MODEL), exist_ok=True)
+open(PANDA_MODEL, "wb").close()
+open(os.path.join(APP_DIR, "coppeliaSim"), "wb").close()   # the reported executable path exists
+
+
+# --------------------------------------------------------------------------------------
+# Quaternion/transform helpers for the fake (xyzw, matching the remote API)
+# --------------------------------------------------------------------------------------
+
+def _quat_mul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return np.array([aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx,
+                     aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz])
+
+
+def _quat_conj(q):
+    return np.array([-q[0], -q[1], -q[2], q[3]])
+
+
+def _quat_to_mat(q):
+    x, y, z, w = q
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def _mat_to_quat(R):
+    t = float(np.trace(R))
+    if t > 0:
+        s = math.sqrt(t + 1.0) * 2
+        return np.array([(R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s, 0.25 * s])
+    i = int(np.argmax(np.diag(R)))
+    if i == 0:
+        s = math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2
+        return np.array([0.25 * s, (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s, (R[2, 1] - R[1, 2]) / s])
+    if i == 1:
+        s = math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2
+        return np.array([(R[0, 1] + R[1, 0]) / s, 0.25 * s, (R[1, 2] + R[2, 1]) / s, (R[0, 2] - R[2, 0]) / s])
+    s = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2
+    return np.array([(R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s, (R[1, 0] - R[0, 1]) / s])
+
+
+def _euler_quat(euler):
+    """CoppeliaSim Euler angles (alpha, beta, gamma) -> Rx(alpha) * Ry(beta) * Rz(gamma)."""
+    alpha, beta, gamma = euler
+    qx = np.array([math.sin(alpha / 2), 0, 0, math.cos(alpha / 2)])
+    qy = np.array([0, math.sin(beta / 2), 0, math.cos(beta / 2)])
+    qz = np.array([0, 0, math.sin(gamma / 2), math.cos(gamma / 2)])
+    return _quat_mul(_quat_mul(qx, qy), qz)
+
+
+def _transform(pos, quat):
+    T = np.eye(4)
+    T[:3, :3] = _quat_to_mat(quat)
+    T[:3, 3] = pos
+    return T
+
+
+def _rotvec(R):
+    angle = math.acos(max(-1.0, min(1.0, (float(np.trace(R)) - 1) / 2)))
+    if angle < 1e-12:
+        return np.zeros(3)
+    axis = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]]) / (2 * math.sin(angle))
+    return axis * angle
+
+
+def _joint_motion(joint_type, q, revolute, prismatic):
+    T = np.eye(4)
+    if joint_type == prismatic:
+        T[2, 3] = q
+    else:
+        T[:3, :3] = _quat_to_mat(_euler_quat((0, 0, q)))
+    return T
+
+
+# --------------------------------------------------------------------------------------
+# The fake remote client
+# --------------------------------------------------------------------------------------
+
+class _Const:
+    """Remote-API constants with their simConst.h values."""
+    handle_world, handle_all, handle_scene = -1, -2, -12
+    handleflag_axis = 0x0040000000000000
+    object_shape_type, object_joint_type, object_dummy_type = 0, 1, 4
+    object_visionsensor_type, object_forcesensor_type, object_script_type = 9, 12, 17
+    joint_revolute, joint_prismatic = 10, 11
+    jointmode_dynamic, jointdynctrl_position = 5, 8
+    jointintparam_dynctrlmode = 2039
+    shapeintparam_static, shapeintparam_respondable = 3003, 3004
+    colorcomponent_ambient_diffuse = 0
+    primitiveshape_cuboid = 3
+    visionintparam_render_mode = 1017
+    simulation_stopped, simulation_advancing, simulation_advancing_abouttostop = 0x00, 0x10, 0x10 | 0x05
+    simulation_advancing_running = 0x11
+    intparam_dynamic_engine, intparam_program_full_version = 8, 39
+    intparam_program_version, intparam_program_revision = 1, 30
+    floatparam_simulation_time_step = 1
+    stringparam_application_path = 0
+
+
+class _ZmqAgain(Exception):
+    """Stand-in for ``zmq.error.Again`` (receive timeout) without importing zmq."""
+    __module__ = "zmq.error"
+
+
+_ZmqAgain.__name__ = _ZmqAgain.__qualname__ = "Again"
+
+
+class _Obj:
+    def __init__(self, type_, alias, parent=-1, pos=(0, 0, 0), quat=(0, 0, 0, 1)):
+        self.type, self.alias, self.parent = type_, alias, parent
+        self.local_pos, self.local_quat = np.array(pos, dtype=float), np.array(quat, dtype=float)
+        self.int_params: dict[int, int] = {}
+        self.float_params: dict[int, float] = {}
+        self.mass, self.color, self.sizes = 0.0, (0.5, 0.5, 0.5), (0.0, 0.0, 0.0)
+        self.joint_type, self.interval, self.joint_pos, self.joint_target = None, (0.0, 1.0), 0.0, 0.0
+        self.joint_vel, self.velocity, self.free_velocity_z = 0.0, (np.zeros(3), np.zeros(3)), 0.0
+        self.explicit, self.render_mode, self.image, self.depth = 0, 0, None, None
+        self.res, self.near, self.far, self.angle = (256, 256), 0.01, 1.0, math.pi / 2
+
+    @property
+    def is_joint(self):
+        return self.type == _Const.object_joint_type
+
+    @property
+    def is_shape(self):
+        return self.type == _Const.object_shape_type and self.sizes[2] > 0
+
+    @property
+    def respondable(self):
+        return self.is_shape and bool(self.int_params.get(_Const.shapeintparam_respondable, 1))
+
+    @property
+    def static(self):
+        return bool(self.int_params.get(_Const.shapeintparam_static, 1))
+
+
+class _FakeSimIK:
+    """Damped-least-squares IK over the fake's Panda chain; never writes the scene."""
+    constraint_pose, handle_world, method_damped_least_squares = 1, -1, 0
+    result_success = 0
+
+    def __init__(self, client):
+        self._client = client
+        self.env = None
+
+    def createEnvironment(self):
+        self.env = SimpleNamespace(q=None, joints=None, tip=None, target=None, flange=None, calc=None)
+        return 7
+
+    def createGroup(self, env):
+        return 3
+
+    def addElementFromScene(self, env, group, base, tip, target, constraints):
+        sim = self._client.sim
+        arm = [j for j in sim.getObjectsInTree(base, _Const.object_joint_type, 0)
+               if sim.getJointType(j) == _Const.joint_revolute]
+        self.env.joints = arm
+        self.env.q = {j: sim.objects[j].joint_pos for j in arm}
+        self.env.flange = np.linalg.inv(sim.fk(arm[-1])) @ sim.fk(tip)   # rigid: last joint frame -> tip
+        self.env.target = None
+        sim_to_ik = {h: 1000 + h for h in arm + [tip, target]}
+        return 0, sim_to_ik, {v: k for k, v in sim_to_ik.items()}
+
+    def setGroupCalculation(self, env, group, method, damping, max_iterations):
+        self.env.calc = (method, damping, max_iterations)
+
+    def syncFromSim(self, env, groups):
+        for j in self.env.joints:
+            self.env.q[j] = self._client.sim.objects[j].joint_pos
+
+    def setObjectPose(self, env, handle, pose, rel):
+        self.env.target = _transform(pose[:3], pose[3:7])
+
+    def handleGroup(self, env, group, options=None):
+        sim, knobs = self._client.sim, self._client.knobs
+        if knobs.get("ik_fail"):
+            return 1, 0, [1.0, 1.0]
+        target = self.env.target
+        p_target = target[:3, 3] + np.asarray(knobs.get("ik_position_bias_m", (0.0, 0.0, 0.0)))
+        R_target = target[:3, :3]
+        if knobs.get("ik_orientation_bias_deg"):
+            angle = math.radians(knobs["ik_orientation_bias_deg"])
+            about_z = np.array([[math.cos(angle), -math.sin(angle), 0], [math.sin(angle), math.cos(angle), 0], [0, 0, 1]])
+            R_target = about_z @ R_target
+        q = dict(self.env.q)
+        _method, damping, max_iterations = self.env.calc
+        for _ in range(max_iterations):
+            T = self._tip(q)
+            error = np.concatenate([p_target - T[:3, 3], _rotvec(R_target @ T[:3, :3].T)])
+            if np.linalg.norm(error[:3]) < 1e-6 and np.linalg.norm(error[3:]) < 1e-5:
+                break
+            J = np.zeros((6, len(q)))
+            for i, j in enumerate(self.env.joints):
+                frame = sim.fk(j, q)
+                J[:3, i] = np.cross(frame[:3, 2], T[:3, 3] - frame[:3, 3])
+                J[3:, i] = frame[:3, 2]
+            dq = J.T @ np.linalg.solve(J @ J.T + damping ** 2 * np.eye(6), error)
+            for j, step in zip(self.env.joints, np.clip(dq, -0.3, 0.3)):
+                q[j] = float(np.clip(q[j] + step, -3.5, 3.5))
+        self.env.q = q
+        T = self._tip(q)
+        return 0, 0, [float(np.linalg.norm(p_target - T[:3, 3])), 0.0]
+
+    def _tip(self, q):
+        last = self.env.joints[-1]
+        return self._client.sim.fk(last, q) @ self.env.flange
+
+    def getJointPosition(self, env, handle):
+        return self.env.q[handle - 1000]
+
+    def setJointPosition(self, env, handle, position):
+        self.env.q[handle - 1000] = float(position)
+
+    def getObjectPose(self, env, handle, rel):
+        T = self._tip(self.env.q)
+        return list(T[:3, 3]) + list(_mat_to_quat(T[:3, :3]))
+
+    def eraseEnvironment(self, env):
+        self.env = None
+
+
+class _FakeSim:
+    """The remote ``sim`` namespace over an in-memory scene."""
+    # Panda modified-DH parameters (a[i-1], d[i], alpha[i-1]) of the canned model tree.
+    _PANDA_DH = ((0.0, 0.333, 0.0), (0.0, 0.0, -math.pi / 2), (0.0, 0.316, math.pi / 2), (0.0825, 0.0, math.pi / 2),
+                 (-0.0825, 0.384, -math.pi / 2), (0.0, 0.0, math.pi / 2), (0.088, 0.0, math.pi / 2))
+
+    def __init__(self, client):
+        self._client = client
+        self.objects: dict[int, _Obj] = {}
+        self._next_handle = 1
+        self.state = _Const.simulation_stopped
+        self.time, self.dt, self.stepping, self.engine = 0.0, 0.05, 0, 0
+        self.int_params = {_Const.intparam_program_full_version: 4010000, _Const.intparam_program_version: 41000,
+                           _Const.intparam_program_revision: 0}
+        self.string_params = {_Const.stringparam_application_path: os.path.join(client.app_dir, "coppeliaSim")}
+        self._prev_world: dict[int, tuple] = {}
+        self.stop_polls = 0
+
+    # -- registry -----------------------------------------------------------------------
+    def _new(self, obj):
+        handle = self._next_handle
+        self._next_handle += 1
+        self.objects[handle] = obj
+        return handle
+
+    def _get(self, handle):
+        try:
+            return self.objects[int(handle)]
+        except KeyError:
+            raise Exception("Object does not exist. (in function 'sim.getObject')") from None
+
+    def _children(self, handle):
+        return [h for h, o in self.objects.items() if o.parent == int(handle)]
+
+    def _descendants(self, handle):
+        out = []
+        for child in self._children(handle):
+            out.append(child)
+            out.extend(self._descendants(child))
+        return out
+
+    def fk(self, handle, joint_positions=None):
+        """World transform of ``handle``; a joint's frame is its MOVING frame and its children
+        ride on it.  ``joint_positions`` overrides joint positions (used by the IK stand-in)."""
+        chain, h = [], int(handle)
+        while h != -1:
+            chain.append(h)
+            h = self.objects[h].parent
+        T = np.eye(4)
+        for h in reversed(chain):
+            o = self.objects[h]
+            local = _transform(o.local_pos, o.local_quat)
+            if o.is_joint:
+                q = o.joint_pos if joint_positions is None or h not in joint_positions else joint_positions[h]
+                local = local @ _joint_motion(o.joint_type, q, _Const.joint_revolute, _Const.joint_prismatic)
+            T = T @ local
+        return T
+
+    def world_pose(self, handle):
+        T = self.fk(handle)
+        return T[:3, 3].copy(), _mat_to_quat(T[:3, :3])
+
+    def _set_world(self, handle, position, quat):
+        o = self.objects[handle]
+        parent = np.eye(4) if o.parent == -1 else self.fk(o.parent)
+        local = np.linalg.inv(parent) @ _transform(position, quat)
+        o.local_pos, o.local_quat = local[:3, 3].copy(), _mat_to_quat(local[:3, :3])
+
+    def world_aabb(self, handle):
+        position, quat = self.world_pose(handle)
+        rotation = _quat_to_mat(quat)
+        half = np.asarray(self.objects[handle].sizes) / 2
+        corners = np.array([rotation @ (half * np.array(sign)) + position for sign in
+                            ((sx, sy, sz) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1))])
+        return corners.min(axis=0), corners.max(axis=0)
+
+    # -- lifecycle -----------------------------------------------------------------------
+    def getSimulationState(self):
+        if self.stop_polls > 0:
+            self.stop_polls -= 1
+            if self.stop_polls == 0:
+                self.state = _Const.simulation_stopped
+            return _Const.simulation_advancing_abouttostop
+        return self.state
+
+    def getSimulationTime(self):
+        return self.time
+
+    def setStepping(self, enable):
+        self.stepping += 1 if enable else -1
+        return self.stepping - 1
+
+    def startSimulation(self):
+        if self.state != _Const.simulation_stopped:
+            raise Exception("Simulation is already running.")
+        self.state = _Const.simulation_advancing_running
+        self.time = 0.0
+        self._snapshot()
+
+    def stopSimulation(self):
+        if self.state == _Const.simulation_stopped:
+            return
+        self.stepping = 0
+        self.stop_polls = self._client.knobs.get("stop_delay_polls", 0)
+        self.state = _Const.simulation_advancing_abouttostop if self.stop_polls else _Const.simulation_stopped
+
+    def step(self):
+        if self.state == _Const.simulation_stopped or self.stepping <= 0:
+            return
+        rate = self._client.knobs.get("converge_rate", 0.5)
+        for o in self.objects.values():
+            if o.is_joint:
+                new = o.joint_pos + rate * (o.joint_target - o.joint_pos)
+                o.joint_vel, o.joint_pos = (new - o.joint_pos) / self.dt, new
+        for handle, o in self.objects.items():
+            if o.is_shape and not o.static and o.parent == -1:   # free dynamic cuboid: settle onto the table
+                position, quat = self.world_pose(handle)
+                over_table = abs(position[0] - 0.45) <= 0.30 and abs(position[1]) <= 0.30
+                if over_table and position[2] - o.sizes[2] / 2 > TABLE_Z_M + 1e-9:
+                    o.free_velocity_z -= 9.81 * self.dt
+                    position = position.copy()
+                    position[2] += o.free_velocity_z * self.dt
+                    if position[2] - o.sizes[2] / 2 <= TABLE_Z_M:
+                        position[2], o.free_velocity_z = TABLE_Z_M + o.sizes[2] / 2, 0.0
+                    self._set_world(handle, position, quat)
+        self.time += self.dt
+        self._snapshot()
+
+    def _snapshot(self):
+        for handle, o in self.objects.items():
+            position, quat = self.world_pose(handle)
+            previous = self._prev_world.get(handle)
+            if previous is not None and self.state != _Const.simulation_stopped:
+                o.velocity = ((position - previous[0]) / self.dt,
+                              _rotvec(_quat_to_mat(quat) @ _quat_to_mat(previous[1]).T) / self.dt)
+            self._prev_world[handle] = (position, quat)
+
+    def setFloatParam(self, param, value):
+        if param != _Const.floatparam_simulation_time_step:
+            raise Exception("unknown float parameter")
+        self.dt = float(value)
+
+    def getFloatParam(self, param):
+        return self.dt
+
+    def setInt32Param(self, param, value):
+        if param != _Const.intparam_dynamic_engine:
+            raise Exception("unknown int32 parameter")
+        self.engine = int(value)
+
+    def getInt32Param(self, param):
+        return self.engine if param == _Const.intparam_dynamic_engine else self.int_params[param]
+
+    def getStringParam(self, param):
+        return self.string_params[param]
+
+    # -- creation / removal ------------------------------------------------------------
+    def createPrimitiveShape(self, primitive_type, sizes, options):
+        if primitive_type != _Const.primitiveshape_cuboid:
+            raise Exception("unsupported primitive in the fake")
+        obj = _Obj(_Const.object_shape_type, "Cuboid")
+        obj.sizes = tuple(float(s) for s in sizes)
+        return self._new(obj)
+
+    def createDummy(self, size):
+        return self._new(_Obj(_Const.object_dummy_type, "Dummy"))
+
+    def createJoint(self, joint_type, mode, options, sizes):
+        obj = _Obj(_Const.object_joint_type, "Joint")
+        obj.joint_type = joint_type
+        return self._new(obj)
+
+    def createForceSensor(self, options, int_params, float_params):
+        if len(int_params) != 5 or len(float_params) != 5:
+            raise Exception("createForceSensor: wrong parameter count")
+        return self._new(_Obj(_Const.object_forcesensor_type, "ForceSensor"))
+
+    def createVisionSensor(self, options, int_params, float_params, buffer):
+        if options != 2 or len(int_params) != 6 or len(float_params) != 11:
+            raise Exception("createVisionSensor: wrong options or parameter count")
+        obj = _Obj(_Const.object_visionsensor_type, "VisionSensor")
+        obj.res = (int(int_params[0]), int(int_params[1]))
+        obj.near, obj.far = float(float_params[0]), float(float_params[1])
+        # The perspective angle is the fov of the LARGER axis; the renderer wants the vertical one.
+        larger, smaller = max(obj.res), min(obj.res)
+        obj.angle = 2 * math.atan(math.tan(float(float_params[2]) / 2) * smaller / larger)
+        return self._new(obj)
+
+    def loadModel(self, path):
+        if not path.endswith("FrankaEmikaPanda.ttm"):
+            raise Exception(f"Failed to open file '{path}'")
+        root = self._new(_Obj(_Const.object_shape_type, "Franka"))
+        self._new(_Obj(_Const.object_script_type, "Script", root))
+        parent = root
+        for index, (a, d, alpha) in enumerate(self._PANDA_DH):
+            link = self._new(_Obj(_Const.object_shape_type, f"link{index + 1}_resp", parent))
+            joint = _Obj(_Const.object_joint_type, f"joint{index + 1}", link, (a, 0, d), _euler_quat((alpha, 0, 0)))
+            joint.joint_type = _Const.joint_revolute
+            parent = self._new(joint)
+        self._new(_Obj(_Const.object_forcesensor_type, "connection", parent, (0, 0, 0.107)))
+        return root
+
+    def removeObjects(self, handles):
+        for handle in handles:
+            self._get(handle)
+            for h in [int(handle)] + self._descendants(int(handle)):
+                del self.objects[h]
+
+    def removeModel(self, root):
+        self._get(root)
+        for h in [int(root)] + self._descendants(int(root)):
+            del self.objects[h]
+
+    def getObjectsInTree(self, tree_base, object_type, options):
+        handles = list(self.objects) if tree_base == _Const.handle_scene else [int(tree_base)] + self._descendants(int(tree_base))
+        return [h for h in handles if object_type == _Const.handle_all or self.objects[h].type == object_type]
+
+    # -- properties ---------------------------------------------------------------------
+    def setObjectAlias(self, handle, alias):
+        self._get(handle).alias = alias
+
+    def getObjectAlias(self, handle, options=-1):
+        o = self._get(handle)
+        if options in (-1, 0):
+            return o.alias
+        names, h = [], int(handle)
+        while h != -1:
+            names.append(self.objects[h].alias)
+            h = self.objects[h].parent
+        return "/" + "/".join(reversed(names))
+
+    def getObjectType(self, handle):
+        return self._get(handle).type
+
+    def getJointType(self, handle):
+        return self._get(handle).joint_type
+
+    def setJointInterval(self, handle, cyclic, interval):
+        o = self._get(handle)
+        o.interval = (float(interval[0]), float(interval[0]) + float(interval[1]))
+
+    def getJointInterval(self, handle):
+        o = self._get(handle)
+        return False, [o.interval[0], o.interval[1] - o.interval[0]]
+
+    def setJointMode(self, handle, mode):
+        self._get(handle).int_params["mode"] = mode
+
+    def setJointMaxForce(self, handle, force):
+        self._get(handle).int_params["max_force"] = float(force)
+
+    def setJointTargetPosition(self, handle, position):
+        self._get(handle).joint_target = float(position)
+
+    def getJointPosition(self, handle):
+        return self._get(handle).joint_pos
+
+    def getJointVelocity(self, handle):
+        return self._get(handle).joint_vel
+
+    def setShapeMass(self, handle, mass):
+        self._get(handle).mass = float(mass)
+
+    def getShapeMass(self, handle):
+        return self._get(handle).mass
+
+    def setShapeColor(self, handle, color_name, component, rgb):
+        if color_name is not None or component != _Const.colorcomponent_ambient_diffuse or len(rgb) != 3:
+            raise Exception("setShapeColor: unsupported arguments in the fake")
+        self._get(handle).color = tuple(float(c) for c in rgb)
+
+    def setObjectInt32Parameter(self, handle, param, value):
+        self._get(handle).int_params[int(param)] = int(value)
+
+    def getObjectInt32Parameter(self, handle, param):
+        value = self._get(handle).int_params.get(int(param))
+        return (0, 0) if value is None else (1, value)
+
+    def setObjectFloatParameter(self, handle, param, value):
+        self._get(handle).float_params[int(param)] = float(value)
+
+    def getObjectFloatParameter(self, handle, param):
+        value = self._get(handle).float_params.get(int(param))
+        return (0, 0.0) if value is None else (1, value)
+
+    def getShapeBB(self, handle):
+        return list(self._get(handle).sizes), [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+    # -- poses --------------------------------------------------------------------------
+    def getObjectPosition(self, handle, relative_to):
+        position, _quat = self.world_pose(handle)
+        if relative_to == _Const.handle_world:
+            return list(position)
+        base_pos, base_quat = self.world_pose(relative_to)
+        return list(_quat_to_mat(_quat_conj(base_quat)) @ (position - base_pos))
+
+    def getObjectQuaternion(self, handle, relative_to):
+        _position, quat = self.world_pose(handle)
+        if relative_to == _Const.handle_world:
+            return list(quat)
+        _p, base_quat = self.world_pose(relative_to)
+        return list(_quat_mul(_quat_conj(base_quat), quat))
+
+    def getObjectPose(self, handle, relative_to):
+        return self.getObjectPosition(handle, relative_to) + self.getObjectQuaternion(handle, relative_to)
+
+    def setObjectPosition(self, handle, position, relative_to):
+        current_pos, current_quat = self.world_pose(handle)
+        position = np.asarray(position, dtype=float)
+        if relative_to != _Const.handle_world:
+            base_pos, base_quat = self.world_pose(relative_to)
+            position = base_pos + _quat_to_mat(base_quat) @ position
+        self._set_world(int(handle), position, current_quat)
+
+    def setObjectOrientation(self, handle, euler, relative_to):
+        current_pos, _q = self.world_pose(handle)
+        quat = _euler_quat(euler)
+        if relative_to != _Const.handle_world:
+            _p, base_quat = self.world_pose(relative_to)
+            quat = _quat_mul(base_quat, quat)
+        self._set_world(int(handle), current_pos, quat)
+
+    def setObjectPose(self, handle, pose, relative_to):
+        position, quat = np.asarray(pose[:3], dtype=float), np.asarray(pose[3:7], dtype=float)
+        if relative_to != _Const.handle_world:
+            base_pos, base_quat = self.world_pose(relative_to)
+            position = base_pos + _quat_to_mat(base_quat) @ position
+            quat = _quat_mul(base_quat, quat)
+        self._set_world(int(handle), position, quat)
+
+    def setObjectParent(self, handle, parent, keep_in_place):
+        o = self._get(handle)
+        world = self.world_pose(handle) if keep_in_place else None
+        if int(parent) != -1:
+            self._get(parent)
+        o.parent = int(parent)
+        if world is not None:
+            self._set_world(int(handle), world[0], world[1])
+
+    def getObjectVelocity(self, handle):
+        if handle & _Const.handleflag_axis:
+            handle &= ~_Const.handleflag_axis
+        linear, angular = self._get(handle).velocity
+        return list(linear), list(angular)
+
+    # -- contacts -----------------------------------------------------------------------
+    def getContactInfo(self, dynamic_pass, object_handle, index):
+        lo, hi = self.world_aabb(object_handle)
+        pairs = []
+        for other, o in self.objects.items():
+            if other == int(object_handle) or not o.respondable:
+                continue
+            olo, ohi = self.world_aabb(other)
+            if np.all(lo - 5e-4 <= ohi) and np.all(olo <= hi + 5e-4):
+                pairs.append(sorted((int(object_handle), other)))
+        pairs.sort()
+        if index >= len(pairs):
+            return [], [], [], []
+        other_lo, other_hi = self.world_aabb(pairs[index][1])
+        mid = (np.maximum(lo, other_lo) + np.minimum(hi, other_hi)) / 2
+        return pairs[index], list(mid), [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]
+
+    # -- vision -------------------------------------------------------------------------
+    def setExplicitHandling(self, handle, flags):
+        self._get(handle).explicit = int(flags)
+
+    def handleVisionSensor(self, handle):
+        o = self._get(handle)
+        o.render_mode = o.int_params.get(_Const.visionintparam_render_mode, 0)
+        width, height = o.res
+        T = self.fk(handle)
+        focal = (height / 2) / math.tan(o.angle / 2)
+        rows, cols = np.indices((height, width))
+        u = (cols + 0.5 - width / 2) / focal
+        v = (height / 2 - rows - 0.5) / focal
+        origin, x_axis, y_axis, z_axis = T[:3, 3], T[:3, 0], T[:3, 1], T[:3, 2]
+        directions = z_axis + u[..., None] * -x_axis + v[..., None] * y_axis   # directions . z_axis == 1
+        best_t = np.full((height, width), np.inf)
+        best_handle = np.full((height, width), -1)
+        for h, obj in self.objects.items():
+            if not obj.is_shape:
+                continue
+            lo, hi = self.world_aabb(h)
+            t1, t2 = (lo - origin) / directions, (hi - origin) / directions
+            t_near = np.maximum(np.minimum(t1, t2).max(axis=-1), 0.0)
+            t_far = np.maximum(t1, t2).max(axis=-1)
+            hit = (t_far >= t_near) & (t_near < best_t)
+            best_t, best_handle = np.where(hit, t_near, best_t), np.where(hit, h, best_handle)
+        visible = np.isfinite(best_t) & (best_t >= o.near) & (best_t <= o.far)
+        o.depth = np.where(visible, best_t, o.far).astype(np.float32)
+        image = np.full((height, width, 3), (255, 255, 255) if o.render_mode == 2 else (235, 235, 240), dtype=np.uint8)
+        for h, obj in self.objects.items():
+            mask = best_handle == h
+            if mask.any():
+                color = ((h & 255, (h >> 8) & 255, (h >> 16) & 255) if o.render_mode == 2
+                         else tuple(int(round(c * 255)) for c in obj.color))
+                image[mask] = color
+        o.image = image
+
+    def getVisionSensorImg(self, handle, options=0, rgba_cut_off=0.0, pos=(0, 0), size=(0, 0)):
+        o = self._get(handle)
+        if o.image is None:
+            raise Exception("vision sensor image read before handleVisionSensor")
+        return o.image[::-1].tobytes(), [o.res[0], o.res[1]]
+
+    def getVisionSensorDepth(self, handle, options=0, pos=(0, 0), size=(0, 0)):
+        o = self._get(handle)
+        if o.depth is None:
+            raise Exception("vision sensor depth read before handleVisionSensor")
+        depth = o.depth if options & 1 else o.depth / o.far
+        return depth[::-1].astype("<f4").tobytes(), [o.res[0], o.res[1]]
+
+    @staticmethod
+    def unpackUInt8Table(data, start=0, count=0):
+        return list(data[start:start + count] if count else data[start:])
+
+    @staticmethod
+    def unpackFloatTable(data, start=0, count=0):
+        return list(struct.unpack(f"<{len(data) // 4}f", data))
+
+
+for _name in dir(_Const):
+    if not _name.startswith("_"):
+        setattr(_FakeSim, _name, getattr(_Const, _name))
+del _name
+
+
+def _logged(namespace, prefix, client):
+    """Proxy over a fake namespace: constants pass through, every call is recorded and may
+    be made to fail (``client.fail_on``) or time out (``client.timeout_on``)."""
+    proxy = SimpleNamespace()
+    for name in dir(namespace):
+        if name.startswith("__"):
+            continue
+        attr = getattr(namespace, name)
+        if name.startswith("_") or not callable(attr):
+            setattr(proxy, name, attr)
+            continue
+
+        def call(*args, _name=name, _attr=attr, **kwargs):
+            client.calls.append((_name, args))
+            key = f"{prefix}.{_name}"
+            if key in client.fail_on:
+                raise client.fail_on.pop(key)
+            if key in client.timeout_on:
+                client.timeout_on.remove(key)
+                raise _ZmqAgain("Resource temporarily unavailable")
+            return _attr(*args, **kwargs)
+        setattr(proxy, name, call)
+    return proxy
+
+
+class FakeRemoteClient:
+    """``RemoteAPIClient`` stand-in: ``require("sim")``/``require("simIK")`` return logged fakes.
+
+    ``knobs`` inject behaviour: ``ik_position_bias_m``, ``ik_orientation_bias_deg``, ``ik_fail``,
+    ``converge_rate``, ``stop_delay_polls``.  ``fail_on`` maps a remote call name
+    (``"sim.getObjectPose"``) to an exception raised on its next call; ``timeout_on`` lists
+    call names that raise a zmq-style receive timeout once.
+    """
+
+    def __init__(self, *, app_dir=None, **knobs):
+        self.knobs = knobs
+        self.fail_on: dict[str, Exception] = {}
+        self.timeout_on: list[str] = []
+        self.calls: list[tuple[str, tuple]] = []
+        self.app_dir = app_dir or APP_DIR
+        self.sim = _FakeSim(self)
+        self.simIK = _FakeSimIK(self)
+        self.required: list[str] = []
+
+    def require(self, name):
+        self.required.append(name)
+        namespaces = {"sim": (self.sim, "sim"), "simIK": (self.simIK, "simIK")}
+        if name not in namespaces:
+            raise Exception(f"No such function: require '{name}'")
+        namespace, prefix = namespaces[name]
+        return _logged(namespace, prefix, self)
+
+    def calls_named(self, name):
+        return [args for called, args in self.calls if called == name]
+
+
+def _build(client=None, objects=DEFAULT_SCENE, **kwargs):
+    client = FakeRemoteClient() if client is None else client
+    sim = cs.CoppeliaTableSim(objects, client=client, panda_model=PANDA_MODEL, **kwargs)
+    return sim, client
+
+
+def _steps(client):
+    return len(client.calls_named("step"))
+
+
+# --------------------------------------------------------------------------------------
+# Pure helpers
+# --------------------------------------------------------------------------------------
+
+class QuaternionHelperTests(unittest.TestCase):
+    def test_matrix_round_trip(self):
+        R = cs.quat_to_matrix(cs.target_orientation_quaternion((0, -1, 0)))
+        np.testing.assert_allclose(R, np.diag([-1.0, 1.0, -1.0]), atol=1e-12)
+        np.testing.assert_allclose(cs.quat_to_matrix(cs.matrix_to_quat(R)), R, atol=1e-12)
+
+    def test_shepperd_branches(self):
+        unit = np.array([0.3, -0.4, 0.5, 0.7]) / np.linalg.norm([0.3, -0.4, 0.5, 0.7])
+        for R in (np.diag([-1.0, 1.0, -1.0]), np.diag([1.0, -1.0, -1.0]), np.diag([-1.0, -1.0, 1.0]),
+                  cs.quat_to_matrix(unit)):
+            q = cs.matrix_to_quat(R)
+            self.assertAlmostEqual(float(np.linalg.norm(q)), 1.0, places=12)
+            np.testing.assert_allclose(cs.quat_to_matrix(q), R, atol=1e-12)
+            self.assertTrue(all(type(v) is float for v in q))
+
+    def test_transforms_match_pybullet_semantics(self):
+        position, quaternion = cs.invert_transform((1.0, 2.0, 3.0), (1.0, 0.0, 0.0, 0.0))
+        np.testing.assert_allclose(position, (-1.0, 2.0, 3.0))           # p.invertTransform gives the same
+        self.assertAlmostEqual(abs(sum(a * b for a, b in zip(quaternion, (1, 0, 0, 0)))), 1.0, places=12)
+        pos, orn = cs.multiply_transforms((0, 0, 1), (1, 0, 0, 0), (0, 1, 0), (0, 0, 0, 1))
+        np.testing.assert_allclose(pos, (0, -1, 1))
+        np.testing.assert_allclose(orn, (1, 0, 0, 0))
+        self.assertEqual(cs.rotate_vector((1, 0, 0, 0), (0, 1, 0)), (0.0, -1.0, 0.0))
+
+    def test_euler_matches_pybullet_convention(self):
+        np.testing.assert_allclose(cs.euler_from_quaternion((1, 0, 0, 0)), (math.pi, 0.0, 0.0), atol=1e-12)
+        q = (0.2173228415001287, -0.11317771168247476, 0.4482415174318178, 0.8596750142879865)
+        np.testing.assert_allclose(cs.euler_from_quaternion(q), (0.3, -0.4, 0.9), atol=1e-9)
+
+    def test_sensor_pose_looks_down_with_image_up_world_y(self):
+        pose = cs.sensor_pose((0.45, 0, 1.45), (0.45, 0, TABLE_Z_M), (0, 1, 0))
+        np.testing.assert_allclose(pose[:3], (0.45, 0, 1.45))
+        R = cs.quat_to_matrix(pose[3:])
+        np.testing.assert_allclose(R @ np.array([0, 0, 1.0]), (0, 0, -1), atol=1e-12)   # looks down
+        np.testing.assert_allclose(R @ np.array([0, 1.0, 0]), (0, 1, 0), atol=1e-12)    # image up = world +Y
+        np.testing.assert_allclose(R @ np.array([-1.0, 0, 0]), (1, 0, 0), atol=1e-12)   # image right = world +X
+        tilted = cs.sensor_pose((0, 0, 1), (0, 0, 0), (1, 0, 0))
+        np.testing.assert_allclose(cs.quat_to_matrix(tilted[3:]) @ np.array([0, 1.0, 0]), (1, 0, 0), atol=1e-12)
+
+    def test_target_orientation_maps_approach_and_closing_axis(self):
+        q = cs.target_orientation_quaternion((0, -1, 0))
+        np.testing.assert_allclose(q, (0, 1, 0, 0), atol=1e-12)
+        R = cs.quat_to_matrix(q)
+        np.testing.assert_allclose(R @ np.array([0, 0, 1.0]), (0, 0, -1), atol=1e-12)   # approach axis -> -Z
+        np.testing.assert_allclose(R @ np.array([0, -1.0, 0]), (0, -1, 0), atol=1e-12)  # closing axis along world Y
+        rotated = cs.target_orientation_quaternion((1.0, 0, 0))
+        R = cs.quat_to_matrix(rotated)
+        np.testing.assert_allclose(R @ np.array([1.0, 0, 0]), (0, 1, 0), atol=1e-12)    # rotated onto +Y
+        np.testing.assert_allclose(R @ np.array([0, 0, 1.0]), (0, 0, -1), atol=1e-12)
+
+    def test_pad_corners_tip_is_1_1_cm_past_the_ee_plane(self):
+        corners = cs.pad_corners_in_ee((0.0, 0.0))
+        self.assertEqual(len(corners), 16)
+        self.assertAlmostEqual(max(c[2] for c in corners), 0.011)
+        self.assertAlmostEqual(min(c[2] for c in corners), -0.043)
+        self.assertEqual(sorted({round(c[1], 4) for c in corners}), [-0.01, 0.0, 0.01])
+        opened = cs.pad_corners_in_ee((0.04, 0.04))
+        self.assertAlmostEqual(min(c[1] for c in opened), -0.05)
+        self.assertAlmostEqual(max(c[1] for c in opened), 0.05)
+
+    def test_lowest_point_and_decode(self):
+        z = cs.lowest_point_z((0.3, 0.0, 0.7), (0, 1, 0, 0), cs.pad_corners_in_ee((0, 0)))
+        self.assertAlmostEqual(z, 0.7 - 0.011)
+        image = np.array([[[255, 255, 255], [43, 0, 0]], [[1, 1, 0], [0, 2, 0]]], dtype=np.uint8)
+        np.testing.assert_array_equal(cs.decode_coded_image(image), [[BACKGROUND_SEGMENTATION_ID, 43], [257, 512]])
+        self.assertEqual(cs.decode_coded_image(image).dtype, np.int32)
+
+    def test_engine_code_and_workspace_target(self):
+        self.assertEqual(cs.engine_code("mujoco"), 4)
+        self.assertEqual(cs.engine_code("MuJoCo"), 4)
+        self.assertEqual(cs.engine_code("Bullet"), 0)
+        with self.assertRaises(ValueError):
+            cs.engine_code("ODE")
+        np.testing.assert_allclose(cs.workspace_target_m(30, 40, 5), (0.45, 0.1, TABLE_Z_M + 0.03))
+
+    def test_look_at_and_perspective_match_opengl_convention(self):
+        view = np.asarray(cs.look_at((0.45, 0, 1.45), (0.45, 0, TABLE_Z_M), (0, 1, 0))).reshape((4, 4), order="F")
+        np.testing.assert_allclose(view @ np.array([0.45, 0, 1.45, 1.0]), (0, 0, 0, 1), atol=1e-9)
+        np.testing.assert_allclose(view @ np.array([0.45, 0, TABLE_Z_M, 1.0]), (0, 0, -0.825, 1), atol=1e-9)
+        np.testing.assert_allclose(view @ np.array([0.55, 0, 1.45, 1.0]), (0.1, 0, 0, 1), atol=1e-9)
+        projection = np.asarray(cs.perspective(60.0, 4 / 3, 0.05, 2.0)).reshape((4, 4), order="F")
+        focal = 1 / math.tan(math.radians(30))
+        np.testing.assert_allclose(projection[0, 0], focal / (4 / 3))
+        self.assertEqual(projection[1, 1], focal)
+        self.assertEqual(projection[3, 2], -1.0)
+        self.assertEqual(projection[2, 2], (2.0 + 0.05) / (0.05 - 2.0))
+        self.assertEqual(projection[2, 3], 2 * 2.0 * 0.05 / (0.05 - 2.0))
+
+    def test_sensor_angle_converts_vertical_fov_to_the_larger_axis(self):
+        self.assertAlmostEqual(math.degrees(cs.sensor_angle_rad(60.0, 320, 240)), 75.178, places=2)
+        self.assertAlmostEqual(math.degrees(cs.sensor_angle_rad(75.0, 320, 240)), 91.309, places=2)
+        self.assertAlmostEqual(math.degrees(cs.sensor_angle_rad(60.0, 240, 240)), 60.0)
+        self.assertAlmostEqual(math.degrees(cs.sensor_angle_rad(60.0, 240, 320)), 75.178, places=2)
+
+    def test_capture_requires_a_running_simulation(self):
+        sim, client = _build()
+        try:
+            client.sim.stopSimulation()
+            with self.assertRaisesRegex(RuntimeError, "running simulation"):
+                sim.capture()
+        finally:
+            sim.close()
+
+    def test_port_open(self):
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        try:
+            self.assertTrue(cs.port_open("127.0.0.1", port, 0.5))
+            server.close()
+            self.assertFalse(cs.port_open("127.0.0.1", port, 0.5))
+        finally:
+            server.close()
+
+
+# --------------------------------------------------------------------------------------
+# Session connection and error classification
+# --------------------------------------------------------------------------------------
+
+class SessionConnectTests(unittest.TestCase):
+    def _fake_package(self, client_factory):
+        return patch.dict(sys.modules, {cs.CLIENT_PACKAGE: SimpleNamespace(RemoteAPIClient=client_factory)})
+
+    def test_missing_package_is_an_install_hint(self):
+        with patch.dict(sys.modules, {cs.CLIENT_PACKAGE: None}):
+            with self.assertRaisesRegex(RuntimeError, "Install requirements-coppelia.txt"):
+                cs._CoppeliaSession(None, "127.0.0.1", 1).connect()
+
+    def test_closed_port_names_host_and_port_without_creating_a_client(self):
+        class Client:
+            def __init__(self, host, port):
+                raise AssertionError("the client must not be created before the port probe")
+
+        with self._fake_package(Client), patch.object(cs, "port_open", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "not reachable at 127.0.0.1:23001"):
+                cs._CoppeliaSession(None, "127.0.0.1", 23001).connect()
+
+    def test_owned_client_gets_receive_timeout_and_namespaces(self):
+        created = {}
+
+        class Client:
+            def __init__(self, host, port):
+                self.socket, self.context = SimpleNamespace(close=lambda: None), SimpleNamespace()
+                self.context.term = lambda: setattr(self, "terminated", True)
+                self.required = []
+                created["client"] = self
+
+            def require(self, name):
+                self.required.append(name)
+                return SimpleNamespace(name=name, getSimulationState=lambda: 0)
+
+        with self._fake_package(Client), patch.object(cs, "port_open", return_value=True):
+            session = cs._CoppeliaSession(None, "127.0.0.1", 23000)
+            session.connect()
+            self.assertEqual(created["client"].required, ["sim", "simIK"])
+            self.assertEqual(created["client"].socket.RCVTIMEO, 30_000)
+            self.assertEqual(session.sim.name, "sim")
+            self.assertTrue(session.open)
+            session.close()
+            self.assertTrue(created["client"].terminated)
+            self.assertFalse(session.open)
+            session.close()   # idempotent
+
+    def test_injected_client_is_kept_on_close(self):
+        client = FakeRemoteClient()
+        session = cs._CoppeliaSession(client)
+        session.connect()
+        self.assertEqual(client.required, ["sim", "simIK"])
+        session.close()
+        self.assertFalse(session.open)
+
+    def test_client_creation_and_require_failures_are_classified(self):
+        class BrokenClient:
+            def __init__(self, host, port):
+                raise OSError("cannot connect")
+
+        with self._fake_package(BrokenClient), patch.object(cs, "port_open", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "could not create the ZMQ remote API client for localhost:23000: "
+                                                      "OSError: cannot connect"):
+                cs._CoppeliaSession(None).connect()
+
+        class NoSim:
+            def require(self, name):
+                raise Exception("No such function: require")
+
+        with self.assertRaisesRegex(RuntimeError, "could not provide the 'sim' namespace: Exception: No such function"):
+            cs._CoppeliaSession(NoSim()).connect()
+
+    def test_remote_errors_keep_server_text_and_timeouts_name_the_app(self):
+        client = FakeRemoteClient()
+        session = cs._CoppeliaSession(client)
+        session.connect()
+        client.fail_on["sim.getObjectPose"] = Exception("354: in sim.getObjectPose: one of the function's argument type is not correct.")
+        with self.assertRaisesRegex(RuntimeError, "CoppeliaSim remote call object_pose failed: Exception: 354: in sim.getObjectPose"):
+            session.object_pose(999)
+        client.timeout_on.append("sim.getSimulationTime")
+        with self.assertRaisesRegex(RuntimeError, "the app at localhost:23000 did not answer .*Again"):
+            session.simulation_time()
+        self.assertTrue(session.open)
+        client.fail_on["sim.getSimulationState"] = Exception("boom")
+        self.assertFalse(session.open)
+        self.assertIn("Exception: boom", session._describe(Exception("boom")))
+
+
+# --------------------------------------------------------------------------------------
+# Construction, scene and lifecycle
+# --------------------------------------------------------------------------------------
+
+class ConstructionTests(unittest.TestCase):
+    def setUp(self):
+        self.client = FakeRemoteClient()
+        self.sim, _ = _build(self.client)
+
+    def tearDown(self):
+        self.sim.close()
+
+    def test_class_surface_matches_tablesim(self):
+        for name in ("width_cm", "height_cm", "table_z", "move_tolerance_m", "move_max_rounds", "move_settle_blocks",
+                     "move_stall_cm", "min_tip_clearance_cm", "move_orientation_tolerance_deg", "time_step_s"):
+            self.assertEqual(getattr(cs.CoppeliaTableSim, name), getattr(TableSim, name), name)
+        self.assertEqual(cs.CoppeliaTableSim.backend, "coppeliasim")
+        self.assertEqual(cs.CoppeliaTableSim.physics_engine, "mujoco")
+        self.assertEqual(self.sim.backend, "coppeliasim")
+        self.assertEqual(self.sim.physics_engine, "mujoco")
+        self.assertEqual(self.sim.simulator_version, "4.10.0 rev0")
+        self.assertIs(self.sim.client, self.client)
+
+    def test_scene_objects_sit_on_the_table_with_handle_body_ids(self):
+        fake = self.client.sim
+        self.assertEqual([o.object_id for o in self.sim.objects], ["blue-cube", "red-cube"])
+        for obj in self.sim.objects:
+            position, _quaternion = fake.world_pose(obj.body_id)
+            np.testing.assert_allclose(position, (WORKSPACE_ORIGIN_M[0] + obj.spawn_x_cm / 100,
+                                                  WORKSPACE_ORIGIN_M[1] + obj.spawn_y_cm / 100,
+                                                  TABLE_Z_M + obj.height_cm / 200), atol=1e-12)
+            self.assertEqual(fake.objects[obj.body_id].sizes, (0.05, 0.05, obj.height_cm / 100))
+            self.assertEqual(fake.objects[obj.body_id].mass, 0.08)
+            self.assertEqual(self.sim.body_colors[obj.body_id], obj.color)
+            self.assertFalse(fake.objects[obj.body_id].static)
+            self.assertTrue(fake.objects[obj.body_id].respondable)
+        table = fake.objects[self.sim.table]
+        self.assertEqual(table.sizes, (0.60, 0.60, 0.05))
+        np.testing.assert_allclose(fake.world_pose(self.sim.table)[0], (0.45, 0.0, 0.600))
+        self.assertTrue(table.static and table.respondable)
+        self.assertEqual(table.color, (0.72, 0.70, 0.64))
+
+    def test_from_scenario_and_empty_scene(self):
+        scene = make_scenario("four_object_clutter")
+        sim = cs.CoppeliaTableSim.from_scenario(scene, client=FakeRemoteClient(), panda_model=PANDA_MODEL)
+        try:
+            self.assertEqual([o.object_id for o in sim.objects], [entry[0] for entry in scene.objects])
+        finally:
+            sim.close()
+        empty = cs.CoppeliaTableSim([], client=FakeRemoteClient(), panda_model=PANDA_MODEL)
+        try:
+            self.assertEqual(empty.objects, [])
+            self.assertEqual(empty.capture().camera.instance_colors, ())
+        finally:
+            empty.close()
+
+    def test_engine_selection_and_validation(self):
+        self.assertEqual(self.client.sim.engine, 4)
+        self.assertEqual(self.client.sim.dt, 1 / 240)
+        bullet, client = _build(engine="Bullet")
+        try:
+            self.assertEqual(client.sim.engine, 0)
+            self.assertEqual(bullet.physics_engine, "bullet")
+        finally:
+            bullet.close()
+        with self.assertRaises(ValueError):
+            cs.CoppeliaTableSim(client=FakeRemoteClient(), engine="ODE")
+
+    def test_panda_model_resolution(self):
+        self.assertEqual(self.client.calls_named("loadModel"), [(PANDA_MODEL,)])
+        with patch.dict(os.environ, {cs.PANDA_MODEL_ENV: PANDA_MODEL}):
+            sim = cs.CoppeliaTableSim(client=FakeRemoteClient())
+            try:
+                self.assertEqual(sim.client.calls_named("loadModel"), [(PANDA_MODEL,)])
+            finally:
+                sim.close()
+        empty_app = tempfile.mkdtemp(prefix="roboarm-fake-coppelia-empty-")
+        with patch.dict(os.environ, {cs.PANDA_MODEL_ENV: ""}), self.assertRaisesRegex(RuntimeError, cs.PANDA_MODEL_ENV):
+            cs.CoppeliaTableSim(client=FakeRemoteClient(app_dir=empty_app))
+        sim = cs.CoppeliaTableSim(client=FakeRemoteClient())   # app-path default: <app>/models/...
+        try:
+            self.assertEqual(sim.client.calls_named("loadModel"), [(PANDA_MODEL,)])
+        finally:
+            sim.close()
+        directory_client = FakeRemoteClient()
+        directory_client.sim.string_params[_Const.stringparam_application_path] = APP_DIR
+        sim = cs.CoppeliaTableSim(client=directory_client)     # app path reported as a directory
+        try:
+            self.assertEqual(directory_client.calls_named("loadModel"), [(PANDA_MODEL,)])
+        finally:
+            sim.close()
+
+    def test_panda_script_removed_and_rig_built(self):
+        fake = self.client.sim
+        self.assertNotIn("Script", [o.alias for o in fake.objects.values()])
+        self.assertEqual(len(self.sim.arm_joints), 7)
+        self.assertTrue(all(fake.objects[j].joint_type == _Const.joint_revolute for j in self.sim.arm_joints))
+        np.testing.assert_allclose(fake.world_pose(self.sim.robot)[0], (0.0, -0.40, TABLE_Z_M), atol=1e-12)
+        hand_pos, hand_quat = fake.world_pose(self.sim.hand)
+        np.testing.assert_allclose(fake.world_pose(self.sim.ee_link)[0] - hand_pos,
+                                   _quat_to_mat(hand_quat) @ np.array([0, 0, 0.105]), atol=1e-9)
+        for side, joint, pad in zip((1, -1), self.sim.gripper_joints, self.sim.pads):
+            self.assertEqual(fake.objects[joint].joint_type, _Const.joint_prismatic)
+            self.assertEqual(fake.objects[joint].interval, (0.0, 0.04))
+            self.assertEqual(fake.objects[joint].int_params["max_force"], 40.0)
+            self.assertEqual(fake.objects[pad].sizes, (0.02, 0.01, 0.054))
+            self.assertEqual(fake.objects[pad].parent, joint)
+            self.assertEqual(fake.objects[pad].mass, 0.02)
+            np.testing.assert_allclose(fake.getObjectPosition(pad, self.sim.hand), (0.0, side * 0.045, 0.089), atol=1e-9)
+        self.assertEqual(fake.objects[self.sim.arm_joints[0]].int_params["max_force"], 120.0)
+        self.assertEqual(fake.objects[self.sim.hand].int_params[_Const.shapeintparam_respondable], 0)
+        self.assertEqual(fake.objects[self.sim.hand].mass, 0.7)
+        self.assertEqual(fake.objects[self.sim.hand].parent,
+                         next(h for h, o in fake.objects.items() if o.alias == "connection"))
+
+    def test_simulation_is_stepping_from_the_home_pose(self):
+        fake = self.client.sim
+        self.assertEqual(fake.state, _Const.simulation_advancing_running)
+        self.assertGreater(fake.stepping, 0)
+        np.testing.assert_allclose([fake.objects[j].joint_pos for j in self.sim.arm_joints], cs.HOME_JOINTS, atol=1e-6)
+        np.testing.assert_allclose([fake.objects[j].joint_pos for j in self.sim.gripper_joints], (0.04, 0.04), atol=1e-6)
+        self.assertEqual(self.sim.step_count, 0)
+        self.assertAlmostEqual(fake.time, 0.25)
+
+
+class LifecycleTests(unittest.TestCase):
+    def test_close_removes_exactly_the_tracked_handles_and_is_idempotent(self):
+        client = FakeRemoteClient()
+        sim, _ = _build(client)
+        self.assertGreater(len(client.sim.objects), 10)
+        sim.close()
+        self.assertEqual(client.sim.objects, {})
+        self.assertEqual(client.sim.state, _Const.simulation_stopped)
+        self.assertEqual(client.simIK.env, None)
+        removed = [args[0][0] for name, args in client.calls if name == "removeObjects" and args[0]]
+        self.assertEqual(len(removed), len(set(removed)))   # nothing is removed twice
+        sim.close()
+        self.assertEqual(len([1 for name, _ in client.calls if name == "removeModel"]), 1)
+
+    def test_reset_rebuilds_with_fresh_handles_and_clock(self):
+        sim, client = _build()
+        try:
+            first = [o.body_id for o in sim.objects]
+            sim.execute(Action("move", 30, 30, 10))
+            self.assertGreater(sim.step_count, 0)
+            sim.reset()
+            self.assertEqual([o.object_id for o in sim.objects], ["blue-cube", "red-cube"])
+            self.assertNotEqual([o.body_id for o in sim.objects], first)
+            self.assertEqual(sim.step_count, 0)
+            self.assertEqual(sim.read_state().sim_time_s, 0.0)
+            self.assertEqual(client.sim.state, _Const.simulation_advancing_running)
+            self.assertAlmostEqual(client.sim.time, 0.25)
+            self.assertEqual(client.sim.objects[sim.objects[0].body_id].parent, -1)
+        finally:
+            sim.close()
+
+    def test_closed_sim_rejects_use(self):
+        sim, _ = _build()
+        sim.close()
+        with self.assertRaisesRegex(RuntimeError, "cannot reset a closed"):
+            sim.reset()
+        self.assertEqual(sim.objects, [])
+
+    def test_cleanup_failures_are_reported_after_every_stage(self):
+        client = FakeRemoteClient()
+        sim, _ = _build(client)
+        client.fail_on["sim.stopSimulation"] = Exception("app died")
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed: stop_and_wait: .*app died"):
+            sim.close()
+        self.assertEqual(sim.objects, [])
+        self.assertEqual(client.sim.objects, {})
+
+    def test_build_failure_cleans_up_what_was_created(self):
+        client = FakeRemoteClient()
+        client.fail_on["sim.startSimulation"] = Exception("cannot start")
+        with self.assertRaisesRegex(RuntimeError, "start_simulation failed: Exception: cannot start"):
+            cs.CoppeliaTableSim(DEFAULT_SCENE, client=client, panda_model=PANDA_MODEL)
+        self.assertEqual(client.sim.objects, {})
+
+    def test_unknown_colour_fails_before_touching_the_app(self):
+        client = FakeRemoteClient()
+        with self.assertRaises(ValueError):
+            cs.CoppeliaTableSim([("bad", "purple", 1, 1, 5)], client=client, panda_model=PANDA_MODEL)
+        self.assertEqual(client.sim.objects, {})
+
+    def test_stop_waits_for_the_application(self):
+        sim, client = _build(FakeRemoteClient(stop_delay_polls=3))
+        before = len(client.calls_named("getSimulationState"))
+        sim.close()
+        self.assertGreaterEqual(len(client.calls_named("getSimulationState")) - before, 4)
+
+
+# --------------------------------------------------------------------------------------
+# Stepping, state and the placement oracle
+# --------------------------------------------------------------------------------------
+
+class SteppingTests(unittest.TestCase):
+    def setUp(self):
+        self.sim, self.client = _build()
+
+    def tearDown(self):
+        self.sim.close()
+
+    def test_step_advances_the_clock_and_counts(self):
+        start = self.client.sim.time
+        self.sim._step(120)
+        self.assertAlmostEqual(self.client.sim.time - start, 120 / 240)
+        self.assertEqual(self.sim.step_count, 120)
+        self.assertAlmostEqual(self.sim.read_state().sim_time_s, 0.5)
+
+    def test_advance_uses_whole_blocks(self):
+        self.assertEqual(self.sim._advance(0.75), 180)
+        self.assertEqual(self.sim.step_count, 180)
+        self.assertEqual(self.sim._advance(0.5), 120)
+
+    def test_verify_placement_settle_advances_the_clock(self):
+        verify_placement(self.sim, "blue-cube", (54, 8))
+        self.assertEqual(self.sim.step_count, PLACEMENT_SETTLE_STEPS)
+        self.assertAlmostEqual(self.sim.read_state().sim_time_s, PLACEMENT_SETTLE_STEPS / 240)
+
+    def test_advance_guard_stops_when_the_clock_does_not_move(self):
+        self.client.sim.stopSimulation()
+        self.assertEqual(self.sim._advance(0.75), 180 + 40)
+
+    def test_read_state_is_json_plain_and_complete(self):
+        state = self.sim.read_state()
+        self.assertIsInstance(state, SimState)
+        self.assertEqual(state.backend, "coppeliasim")
+        self.assertEqual(state.physics_engine, "mujoco")
+        self.assertEqual(state.step_count, 0)
+        self.assertEqual(state.sim_time_s, 0.0)
+        self.assertEqual(len(state.joint_positions_rad), 7)
+        self.assertEqual(len(state.finger_positions), 2)
+        np.testing.assert_allclose(state.finger_positions, (0.04, 0.04), atol=1e-6)
+        self.assertIsNone(state.held_id)
+        self.assertEqual([o.object_id for o in state.objects], ["blue-cube", "red-cube"])
+        self.assertTrue(all(not o.held for o in state.objects))
+        np.testing.assert_allclose(state.objects[0].position_m, (0.5, -0.14, TABLE_Z_M + 0.025))
+        json.dumps(asdict(state))
+
+    def test_get_body_pose_velocity_and_errors(self):
+        obj = self.sim.objects[1]
+        position, quaternion = self.sim.get_body_pose(obj.body_id)
+        np.testing.assert_allclose(position, (WORKSPACE_ORIGIN_M[0] + 0.42, WORKSPACE_ORIGIN_M[1] + 0.42, TABLE_Z_M + 0.04))
+        np.testing.assert_allclose(quaternion, (0, 0, 0, 1), atol=1e-12)
+        linear, angular = self.sim.get_body_velocity(obj.body_id)
+        self.assertEqual(linear, (0.0, 0.0, 0.0))
+        self.assertEqual(angular, (0.0, 0.0, 0.0))
+        with self.assertRaisesRegex(ValueError, "unknown body_id 12345"):
+            self.sim.get_body_pose(12345)
+        with self.assertRaisesRegex(ValueError, "unknown body_id 12345"):
+            self.sim.get_body_velocity(12345)
+        self.client.fail_on["sim.getObjectPose"] = _ZmqAgain("timeout")
+        with self.assertRaisesRegex(RuntimeError, "did not answer"):
+            self.sim.get_body_pose(obj.body_id)
+        self.client.fail_on["sim.getObjectVelocity"] = _ZmqAgain("timeout")
+        with self.assertRaisesRegex(RuntimeError, "did not answer"):
+            self.sim.get_body_velocity(obj.body_id)
+        self.assertFalse(self.sim.grasp_constraint_active)
+
+    def test_state_tracks_a_move_and_grasp(self):
+        before = self.sim.read_state()
+        result = self.sim.execute(Action("move", 35, 16, 15.6))
+        self.assertTrue(result.accepted, result.detail)
+        after = self.sim.read_state()
+        self.assertEqual(after.step_count - before.step_count, 180)
+        self.assertAlmostEqual(after.sim_time_s, after.step_count / 240)
+        np.testing.assert_allclose(after.ee_position_m, cs.workspace_target_m(35, 16, 15.6), atol=1e-4)
+        self.sim.execute(Action("move", 35, 16, 5.6))
+        self.sim.execute(Action("gripper", state="closed"))
+        state = self.sim.read_state()
+        blue = self.sim.objects[0]
+        self.assertEqual(state.held_id, blue.body_id)
+        self.assertTrue(state.objects[0].held and not state.objects[1].held)
+        self.assertTrue(self.sim.grasp_constraint_active)
+        np.testing.assert_allclose(state.finger_positions, (0.0, 0.0), atol=1e-6)
+
+
+# --------------------------------------------------------------------------------------
+# Cameras
+# --------------------------------------------------------------------------------------
+
+class CameraTests(unittest.TestCase):
+    def setUp(self):
+        self.sim, self.client = _build()
+
+    def tearDown(self):
+        self.sim.close()
+
+    def test_frame_contract_and_decoded_handles(self):
+        frame = self.sim.capture()
+        self.assertEqual(frame.rgb.shape, (240, 320, 3))
+        self.assertEqual(frame.rgb.dtype, np.uint8)
+        self.assertEqual(frame.depth_m.shape, (240, 320))
+        self.assertEqual(frame.depth_m.dtype, np.float32)
+        self.assertEqual(frame.segmentation_ids.shape, (240, 320))
+        self.assertEqual(frame.segmentation_ids.dtype, np.int32)
+        self.assertTrue(np.isfinite(frame.depth_m).all())
+        handles = {o.body_id for o in self.sim.objects}
+        decoded = set(int(v) for v in np.unique(frame.segmentation_ids))
+        self.assertLessEqual(decoded - {BACKGROUND_SEGMENTATION_ID}, set(self.client.sim.objects))
+        self.assertLessEqual({o.body_id for o in self.sim.objects}, decoded)
+        self.assertLessEqual(decoded - {o.body_id for o in self.sim.objects} - {BACKGROUND_SEGMENTATION_ID},
+                         {self.sim.table} | set(self.sim.pads) | {self.sim.hand})
+                         decoded & {self.sim.table})   # anything else is the table
+        self.assertEqual(frame.camera.segmentation_scheme, "coded_handle")
+        self.assertEqual(frame.camera.instance_colors, tuple((o.body_id, o.color) for o in self.sim.objects))
+        self.assertEqual((frame.camera.near_m, frame.camera.far_m, frame.camera.fov_deg), (0.05, 2.0, 60.0))
+        np.testing.assert_allclose(frame.camera.eye_m, (0.45, 0, 1.45))
+        np.testing.assert_allclose(frame.camera.target_m, (0.45, 0, TABLE_Z_M))
+        self.assertEqual((frame.frame_id, frame.auxiliary_frames[0].frame_id), (1, 1))
+        self.assertAlmostEqual(float(frame.depth_m[120, 160]), 0.825, places=5)   # table plane, metres
+        self.assertEqual(frame.depth_m[0, 0], 2.0)                                 # background = far
+        self.assertEqual(frame.segmentation_ids[0, 0], BACKGROUND_SEGMENTATION_ID)
+        self.assertEqual(frame.captured_at > 0, True)
+        second = self.sim.capture()
+        self.assertEqual((second.frame_id, second.auxiliary_frames[0].frame_id), (2, 2))
+        wrist = frame.auxiliary_frames[0]
+        self.assertEqual((wrist.camera.fov_deg, wrist.camera.near_m, wrist.camera.far_m), (75.0, 0.015, 0.8))
+        self.assertEqual(wrist.rgb.shape, (240, 320, 3))
+        self.assertEqual(wrist.segmentation_ids.dtype, np.int32)
+        self.assertTrue(np.isfinite(wrist.depth_m).all())
+        self.assertEqual(wrist.depth_m.dtype, np.float32)
+
+    def test_perception_reads_coded_ids_and_colours_from_fake_frames(self):
+        observation = perceive(self.sim.capture())
+        by_id = {o.segmentation_id: o for o in observation.objects}
+        self.assertEqual(set(by_id), {o.body_id for o in self.sim.objects})
+        for obj in self.sim.objects:
+            estimate = by_id[obj.body_id]
+            self.assertEqual(estimate.object_id, f"body-{obj.body_id}")
+            self.assertEqual(estimate.color, obj.color)
+            self.assertGreater(estimate.visible_px, 0)
+            self.assertTrue(estimate.depth_valid)
+
+    def test_wrist_camera_is_mounted_in_the_ee_frame(self):
+        frame = self.sim.capture()
+        wrist = frame.auxiliary_frames[0].camera
+        position, quaternion = self.client.sim.world_pose(self.sim.ee_link)
+        R = cs.quat_to_matrix(quaternion)
+        np.testing.assert_allclose(wrist.eye_m, position + R @ np.array([0.05, 0.0, -0.105]), atol=1e-9)
+        np.testing.assert_allclose(wrist.target_m, position + R @ np.array([0.05, 0.0, 0.095]), atol=1e-9)
+        view = np.asarray(wrist.view_matrix).reshape((4, 4), order="F")
+        np.testing.assert_allclose(view @ np.array([*wrist.eye_m, 1.0]), (0, 0, 0, 1), atol=1e-9)
+        self.sim.execute(Action("move", 35, 16, 15.6))
+        moved = self.sim.capture().auxiliary_frames[0].camera
+        self.assertFalse(np.allclose(moved.eye_m, wrist.eye_m))
+        self.assertFalse(np.allclose(moved.view_matrix, wrist.view_matrix))
+        np.testing.assert_allclose(moved.projection_matrix, wrist.projection_matrix)
+        self.assertFalse(np.allclose(self.sim.camera.info.projection_matrix, wrist.projection_matrix))
+
+    def test_coded_sensor_is_co_located_and_in_coded_mode(self):
+        fake = self.client.sim
+        for camera in (self.sim.camera, self.sim.wrist_camera):
+            self.assertEqual(fake.objects[camera.coded_sensor].int_params[_Const.visionintparam_render_mode], 2)
+            self.assertEqual(fake.objects[camera.coded_sensor].explicit, 1)
+            self.assertEqual(fake.objects[camera.rgb_sensor].explicit, 1)
+            self.assertEqual(fake.objects[camera.rgb_sensor].int_params.get(_Const.visionintparam_render_mode), None)
+            self.assertEqual(fake.objects[camera.rgb_sensor].near, fake.objects[camera.coded_sensor].near)
+        self.sim.capture()
+        for camera in (self.sim.camera, self.sim.wrist_camera):
+            np.testing.assert_allclose(fake.world_pose(camera.coded_sensor)[0], fake.world_pose(camera.rgb_sensor)[0])
+            np.testing.assert_allclose(fake.world_pose(camera.coded_sensor)[1], fake.world_pose(camera.rgb_sensor)[1], atol=1e-12)
+        # (co-location is asserted through the world poses above)
+        self.assertEqual(len(self.client.calls_named("handleVisionSensor")), 4)
+        self.assertAlmostEqual(fake.objects[self.sim.camera.rgb_sensor].angle, math.radians(60))
+        self.assertAlmostEqual(fake.objects[self.sim.wrist_camera.rgb_sensor].angle, math.radians(75))
+        np.testing.assert_allclose(fake.world_pose(self.sim.wrist_camera.rgb_sensor)[0] - fake.world_pose(self.sim.ee_link)[0],
+                                   cs.rotate_vector(fake.world_pose(self.sim.ee_link)[1], (0.05, 0, -0.105)), atol=1e-9)
+        self.assertEqual(len(self.client.calls_named("getVisionSensorDepth")), 2)
+
+    def test_vision_buffers_are_validated(self):
+        session, fake = self.sim._session, self.client.sim
+        self.sim.capture()
+        self.client.fail_on["sim.getVisionSensorImg"] = Exception("bad buffer")
+        with self.assertRaisesRegex(RuntimeError, "bad buffer"):
+            session.vision_image(self.sim.camera.rgb_sensor)
+        sensor = fake.objects[self.sim.camera.rgb_sensor]
+        sensor.image = sensor.image[:100]
+        with self.assertRaisesRegex(RuntimeError, "returned 96000 bytes for 320x240 RGB"):
+            session.vision_image(self.sim.camera.rgb_sensor)
+        fake.handleVisionSensor(self.sim.camera.rgb_sensor)
+        sensor.depth = sensor.depth[:, :10]
+        with self.assertRaisesRegex(RuntimeError, "depth values for 320x240"):
+            session.vision_depth(self.sim.camera.rgb_sensor)
+
+
+# --------------------------------------------------------------------------------------
+# execute(): moves
+# --------------------------------------------------------------------------------------
+
+class MoveTests(unittest.TestCase):
+    def setUp(self):
+        self.sim, self.client = _build()
+
+    def tearDown(self):
+        self.sim.close()
+
+    def test_bounds_and_missing_coordinates(self):
+        for action, detail in ((Action("move"), "move requires x, y, z in workspace cm"),
+                               (Action("move", 61, 20, 5), "target is outside the 60 x 60 x 30 cm workspace"),
+                               (Action("move", 20, 61, 5), "target is outside the 60 x 60 x 30 cm workspace"),
+                               (Action("move", 20, 20, 31), "target is outside the 60 x 60 x 30 cm workspace"),
+                               (Action("move", -1, 20, 5), "target is outside the 60 x 60 x 30 cm workspace")):
+            self.assertEqual(self.sim.execute(action), ActionResult(False, detail))
+        self.assertEqual(_steps(self.client), 60)
+
+    def test_happy_path_accepts_after_one_block(self):
+        result = self.sim.execute(Action("move", 35, 16, 15.6))
+        self.assertTrue(result.accepted, result.detail)
+        self.assertEqual(result.detail, "Panda arm reached target (position error 0.0 cm, orientation error 0.0 deg)")
+        self.assertEqual(_steps(self.client) - 60, 180)
+        position, _quaternion = self.sim._ee_pose()
+        np.testing.assert_allclose(position, cs.workspace_target_m(35, 16, 15.6), atol=1e-4)
+        np.testing.assert_allclose(self.sim._ee_pose()[1], self.sim._orientation, atol=1e-5)
+        self.assertEqual(self.sim._orientation, (0.0, 1.0, 0.0, 0.0))
+        self.assertEqual(cs._CoppeliaSession.version_string(41000, 0), "4.10.0 rev0")
+
+    def test_fingertip_guard_bracket(self):
+        for z_cm in (0, 3, 3.2):
+            before = _steps(self.client)
+            result = self.sim.execute(Action("move", 35, 16, z_cm))
+            self.assertFalse(result.accepted)
+            self.assertEqual(result.detail, f"move rejected before execution: predicted fingertip height {z_cm - 3.1:.2f} cm "
+                                           f"above the table (minimum 0.20 cm); increase z_cm")
+            self.assertEqual(_steps(self.client), before)
+        for z_cm in (3.4, 5):
+            result = self.sim.execute(Action("move", 35, 16, z_cm))
+            self.assertTrue(result.accepted, result.detail)
+
+    def test_guard_failure_is_a_closed_rejection(self):
+        self.client.fail_on["simIK.getObjectPose"] = Exception("ik world vanished")
+        result = self.sim.execute(Action("move", 35, 16, 15))
+        self.assertEqual(result, ActionResult(False, "move rejected: fingertip clearance check failed (RuntimeError: "
+                                                     "CoppeliaSim remote call ik_tip_pose failed: Exception: ik world vanished)"))
+
+    def test_position_bias_exhausts_rounds_and_stalls(self):
+        sim, client = _build(FakeRemoteClient(ik_position_bias_m=(0.03, 0.0, 0.0)))
+        try:
+            before = _steps(client)
+            result = sim.execute(Action("move", 35, 16, 15))
+            self.assertEqual(result, ActionResult(False, "move failed: end-effector position error 3.0 cm exceeds 2.0 cm"))
+            self.assertEqual(_steps(client) - before, 4 * 180)
+        finally:
+            sim.close()
+
+    def test_orientation_failure_tries_every_round(self):
+        for bias, expected in ((15.0, "move failed: end-effector orientation error 15.0 deg exceeds 10.0 deg "
+                                      "(position error 0.0 cm)"),
+                               (5.0, None)):
+            sim, client = _build(FakeRemoteClient(ik_orientation_bias_deg=bias))
+            try:
+                before = _steps(client)
+                result = sim.execute(Action("move", 35, 16, 15))
+                self.assertEqual(result.detail, expected or "Panda arm reached target (position error 0.0 cm, "
+                                                           "orientation error 5.0 deg)")
+                self.assertEqual(_steps(client) - before, 4 * 180 if expected else 180)
+            finally:
+                sim.close()
+
+    def test_failed_ik_command_leads_to_position_failure(self):
+        sim, client = _build(FakeRemoteClient(ik_fail=True))
+        try:
+            result = sim.execute(Action("move", 35, 16, 15))
+            self.assertRegex(result.detail, r"^move failed: end-effector position error \d+\.\d cm exceeds 2\.0 cm$")
+            self.assertFalse(result.accepted)
+        finally:
+            sim.close()
+
+    def test_slow_convergence_needs_a_second_block(self):
+        sim, client = _build(FakeRemoteClient(converge_rate=0.01))
+        try:
+            before = _steps(client)
+            result = sim.execute(Action("move", 35, 16, 15.6))
+            self.assertTrue(result.accepted, result.detail)
+            self.assertIn(_steps(client) - before, (360, 540))   # more than one 0.75 s block
+        finally:
+            sim.close()
+
+
+# --------------------------------------------------------------------------------------
+# execute(): gripper and grasp
+# --------------------------------------------------------------------------------------
+
+class GraspTests(unittest.TestCase):
+    def setUp(self):
+        self.sim, self.client = _build()
+
+    def tearDown(self):
+        self.sim.close()
+
+    def test_close_without_contact_fails(self):
+        before = _steps(self.client)
+        result = self.sim.execute(Action("gripper", state="closed"))
+        self.assertEqual(result, ActionResult(False, "grasp failed: gripper closed without both fingers contacting "
+                                                     "a single scene object"))
+        self.assertEqual(_steps(self.client) - before, 120)
+        self.assertIsNone(self.sim.held)
+        self.assertIsNone(self.sim._grasp_constraint)
+
+    def test_single_pad_contact_is_not_a_grasp(self):
+        self.sim.execute(Action("move", 35, 16, 5.6))
+        self.sim.execute(Action("move", 35, 19.0, 5.6))
+        result = self.sim.execute(Action("gripper", state="closed"))
+        self.assertEqual(result, ActionResult(False, "grasp failed: gripper closed without both fingers contacting "
+                                                     "a single scene object"))
+
+    def test_grasp_carries_and_open_releases_in_pybullet_order(self):
+        blue = self.sim.objects[0]
+        self.sim.execute(Action("move", 35, 16, 15.6))
+        self.sim.execute(Action("move", 35, 16, 5.6))
+        before = _steps(self.client)
+        self.assertEqual(self.sim.execute(Action("gripper", state="closed")), ActionResult(True, "parallel jaw gripper closed"))
+        self.assertEqual(_steps(self.client) - before, 120)
+        self.assertIs(self.sim.held, blue)
+        sensor = self.sim._grasp_constraint
+        self.assertTrue(self.sim.grasp_constraint_active)
+        self.assertEqual(self.client.sim.objects[blue.body_id].parent, sensor)
+        self.assertEqual(self.client.sim.objects[sensor].parent, self.sim.hand)
+        np.testing.assert_allclose(self.client.sim.getObjectPosition(sensor, self.sim.hand), (0, 0, 0.05), atol=1e-9)
+        self.sim.execute(Action("move", 35, 16, 15))
+        self.assertGreater(self.sim.get_body_pose(blue.body_id)[0][2], TABLE_Z_M + 0.05)
+        # open: the fingers open while the object is still attached, then it is released
+        self.client.calls.clear()
+        before = _steps(self.client)
+        self.assertEqual(self.sim.execute(Action("gripper", state="open")), ActionResult(True, "parallel jaw gripper open"))
+        self.assertEqual(_steps(self.client) - before, 120)
+        names = [name for name, _args in self.client.calls]
+        self.assertLess(names.index("setJointTargetPosition"), names.index("step"))
+        self.assertLess(names.index("step"), names.index("setObjectParent"))
+        self.assertIsNone(self.sim.held)
+        self.assertIsNone(self.sim._grasp_constraint)
+        self.assertFalse(self.sim.grasp_constraint_active)
+        self.assertEqual(self.client.sim.objects[blue.body_id].parent, -1)
+        self.assertNotIn(sensor, self.client.sim.objects)
+
+    def test_already_holding_and_malformed_actions(self):
+        self.sim.execute(Action("move", 35, 16, 5.6))
+        self.sim.execute(Action("gripper", state="closed"))
+        result = self.sim.execute(Action("gripper", state="closed"))
+        self.assertEqual(result, ActionResult(False, "grasp failed: gripper already holding blue-cube; "
+                                                     "open the gripper before closing again"))
+        self.assertEqual(self.sim.execute(Action("gripper", state="half")), ActionResult(False, "unknown or malformed action"))
+        self.assertEqual(self.sim.execute(Action("done")), ActionResult(False, "unknown or malformed action"))
+        self.assertEqual(self.sim.execute(Action("gripper")), ActionResult(False, "unknown or malformed action"))
+
+    def test_ambiguous_grasp(self):
+        sim, _client = _build(FakeRemoteClient(), (("blue-cube", "blue", 30, 18, 5), ("red-cube", "red", 30, 21, 5)))
+        try:
+            sim.execute(Action("move", 30, 19.5, 5.6))
+            result = sim.execute(Action("gripper", state="closed"))
+            self.assertEqual(result, ActionResult(False, "grasp failed: gripper closed with both fingers contacting "
+                                                         "multiple scene objects (ambiguous grasp)"))
+            self.assertIsNone(sim.held)
+        finally:
+            sim.close()
+
+    def test_sentinel_without_a_held_object_reports_an_object(self):
+        self.sim._grasp_constraint = 4242
+        result = self.sim.execute(Action("gripper", state="closed"))
+        self.assertEqual(result, ActionResult(False, "grasp failed: gripper already holding an object; "
+                                                     "open the gripper before closing again"))
+
+    def test_release_clears_a_stale_attachment(self):
+        self.sim.execute(Action("move", 35, 16, 5.6))
+        self.sim.execute(Action("gripper", state="closed"))
+        blue = self.sim.objects[0]
+        self.sim.held = None
+        self.sim._release_grasp()
+        self.assertIsNone(self.sim._grasp_constraint)
+        self.assertEqual(self.client.sim.objects[blue.body_id].parent, -1)
+
+
+class ScriptedEpisodeTests(unittest.TestCase):
+    def test_real_evaluate_scenario_runs_on_the_fake(self):
+        client = FakeRemoteClient()
+
+        def factory(scene, *, gui=False):
+            return cs.CoppeliaTableSim(scene.objects, gui=gui, client=client, panda_model=PANDA_MODEL)
+
+        # The fake's ray-cast frames carry exact ids but not renderer-grade geometry, so the
+        # scripted planner gets the scene's true poses (as tests/test_sim_factory_seam does).
+        def exact_perceive(frame):
+            estimate = ObjectEstimate("body-blue", "blue", 28.0, 18.0, 5.0, 5.0, 1.0, True,
+                                      next(h for h, o in client.sim.objects.items() if o.alias == "Cuboid"))
+            return SimpleNamespace(objects=(estimate,))
+
+        with patch("roboarm.evaluation.perceive", side_effect=exact_perceive):
+            outcome = evaluate_scenario("two_object_sort", seed=0, sim_factory=factory)
+        self.assertTrue(outcome.success, outcome.detail)
+        self.assertTrue(outcome.grasped and outcome.released and outcome.placed and outcome.terminated)
+        self.assertLess(outcome.distance_cm, 5.0)
+        self.assertEqual([event.accepted for event in outcome.trace], [True] * 6)
+        self.assertEqual([event.detail for event in outcome.trace][:3], [
+            "Panda arm reached target (position error 0.0 cm, orientation error 0.0 deg)",
+            "Panda arm reached target (position error 0.0 cm, orientation error 0.0 deg)",
+            "parallel jaw gripper closed"])
+        self.assertEqual(client.sim.objects, {})
+        self.assertEqual(client.sim.state, _Const.simulation_stopped)
+
+
+# --------------------------------------------------------------------------------------
+# PyBullet shim and smoke
+# --------------------------------------------------------------------------------------
+
+class ShimTests(unittest.TestCase):
+    def setUp(self):
+        self.sim, self.client = _build()
+        self.p = self.sim.p
+
+    def tearDown(self):
+        self.sim.close()
+
+    def test_pose_velocity_and_link_state(self):
+        obj = self.sim.objects[0]
+        position, quaternion = self.p.getBasePositionAndOrientation(obj.body_id, physicsClientId=self.sim.client)
+        np.testing.assert_allclose(position, self.sim.get_body_pose(obj.body_id)[0])
+        self.assertEqual(quaternion, (0.0, 0.0, 0.0, 1.0))
+        self.assertEqual(self.p.getBaseVelocity(obj.body_id, physicsClientId=self.sim.client), ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)))
+        state = self.p.getLinkState(self.sim.robot, self.sim.ee_link, computeForwardKinematics=True, physicsClientId=self.sim.client)
+        self.assertEqual(len(state), 6)
+        np.testing.assert_allclose(state[4], self.sim._ee_pose()[0])
+        np.testing.assert_allclose(state[5], self.sim._ee_pose()[1])
+        self.assertEqual(state[2], (0.0, 0.0, 0.0))
+        np.testing.assert_allclose(self.p.getEulerFromQuaternion((1, 0, 0, 0)), (math.pi, 0, 0), atol=1e-12)
+
+    def test_aabb_of_a_resting_cube_and_a_pad(self):
+        obj = self.sim.objects[1]
+        aabb_min, aabb_max = self.p.getAABB(obj.body_id, -1, physicsClientId=self.sim.client)
+        np.testing.assert_allclose(aabb_min, (WORKSPACE_ORIGIN_M[0] + 0.42 - 0.025, WORKSPACE_ORIGIN_M[1] + 0.42 - 0.025, TABLE_Z_M))
+        np.testing.assert_allclose(aabb_max[:2], (WORKSPACE_ORIGIN_M[0] + 0.42 + 0.025, WORKSPACE_ORIGIN_M[1] + 0.42 + 0.025))
+        self.assertAlmostEqual(aabb_max[2] - aabb_min[2], obj.height_cm / 100)
+        pad_min, _pad_max = self.p.getAABB(self.sim.robot, self.sim.pads[0])
+        self.assertAlmostEqual(pad_min[2] - self.sim._ee_pose()[0][2], -0.011, places=3)
+
+    def test_joint_state_and_transforms(self):
+        for joint, home in zip(self.sim.arm_joints, cs.HOME_JOINTS):
+            state = self.p.getJointState(self.sim.robot, joint, physicsClientId=self.sim.client)
+            self.assertEqual(len(state), 4)
+            self.assertAlmostEqual(state[0], home, places=6)
+            self.assertEqual(len(state[2]), 6)
+        inv_pos, inv_orn = self.p.invertTransform((0.1, 0.2, 0.3), (1, 0, 0, 0))
+        np.testing.assert_allclose(inv_pos, (-0.1, 0.2, 0.3))   # p.invertTransform gives the same
+        pos, orn = self.p.multiplyTransforms(inv_pos, inv_orn, (0.1, 0.2, 0.3), (1, 0, 0, 0))
+        np.testing.assert_allclose(pos, (0, 0, 0), atol=1e-12)
+        self.assertAlmostEqual(abs(orn[3]), 1.0, places=12)   # identity rotation (either sign)
+
+    def test_contact_points_in_pybullet_layout_and_step(self):
+        self.sim.execute(Action("move", 35, 16, 5.6))
+        self.sim.execute(Action("gripper", state="closed"))
+        blue = self.sim.objects[0].body_id
+        contacts = self.p.getContactPoints(bodyA=self.sim.robot, physicsClientId=self.client)
+        self.assertEqual({c[2] for c in contacts if c[2] in self.sim.body_colors}, {blue})
+        for c in contacts:
+            self.assertEqual(len(c), 14)
+            self.assertEqual(c[1], self.sim.robot)
+            self.assertIn(c[3], self.sim.pads)
+        cube_side = self.p.getContactPoints(bodyA=blue)
+        self.assertTrue(all(blue in (c[1], c[2]) for c in cube_side) and cube_side)
+        self.assertTrue(all(c[1] == blue and c[3] == -1 for c in cube_side))
+        self.assertEqual(self.p.getContactPoints(bodyA=self.sim.robot, bodyB=self.sim.objects[1].body_id), [])
+        pad_only = self.p.getContactPoints(bodyA=self.sim.robot, linkIndexA=self.sim.pads[0], bodyB=blue)
+        self.assertEqual({c[3] for c in pad_only}, {self.sim.pads[0]})
+        before = self.client.sim.time
+        self.p.stepSimulation(physicsClientId=self.sim.client)
+        self.assertAlmostEqual(self.client.sim.time - before, 1 / 240)
+        self.assertEqual(self.sim.step_count, 0)   # the raw pybullet-style call bypasses the clock, as in TableSim
+        self.assertTrue(self.p.isConnected(self.sim.client))
+        self.client.fail_on["sim.getSimulationState"] = Exception("gone")
+        self.assertFalse(self.p.isConnected(self.sim.client))
+
+
+class SmokeTests(unittest.TestCase):
+    def test_main_runs_on_the_fake_client_and_reports_the_scene(self):
+        client = FakeRemoteClient()
+        sim = cs.CoppeliaTableSim(DEFAULT_SCENE, client=client, panda_model=PANDA_MODEL)
+        summary = coppelia_smoke.main(sim=sim)
+        self.assertEqual(summary["objects"], ["blue-cube", "red-cube"])
+        self.assertEqual(summary["decoded_handles"], sorted(o.body_id for o in sim.objects))
+        self.assertEqual(len(client.calls_named("handleVisionSensor")), 4)
+        self.assertEqual(client.sim.objects, {})
+
+    def test_help_exits_zero_without_zmq_or_the_app(self):
+        script = ("import sys, runpy; sys.modules['zmq'] = None; sys.argv = ['coppelia_smoke', '--help']; "
+                  "runpy.run_module('benchmarks.coppelia_smoke', run_name='__main__')")
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--host", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
