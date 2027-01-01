@@ -17,6 +17,7 @@ from dataclasses import asdict
 import json
 import math
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -727,7 +728,7 @@ del _name
 
 def _logged(namespace, prefix, client):
     """Proxy over a fake namespace: constants pass through, every call is recorded and may
-    be made to fail (``client.fail_on``) or time out (``client.timeout_on``)."""
+    be made to fail (``client.fail_on`` or ``client.fail_on_nth``) or time out (``client.timeout_on``)."""
     proxy = SimpleNamespace()
     for name in dir(namespace):
         if name.startswith("__"):
@@ -740,8 +741,15 @@ def _logged(namespace, prefix, client):
         def call(*args, _name=name, _attr=attr, **kwargs):
             client.calls.append((_name, args))
             key = f"{prefix}.{_name}"
+            client.call_counts[key] = client.call_counts.get(key, 0) + 1
             if key in client.fail_on:
                 raise client.fail_on.pop(key)
+            if key in client.fail_on_nth and client.call_counts[key] == client.fail_on_nth[key]:
+                del client.fail_on_nth[key]
+                # What sat at scene level when the failure hit (an object created but not yet parented
+                # is there, i.e. it would be orphaned unless its creator registered it).
+                client.scene_level_at_failure = {h for h, o in client.sim.objects.items() if o.parent == -1}
+                raise Exception(f"injected failure on call #{client.call_counts[key]} of {key}")
             if key in client.timeout_on:
                 client.timeout_on.remove(key)
                 raise _ZmqAgain("Resource temporarily unavailable")
@@ -755,14 +763,19 @@ class FakeRemoteClient:
 
     ``knobs`` inject behaviour: ``ik_position_bias_m``, ``ik_orientation_bias_deg``, ``ik_fail``,
     ``converge_rate``, ``stop_delay_polls``.  ``fail_on`` maps a remote call name
-    (``"sim.getObjectPose"``) to an exception raised on its next call; ``timeout_on`` lists
-    call names that raise a zmq-style receive timeout once.
+    (``"sim.getObjectPose"``) to an exception raised on its next call; ``fail_on_nth`` maps a
+    call name to the 1-based ordinal of the call that fails instead (the build and the teardown
+    both call ``sim.stopSimulation``, for example); ``timeout_on`` lists call names that raise a
+    zmq-style receive timeout once.
     """
 
     def __init__(self, *, app_dir=None, **knobs):
         self.knobs = knobs
         self.fail_on: dict[str, Exception] = {}
+        self.fail_on_nth: dict[str, int] = {}
+        self.scene_level_at_failure: set[int] = set()   # filled when a fail_on_nth injection fires
         self.timeout_on: list[str] = []
+        self.call_counts: dict[str, int] = {}
         self.calls: list[tuple[str, tuple]] = []
         self.app_dir = app_dir or APP_DIR
         self.sim = _FakeSim(self)
@@ -793,6 +806,10 @@ def _build(client=None, objects=DEFAULT_SCENE, **kwargs):
 
 def _steps(client):
     return len(client.calls_named("step"))
+
+
+def tearDownModule():
+    shutil.rmtree(APP_DIR, ignore_errors=True)   # the import-time fake application directory
 
 
 # --------------------------------------------------------------------------------------
@@ -977,7 +994,7 @@ class SessionConnectTests(unittest.TestCase):
                 raise OSError("cannot connect")
 
         with self._fake_package(BrokenClient), patch.object(cs, "port_open", return_value=True):
-            with self.assertRaisesRegex(RuntimeError, "could not create the ZMQ remote API client for localhost:23000: "
+            with self.assertRaisesRegex(RuntimeError, f"could not create the ZMQ remote API client for {cs.DEFAULT_HOST}:23000: "
                                                       "OSError: cannot connect"):
                 cs._CoppeliaSession(None).connect()
 
@@ -996,7 +1013,7 @@ class SessionConnectTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "CoppeliaSim remote call object_pose failed: Exception: 354: in sim.getObjectPose"):
             session.object_pose(999)
         client.timeout_on.append("sim.getSimulationTime")
-        with self.assertRaisesRegex(RuntimeError, "the app at localhost:23000 did not answer .*Again"):
+        with self.assertRaisesRegex(RuntimeError, f"the app at {cs.DEFAULT_HOST}:23000 did not answer .*Again"):
             session.simulation_time()
         self.assertTrue(session.open)
         client.fail_on["sim.getSimulationState"] = Exception("boom")
@@ -1081,6 +1098,7 @@ class ConstructionTests(unittest.TestCase):
             finally:
                 sim.close()
         empty_app = tempfile.mkdtemp(prefix="roboarm-fake-coppelia-empty-")
+        self.addCleanup(shutil.rmtree, empty_app, ignore_errors=True)
         with patch.dict(os.environ, {cs.PANDA_MODEL_ENV: ""}), self.assertRaisesRegex(RuntimeError, cs.PANDA_MODEL_ENV):
             cs.CoppeliaTableSim(client=FakeRemoteClient(app_dir=empty_app))
         sim = cs.CoppeliaTableSim(client=FakeRemoteClient())   # app-path default: <app>/models/...
@@ -1175,12 +1193,140 @@ class LifecycleTests(unittest.TestCase):
             sim.close()
         self.assertEqual(sim.objects, [])
         self.assertEqual(client.sim.objects, {})
+        self.assertIsNotNone(sim._session.sim)   # a failed close() keeps the session for the repeat
+        sim.close()                               # nothing is left to remove: the repeat disconnects
+        self.assertIsNone(sim._session.sim)
 
     def test_build_failure_cleans_up_what_was_created(self):
         client = FakeRemoteClient()
         client.fail_on["sim.startSimulation"] = Exception("cannot start")
         with self.assertRaisesRegex(RuntimeError, "start_simulation failed: Exception: cannot start"):
             cs.CoppeliaTableSim(DEFAULT_SCENE, client=client, panda_model=PANDA_MODEL)
+        self.assertEqual(client.sim.objects, {})
+
+    def test_failure_inside_the_gripper_build_leaves_no_orphan(self):
+        """Every handle is registered before the next remote call: a failure between the creation
+        of the hand, the EE dummy, a finger joint or a pad and its parenting (while it still sits
+        at scene level), or inside a creation helper, still removes it -- and only it."""
+        # (failing call, ordinal of the failing call) -- the build's own calls come first, so the
+        # ordinals count from the start of the construction.
+        cases = (("sim.setObjectParent", 1),     # the hand, before it joins the model tree
+                 ("sim.setObjectParent", 2),     # the EE dummy
+                 ("sim.setObjectParent", 3),     # the left finger joint
+                 ("sim.setObjectParent", 4),     # the left pad
+                 ("sim.setShapeColor", 4),       # the hand, inside create_cuboid
+                 ("sim.setExplicitHandling", 1))  # the workspace RGB sensor
+        for call, ordinal in cases:
+            with self.subTest(fail=f"{call} #{ordinal}"):
+                client = FakeRemoteClient()
+                bystander = client.sim.createDummy(0.01)   # the application's own scene is left alone
+                client.fail_on_nth[call] = ordinal
+                with self.assertRaisesRegex(RuntimeError, f"call #{ordinal} of {call}"):
+                    cs.CoppeliaTableSim(DEFAULT_SCENE, client=client, panda_model=PANDA_MODEL)
+                # The failure landed where intended: on an object that still sat at scene level (the
+                # constructor's own cleanup runs afterwards, so locate the failing call in the log).
+                position = [i for i, (name, _args) in enumerate(client.calls) if name == call.split(".")[1]][ordinal - 1]
+                self.assertIn(client.calls[position][1][0], client.scene_level_at_failure)
+                self.assertEqual(list(client.sim.objects), [bystander])      # scene count back to the baseline
+
+    def test_constructor_failure_whose_cleanup_also_fails_disconnects_and_reports_both(self):
+        client = FakeRemoteClient()
+        client.fail_on["sim.setObjectParent"] = Exception("transport timeout")
+        client.fail_on_nth["sim.stopSimulation"] = 2   # the teardown's stop; the build's was the first
+        with patch.dict(sys.modules, {cs.CLIENT_PACKAGE: SimpleNamespace(RemoteAPIClient=lambda host, port: client)}), \
+                patch.object(cs, "port_open", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "set_object_parent failed: .*; cleanup after this failure also "
+                                                       "failed: CoppeliaTableSim cleanup failed: stop_and_wait: .*injected"):
+                cs.CoppeliaTableSim(DEFAULT_SCENE, panda_model=PANDA_MODEL)
+        self.assertEqual(client.sim.objects, {})
+        self.assertTrue(client.terminated)   # nobody can repeat a constructor's cleanup: the client is released
+
+    def test_constructor_failure_reports_a_failing_client_release_as_well(self):
+        client = FakeRemoteClient()
+        client.fail_on["sim.setObjectParent"] = Exception("transport timeout")
+        client.fail_on_nth["sim.stopSimulation"] = 2
+
+        def stuck_term():
+            raise OSError("context stuck")
+        client.context = SimpleNamespace(term=stuck_term)
+        with patch.dict(sys.modules, {cs.CLIENT_PACKAGE: SimpleNamespace(RemoteAPIClient=lambda host, port: client)}), \
+                patch.object(cs, "port_open", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "set_object_parent failed: .*; cleanup after this failure also "
+                                                       "failed: .*stop_and_wait: .*injected.*; closing the ZMQ remote API "
+                                                       "client .* failed: OSError: context stuck"):
+                cs.CoppeliaTableSim(DEFAULT_SCENE, panda_model=PANDA_MODEL)
+
+    def test_close_reports_handles_it_cannot_remove_once_the_session_is_gone(self):
+        client = FakeRemoteClient()
+        sim, _ = _build(client)
+        sim._session.close()   # the owner of an injected client ended the session under the instance
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed: the session is closed, so the registered handles "
+                                                   "cannot be removed"):
+            sim.close()
+        self.assertGreater(len(client.sim.objects), 10)   # nothing could be removed; it stays registered
+
+    def test_close_interrupted_at_the_model_is_completed_by_a_second_close(self):
+        client = FakeRemoteClient()
+        bystander = client.sim.createDummy(0.01)
+        sim, _ = _build(client)
+        model_tree = set(client.sim.getObjectsInTree(sim.robot, _Const.handle_all, 0))
+        in_model = model_tree & set(sim._tracked)   # the rig and the wrist sensors live in the model tree
+        client.fail_on["sim.removeModel"] = Exception("transport timeout")
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed: remove_model: .*transport timeout"):
+            sim.close()
+        self.assertEqual(set(client.sim.objects), (model_tree - in_model) | {bystander})   # everything else is gone
+        self.assertEqual(sim._tracked, [])
+        self.assertIsNotNone(sim.robot)                                      # the model stays registered
+        with self.assertRaisesRegex(RuntimeError, "cannot reset a closed"):
+            sim.reset()                                                      # closed for use from the first call on
+        sim.close()
+        self.assertEqual(list(client.sim.objects), [bystander])              # scene count back to the baseline
+        self.assertEqual((sim._tracked, sim.robot, sim._ik), ([], None, None))
+        self.assertIsNone(sim._session.sim)                                  # disconnected
+        calls = len(client.calls)
+        sim.close()
+        self.assertEqual(len(client.calls), calls)                           # the third call is a no-op
+
+    def test_close_interrupted_at_the_tracked_handles_skips_what_vanished_with_the_model(self):
+        """The rig is tracked AND lives in the model tree: when the tracked removal fails and the
+        model goes first, the repeat skips the handles that vanished instead of failing on them."""
+        client = FakeRemoteClient()
+        sim, _ = _build(client)
+        model_tree = set(client.sim.getObjectsInTree(sim.robot, _Const.handle_all, 0))
+        tracked = list(sim._tracked)
+        self.assertTrue(set(sim.gripper_joints + sim.pads + [sim.hand, sim.ee_link]) <= set(tracked))
+        client.fail_on["sim.removeObjects"] = Exception("transport timeout")
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed: remove_objects: .*transport timeout"):
+            sim.close()
+        self.assertEqual(sim._tracked, tracked)                               # kept for the repeat
+        self.assertIsNone(sim.robot)                                          # the model (and the rig in it) went
+        self.assertTrue(model_tree.isdisjoint(client.sim.objects))
+        self.assertEqual(set(client.sim.objects), (set(tracked) - model_tree))
+        sim.close()
+        self.assertEqual(client.sim.objects, {})
+        self.assertEqual(sim._tracked, [])
+
+    def test_rebuild_failure_during_reset_is_cleaned_up_by_close(self):
+        client = FakeRemoteClient()
+        sim, _ = _build(client)
+        client.fail_on["sim.setObjectParent"] = Exception("transport timeout")   # the rebuilt hand's parenting
+        with self.assertRaisesRegex(RuntimeError, "set_object_parent failed"):
+            sim.reset()
+        rebuilt = {o.body_id for o in sim.objects}
+        self.assertTrue(rebuilt <= set(client.sim.objects))   # the half-built rebuild stays registered
+        sim.close()
+        self.assertEqual(client.sim.objects, {})
+
+    def test_reset_repeats_a_teardown_that_failed(self):
+        client = FakeRemoteClient()
+        sim, _ = _build(client)
+        client.fail_on["sim.removeObjects"] = Exception("transport timeout")
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed: remove_objects"):
+            sim.reset()
+        sim.reset()
+        self.assertEqual([o.object_id for o in sim.objects], ["blue-cube", "red-cube"])
+        self.assertEqual(sim.capture().camera.instance_colors, tuple((o.body_id, o.color) for o in sim.objects))
+        sim.close()
         self.assertEqual(client.sim.objects, {})
 
     def test_unknown_colour_fails_before_touching_the_app(self):

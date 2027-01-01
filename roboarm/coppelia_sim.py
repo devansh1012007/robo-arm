@@ -37,12 +37,13 @@ from .constants import (
     WORKSPACE_ORIGIN_M,
     WORKSPACE_WIDTH_CM,
 )
+from .settings import COPPELIA_HOST_DEFAULT, COPPELIA_PORT_DEFAULT
 from .sim import SimObject, _move_accepted, _orientation_error_deg
 from .state import ObjectState, SimState
 from .types import Action, ActionResult, CameraFrame, CameraInfo
 
-DEFAULT_HOST = "localhost"
-DEFAULT_PORT = 23000
+DEFAULT_HOST = COPPELIA_HOST_DEFAULT   # one source with the CLI path (roboarm.settings): "127.0.0.1"
+DEFAULT_PORT = COPPELIA_PORT_DEFAULT
 PORT_CHECK_TIMEOUT_S = 2.0          # TCP probe; the 2.0.4 REQ socket would otherwise block forever
 RECEIVE_TIMEOUT_MS = 30_000         # ms; client.socket.RCVTIMEO for clients the backend creates
 STOP_TIMEOUT_S = 10.0               # wait for sim.simulation_stopped after stopSimulation()
@@ -474,9 +475,16 @@ class _CoppeliaSession:
         return str(self.sim.getStringParam(getattr(self.sim, name)))
 
     # -- scene objects ----------------------------------------------------------------
+    # Every create* method takes ``track`` (the backend's ``_track``) and hands it the new handle
+    # right after the creating remote call, BEFORE any further call that can fail: a failure in
+    # the remaining calls (flags, mass, colour, alias, parenting) still leaves the handle
+    # registered, so the teardown removes it instead of orphaning it at scene level.
     @_remote
-    def create_cuboid(self, sizes, color_rgb, *, static: bool, respondable: bool, mass=None, alias=None) -> int:
+    def create_cuboid(self, sizes, color_rgb, *, static: bool, respondable: bool, mass=None, alias=None,
+                      track=None) -> int:
         handle = int(self.sim.createPrimitiveShape(self.sim.primitiveshape_cuboid, [float(s) for s in sizes], 0))
+        if track is not None:
+            track(handle)
         self.sim.setObjectInt32Parameter(handle, self.sim.shapeintparam_static, int(static))
         self.sim.setObjectInt32Parameter(handle, self.sim.shapeintparam_respondable, int(respondable))
         if mass is not None:
@@ -487,8 +495,10 @@ class _CoppeliaSession:
         return handle
 
     @_remote
-    def create_dummy(self, size: float, alias: str, parent: int, position_in_parent) -> int:
+    def create_dummy(self, size: float, alias: str, parent: int, position_in_parent, track=None) -> int:
         handle = int(self.sim.createDummy(float(size)))
+        if track is not None:
+            track(handle)
         self.sim.setObjectAlias(handle, alias)
         self.sim.setObjectParent(handle, int(parent), False)
         self.sim.setObjectPosition(handle, [float(v) for v in position_in_parent], int(parent))
@@ -496,9 +506,11 @@ class _CoppeliaSession:
 
     @_remote
     def create_prismatic_joint(self, alias: str, parent: int, position_in_parent, orientation_in_parent,
-                               interval) -> int:
+                               interval, track=None) -> int:
         handle = int(self.sim.createJoint(self.sim.joint_prismatic, self.sim.jointmode_dynamic, 0,
                                           [float(v) for v in FINGER_JOINT_SIZES_M]))
+        if track is not None:
+            track(handle)
         self.sim.setObjectAlias(handle, alias)
         self.sim.setObjectParent(handle, int(parent), False)
         self.sim.setObjectPosition(handle, [float(v) for v in position_in_parent], int(parent))
@@ -605,28 +617,21 @@ class _CoppeliaSession:
         size, pose = self.sim.getShapeBB(int(handle))
         return tuple(float(v) for v in size), tuple(float(v) for v in pose)
 
-    @_remote
-    def set_int32_parameter(self, handle: int, name: str, value: int) -> None:
-        self.sim.setObjectInt32Parameter(int(handle), getattr(self.sim, name), int(value))
-
-    @_remote
-    def int32_parameter(self, handle: int, name: str) -> int:
-        # Parameter getters return (flag, value) over the remote API.
-        flag, value = self.sim.getObjectInt32Parameter(int(handle), getattr(self.sim, name))
-        if not flag:
-            raise RuntimeError(f"object {handle} has no int32 parameter {name}")
-        return int(value)
-
     # -- vision sensors ---------------------------------------------------------------
     @_remote
     def create_vision_sensor(self, width: int, height: int, near: float, far: float, fov_deg: float,
-                             alias: str) -> int:
+                             alias: str, track=None) -> int:
         """Perspective sensor (options bit 1; options 0 would be ORTHOGRAPHIC) with the
         PyBullet-equivalent vertical field of view ``fov_deg`` (see :func:`sensor_angle_rad`)."""
+        # intParams carries six entries although the bundled API reference documents four
+        # (``int[4] intParams``): x and y resolution followed by four zeros.  Six is the count the
+        # verified live recipe uses (docs/COPPELIASIM_SETUP.md, "Camera calibration") and the fake pins.
         handle = int(self.sim.createVisionSensor(2, [int(width), int(height), 0, 0, 0, 0],
                                                  [float(near), float(far), sensor_angle_rad(fov_deg, width, height),
                                                   0, 0, 0, 0, 0, 0, 0, 0],
                                                  None))
+        if track is not None:
+            track(handle)
         self.sim.setObjectAlias(handle, alias)
         self.sim.setExplicitHandling(handle, 1)
         return handle
@@ -678,8 +683,11 @@ class _CoppeliaSession:
             index += 1
 
     @_remote
-    def create_force_sensor(self) -> int:
-        return int(self.sim.createForceSensor(0, [0] * 5, [0.0] * 5))
+    def create_force_sensor(self, track=None) -> int:
+        handle = int(self.sim.createForceSensor(0, [0] * 5, [0.0] * 5))
+        if track is not None:
+            track(handle)
+        return handle
 
     # -- simIK ------------------------------------------------------------------------
     @_remote
@@ -872,7 +880,8 @@ class CoppeliaTableSim:
       single stepping path used by ``_advance``, the ``p`` shim and the placement oracle --
       and ``sim_time_s`` is the application clock since the arm reset);
     * ``reset()`` rebuilds the scene; ``close()`` removes exactly the handles this instance
-      created and leaves the rest of the application's scene alone.
+      created (the gripper rig's included), leaves the rest of the application's scene alone,
+      and can be repeated after a failed cleanup.
     """
 
     backend = "coppeliasim"
@@ -904,7 +913,8 @@ class CoppeliaTableSim:
         self.held: SimObject | None = None
         self._grasp_constraint: int | None = None
         self._attached_body_id: int | None = None   # body carried by the grasp sensor, if any
-        self._tracked: list[int] = []      # scene-level handles created by this instance
+        self._tracked: list[int] = []      # every handle this instance created, in creation order (the
+                                          # loaded model and the IK environment live in robot/_ik)
         self._closed = False
         self.simulator_version: str | None = None   # e.g. "4.10.0 rev0", read from the application
         self.step_count = 0
@@ -962,16 +972,16 @@ class CoppeliaTableSim:
         session.stop_and_wait()   # objects created while the simulation runs vanish when it stops
         session.set_engine(engine_code(self.physics_engine))
         session.set_time_step(TIME_STEP_S)
-        self.table = self._track(session.create_cuboid(TABLE_SIZES_M, TABLE_COLOR_RGB, static=True,
-                                                       respondable=True, alias="roboarm_table"))
+        self.table = session.create_cuboid(TABLE_SIZES_M, TABLE_COLOR_RGB, static=True,
+                                           respondable=True, alias="roboarm_table", track=self._track)
         session.set_object_position(self.table, TABLE_CENTRE_M)
         for name, color, x_cm, y_cm, height_cm in self._scene_spec:
             if color not in COLORS:
                 raise ValueError(f"unknown scene colour {color!r} for object {name!r}; choose from {sorted(COLORS)}")
             height_m = float(height_cm) / 100
-            handle = self._track(session.create_cuboid((OBJECT_SIDE_M, OBJECT_SIDE_M, height_m),
-                                                       COLORS[color][0][:3], static=False, respondable=True,
-                                                       mass=OBJECT_MASS_KG))
+            handle = session.create_cuboid((OBJECT_SIDE_M, OBJECT_SIDE_M, height_m),
+                                           COLORS[color][0][:3], static=False, respondable=True,
+                                           mass=OBJECT_MASS_KG, track=self._track)
             session.set_object_position(handle, (WORKSPACE_ORIGIN_M[0] + float(x_cm) / 100,
                                                  WORKSPACE_ORIGIN_M[1] + float(y_cm) / 100,
                                                  self.table_z + height_m / 2))
@@ -1000,19 +1010,22 @@ class CoppeliaTableSim:
         if len(flange) != 1:
             raise RuntimeError(f"expected one flange force sensor ending in 'connection', found {len(flange)}")
         session.set_object_position(self.robot, ROBOT_BASE_M)
+        # The rig's objects are tracked from creation: until each is parented into the model tree
+        # it sits at scene level, so a failure in between must still let the teardown remove it.
         hand = session.create_cuboid(HAND_SIZES_M, HAND_COLOR_RGB, static=False, respondable=False,
-                                     mass=HAND_MASS_KG, alias="roboarm_hand")
+                                     mass=HAND_MASS_KG, alias="roboarm_hand", track=self._track)
         flange_position, flange_quaternion = session.object_pose(flange[0])
         session.set_object_pose(hand, flange_position + flange_quaternion)
         session.set_object_parent(hand, flange[0], True)
         self.hand = hand
-        self.ee_link = session.create_dummy(0.005, "roboarm_ee", hand, EE_IN_HAND_M)
+        self.ee_link = session.create_dummy(0.005, "roboarm_ee", hand, EE_IN_HAND_M, track=self._track)
         finger_z = PAD_CENTRE_IN_HAND_M
         for side, name in ((+1, "left"), (-1, "right")):
             joint = session.create_prismatic_joint(f"roboarm_finger_{name}", hand, (0.0, 0.0, finger_z),
-                                                   (-side * math.pi / 2, 0.0, 0.0), (0.0, FINGER_TRAVEL_M))
+                                                   (-side * math.pi / 2, 0.0, 0.0), (0.0, FINGER_TRAVEL_M),
+                                                   track=self._track)
             pad = session.create_cuboid(PAD_SIZES_M, PAD_COLOR_RGB, static=False, respondable=True,
-                                        mass=PAD_MASS_KG, alias=f"roboarm_pad_{name}")
+                                        mass=PAD_MASS_KG, alias=f"roboarm_pad_{name}", track=self._track)
             session.set_object_parent(pad, joint, False)
             session.set_object_position(pad, (0.0, side * PAD_OFFSET_Y_M, finger_z), hand)
             session.set_object_orientation(pad, (0.0, 0.0, 0.0), hand)
@@ -1022,7 +1035,8 @@ class CoppeliaTableSim:
             session.set_joint_position_control(joint, ARM_MAX_FORCE_N if joint in self.arm_joints else FINGER_MAX_FORCE_N)
         self.p._robot_root = self.robot
         self.p._robot_shapes = set(session.tree_objects(self.robot, sim.object_shape_type))
-        target_dummy = self._track(session.create_dummy(0.01, "roboarm_ik_target", sim.handle_world, (0.0, 0.0, 0.0)))
+        target_dummy = session.create_dummy(0.01, "roboarm_ik_target", sim.handle_world, (0.0, 0.0, 0.0),
+                                            track=self._track)
         self._ik = session.ik_setup(self.robot, self.ee_link, target_dummy, self.arm_joints)
         left = session.object_position(self.pads[0], self.ee_link)
         right = session.object_position(self.pads[1], self.ee_link)
@@ -1048,12 +1062,12 @@ class CoppeliaTableSim:
             session.set_object_pose(handle, WRIST_CAMERA["eye_local_m"] + WRIST_SENSOR_QUATERNION, self.ee_link)
 
     def _create_camera(self, name: str, near: float, far: float, fov_deg: float) -> _Camera:
-        rgb = self._track(self._session.create_vision_sensor(FRAME_WIDTH, FRAME_HEIGHT, near, far, fov_deg,
-                                                             f"roboarm_{name}_rgb"))
-        # Tracked like its parent: removing a parent in CoppeliaSim does NOT remove its children
+        rgb = self._session.create_vision_sensor(FRAME_WIDTH, FRAME_HEIGHT, near, far, fov_deg,
+                                                 f"roboarm_{name}_rgb", track=self._track)
+        # Tracked like their parent: removing a parent in CoppeliaSim does NOT remove its children
         # (they are re-parented to the scene), so every created handle is removed explicitly.
-        coded = self._track(self._session.create_vision_sensor(FRAME_WIDTH, FRAME_HEIGHT, near, far, fov_deg,
-                                                               f"roboarm_{name}_coded"))
+        coded = self._session.create_vision_sensor(FRAME_WIDTH, FRAME_HEIGHT, near, far, fov_deg,
+                                                   f"roboarm_{name}_coded", track=self._track)
         self._session.set_render_mode(coded, CODED_RENDER_MODE)
         self._session.set_object_parent(coded, rgb, False)          # co-located coded twin
         self._session.set_object_pose(coded, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0), rgb)
@@ -1318,7 +1332,7 @@ class CoppeliaTableSim:
     def _attach(self, obj: SimObject) -> int:
         """Rigidly carry ``obj`` through a force sensor parented to the hand; returns the sensor handle."""
         session = self._session
-        sensor = self._track(session.create_force_sensor())
+        sensor = session.create_force_sensor(track=self._track)
         session.set_object_parent(sensor, self.hand, False)
         session.set_object_position(sensor, GRASP_SENSOR_IN_HAND_M, self.hand)
         session.set_object_parent(obj.body_id, sensor, True)
@@ -1338,21 +1352,36 @@ class CoppeliaTableSim:
 
     # -- lifecycle --------------------------------------------------------------------
     def reset(self) -> None:
-        """Stop, remove everything this instance created, and rebuild the scene from the same object list."""
+        """Stop, remove everything this instance created, and rebuild the scene from the same object list.
+
+        If the teardown or the rebuild fails, whatever it created stays registered and is removed
+        by the next ``reset()`` or ``close()``.
+        """
         self._ensure_usable("reset")
         self._teardown(close_session=False)
         self._build()
 
     def close(self) -> None:
-        """Stop the simulation, remove exactly the tracked handles and the arm model, and disconnect.
+        """Stop the simulation, remove exactly the handles this instance created, and disconnect.
 
-        Idempotent.  A cleanup failure is reported (as ``RuntimeError``) after every stage
-        has been attempted.
+        Idempotent, and repeatable after a failure: a cleanup failure is reported (as
+        ``RuntimeError``) after every stage has been attempted, the handles a failed stage was
+        to remove stay registered and the session stays connected, so a second ``close()``
+        removes what is left and disconnects.
         """
-        if self._closed:
+        if self._closed and not self._cleanup_pending():
             return
         self._closed = True
         self._teardown()
+
+    def _handles_pending(self) -> bool:
+        """True while handles this instance created may still be in the application."""
+        return bool(self._tracked) or self.robot is not None or self._ik is not None
+
+    def _cleanup_pending(self) -> bool:
+        """True while a ``close()`` still has work: handles that may be in the application, or a
+        session that is not disconnected yet."""
+        return self._handles_pending() or self._session.sim is not None
 
     def _ensure_usable(self, operation: str) -> None:
         if self._closed:
@@ -1362,43 +1391,70 @@ class CoppeliaTableSim:
         try:
             self._teardown()
         except RuntimeError as cleanup_exc:
+            try:
+                self._session.close()   # nobody can repeat the cleanup of a constructor that failed
+            except RuntimeError as close_exc:
+                cleanup_exc = RuntimeError(f"{cleanup_exc}; {close_exc}")
             raise RuntimeError(f"{exc}; cleanup after this failure also failed: {cleanup_exc}") from exc
         raise exc
 
     def _teardown(self, close_session: bool = True) -> None:
+        """Run every teardown stage, then forget the scene state.
+
+        A stage that fails keeps the handles it was to remove (so a repeated call removes them)
+        and its error.  The session is disconnected only when every stage succeeded: a failed
+        ``close()`` keeps it so that the call can be repeated against the application.
+        """
         session = self._session
         errors: list[str] = []
-        if session.sim is not None:
-            for stage in self._teardown_stages():
-                try:
-                    stage()
-                except RuntimeError as cleanup_exc:
-                    errors.append(f"{stage.__name__}: {cleanup_exc}")
+        if self._handles_pending():
+            if session.sim is None:
+                errors.append("the session is closed, so the registered handles cannot be removed")
+            else:
+                for name, stage in self._teardown_stages():
+                    try:
+                        stage()
+                    except RuntimeError as cleanup_exc:
+                        errors.append(f"{name}: {cleanup_exc}")
         self.objects, self.body_colors = [], {}
         self.held = self._grasp_constraint = self._attached_body_id = None
-        self._tracked = []
-        self.robot = self.ee_link = self.hand = self.table = None
+        self.ee_link = self.hand = self.table = None
         self.arm_joints, self.gripper_joints, self.pads = [], [], []
         self.camera = self.wrist_camera = None
-        self._ik = None
         self.simulator_version = None
-        if close_session:
+        if close_session and not errors:
             session.close()
         if errors:
             raise RuntimeError("CoppeliaTableSim cleanup failed: " + "; ".join(errors))
 
     def _teardown_stages(self):
+        """``(name, stage)`` pairs in execution order.  A stage that succeeds forgets its own
+        handles; one that fails keeps them, so the teardown can be repeated."""
         session = self._session
-        yield session.stop_and_wait
-        # Tracked handles first (newest first, i.e. children before their parents): some (the
-        # wrist sensors) are parented inside the model tree and would vanish with the model,
-        # making a second removal fail; and CoppeliaSim re-parents the children of a removed
-        # object to the scene instead of removing them, so every handle is listed explicitly.
-        yield lambda: session.remove_objects(list(reversed(self._tracked)))
+
+        def remove_tracked():
+            session.remove_objects(list(reversed(self._tracked)))
+            self._tracked = []
+
+        def remove_model():
+            session.remove_model(self.robot)
+            self.robot = None
+
+        def erase_ik():
+            session.ik_erase(self._ik[0])
+            self._ik = None
+
+        yield "stop_and_wait", session.stop_and_wait
+        # Tracked handles first, newest first (children before their parents): CoppeliaSim
+        # re-parents the children of a removed object to the scene instead of removing them, so
+        # every handle is listed explicitly -- the wrist sensors, which are parented inside the
+        # model tree and would otherwise vanish with it (making a second removal fail), and the
+        # gripper rig (hand, EE dummy, finger joints, pads), which lives in that tree as well.
+        yield "remove_objects", remove_tracked
         if self.robot is not None:
-            yield lambda: session.remove_model(self.robot)
+            yield "remove_model", remove_model
         if self._ik is not None:
-            yield lambda: session.ik_erase(self._ik[0])
+            yield "ik_erase", erase_ik
 
     def __enter__(self) -> "CoppeliaTableSim":
         return self
