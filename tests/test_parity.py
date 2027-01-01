@@ -2,11 +2,14 @@
 
 The committed PyBullet fixtures under ``tests/fixtures/parity`` are the
 reference: every run re-records and replays them on the default backend and
-fails with the exact deltas when it drifts.  The comparison, serialization,
-and CLI paths are unit-tested with a physics-free ``FakeSim`` (a divergence is
-built by hand, not by waiting for physics), and the CoppeliaSim branch is
-exercised through a stub module injected into ``sys.modules`` -- neither the
-real backend nor its ZeroMQ client is imported here.
+fails with the exact deltas when it drifts.  They were recorded with
+``--variation-cm 2``, so each seed is a distinct seeded scene and the set keeps
+its honest failures (episodes the oracle rejects).  The comparison,
+serialization, CLI, and fixture-gate paths are unit-tested with a physics-free
+``FakeSim`` (a divergence is built by hand, not by waiting for physics), and
+the CoppeliaSim branch is exercised through a stub module injected into
+``sys.modules`` -- neither the real backend nor its ZeroMQ client is imported
+here.
 """
 import io
 import json
@@ -44,6 +47,10 @@ from roboarm.types import Action, ActionResult, CameraFrame, ObjectEstimate
 _REPOSITORY = Path(__file__).resolve().parents[1]
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "parity"
 FIXTURE_SEEDS = (0, 1, 2)
+# The committed set is recorded with ``catalog --variation-cm 2``: at variation 0
+# ``make_scenario`` returns the base layout for every seed, so the three fixtures
+# per scenario would be the same scene and the set would hold no honest failure.
+FIXTURE_VARIATION_CM = 2.0
 FIXTURE_SIZE_LIMIT_BYTES = 25_000
 _OUTCOME_FIELDS = ("success", "grasped", "released", "placed", "terminated")
 _SIMULATOR_VARIABLES = (SIM_BACKEND_ENV, COPPELIA_HOST_ENV, COPPELIA_PORT_ENV, COPPELIA_ENGINE_ENV)
@@ -224,12 +231,97 @@ def _kinds(report):
     return [violation.kind for violation in report.violations]
 
 
-def _max_deltas(report):
+def _compared_states(report):
     states = [report.initial] + [action.after for action in report.actions if action.after is not None]
     if report.settled is not None:
         states.append(report.settled)
+    return states
+
+
+def _max_deltas(report):
     fields = ("max_object_xy_cm", "max_object_z_cm", "max_object_angle_deg", "ee_position_cm", "ee_orientation_deg")
-    return {field: max(getattr(state, field) for state in states) for field in fields}
+    return {field: max(getattr(state, field) for state in _compared_states(report)) for field in fields}
+
+
+def _without_wall_time(trace):
+    """``trace`` as it reads back from a file: wall time is measured per run
+    and is not stored, so every action's ``wall_time_s`` is ``None``."""
+    return replace(trace, actions=tuple(replace(record_, wall_time_s=None) for record_ in trace.actions))
+
+
+# ---------------------------------------------------------------------------
+# The fixture gate (shared by the FakeSim tests below and the PyBullet fixture tests)
+# ---------------------------------------------------------------------------
+def _is_exempt_settled_bystander_xy(violation, fixture):
+    """The fixture gate's single cross-build exemption: the XY position of a
+    non-target object at the post-release settle.  Z and orientation of the
+    same object, every pre-settle state, and the target itself stay gated."""
+    return (violation.kind == "object_xy" and violation.state == "settled"
+            and violation.object_id is not None and violation.object_id != fixture.outcome.target_id)
+
+
+def _gated_deltas(report, target_id):
+    """Maximum per-kind delta over the gated comparisons only: every state and
+    object except the exempted settled-bystander XY (see ``_assert_agreement``)."""
+    def gated(state):
+        if state.label != "settled":
+            return state.objects
+        return tuple(error for error in state.objects if error.object_id == target_id)
+
+    states = _compared_states(report)
+    objects = [error for state in states for error in gated(state)]
+    return {
+        "max_object_xy_cm": max((error.xy_cm for error in objects), default=0.0),
+        "max_object_z_cm": max((error.z_cm for error in objects), default=0.0),
+        "max_object_angle_deg": max((error.angle_deg for error in objects), default=0.0),
+        "ee_position_cm": max(state.ee_position_cm for state in states),
+        "ee_orientation_deg": max(state.ee_orientation_deg for state in states),
+    }
+
+
+def _assert_agreement(test, name, fixture, trace, report):
+    """Gate on what is stable across pybullet builds and print one summary line.
+
+    Two recordings on one machine agree bit for bit, but pybullet is not
+    bit-reproducible across builds: on the CI runner (pip-built with the
+    runner's compiler) the arm and target trajectories agree with the
+    committed fixtures to within about 0.35 cm and 3.2 deg, while a released
+    cube can land next to a bystander that comes to rest several cm apart
+    between the two builds.  The gate therefore requires every outcome,
+    placement, accepted, and held boolean to be identical and every compared
+    state to be within the characterization tolerances, with one exemption:
+    the XY position of a non-target object at the settle is reported and not
+    gated.  Everything else about that object (Z, orientation), every
+    pre-settle state, and the target stay gated.  ``compare_traces`` itself
+    never exempts anything.
+    """
+    exempt = [v for v in report.violations if _is_exempt_settled_bystander_xy(v, fixture)]
+    gated = [v for v in report.violations if not _is_exempt_settled_bystander_xy(v, fixture)]
+    deltas = _gated_deltas(report, fixture.outcome.target_id)
+    exempted = ", ".join(f"{v.object_id} {v.error:.3f} cm" for v in exempt) or "none"
+    frames = ("n/a" if report.frame_hashes_identical is None
+              else "identical" if report.frame_hashes_identical else "DIFFERENT")
+    print(f"{name}: gated max object XY {deltas['max_object_xy_cm']:.4f} cm, Z {deltas['max_object_z_cm']:.4f} cm, "
+          f"angle {deltas['max_object_angle_deg']:.4f} deg; EE {deltas['ee_position_cm']:.4f} cm / "
+          f"{deltas['ee_orientation_deg']:.4f} deg; exempted settled-bystander XY (reported, not gated): {exempted}; "
+          f"frame hashes {frames}")
+    test.assertEqual(gated, [], f"{name} left the tolerances:\n{parity.format_report(report)}")
+    for field in _OUTCOME_FIELDS:
+        test.assertEqual(getattr(fixture.outcome, field), getattr(trace.outcome, field),
+                         f"{name}: outcome.{field} differs ({fixture.outcome} vs {trace.outcome})")
+    test.assertEqual(fixture.outcome.action_count, trace.outcome.action_count)
+    test.assertEqual([record_.accepted for record_ in fixture.actions],
+                     [record_.accepted for record_ in trace.actions])
+    test.assertEqual([record_.held_object_id for record_ in fixture.actions],
+                     [record_.held_object_id for record_ in trace.actions], name)
+    scored = "scored" if fixture.placement is not None else "none"
+    test.assertEqual(fixture.placement is None, trace.placement is None,
+                     f"{name}: placement presence differs (reference {scored}, "
+                     f"candidate {'scored' if trace.placement is not None else 'none'})")
+    if fixture.placement is not None:
+        for field in ("success", "released", "on_table", "stationary"):
+            test.assertEqual(getattr(fixture.placement, field), getattr(trace.placement, field),
+                             f"{name}: placement.{field} differs")
 
 
 # ---------------------------------------------------------------------------
@@ -541,13 +633,63 @@ class CompareTracesTests(unittest.TestCase):
         self.assertGreaterEqual(report.final.reference_mean_wall_time_s, 0.0)
 
     def test_traces_of_different_episodes_are_rejected(self):
-        with self.assertRaisesRegex(ValueError, "different episodes"):
+        with self.assertRaisesRegex(ValueError, "different episodes: seed differs \\(reference 0, candidate 1\\)"):
             parity.compare_traces(self.reference, record_fake(seed=1))
-        with self.assertRaisesRegex(ValueError, "different episodes"):
+        with self.assertRaisesRegex(ValueError, "scenario differs \\(reference 'two_object_sort', "
+                                                "candidate 'dense_cluster'\\)"):
             parity.compare_traces(self.reference, record_fake(scenario="dense_cluster"))
+        # The variation is part of the episode's identity: a trace recorded at
+        # another variation is another scene, never a candidate for comparison.
         varied = replace(self.reference, variation_cm=2.0)
-        with self.assertRaisesRegex(ValueError, "different episodes"):
+        with self.assertRaisesRegex(ValueError, "different episodes: variation_cm differs \\(reference 0.0, "
+                                                "candidate 2.0\\)"):
             parity.compare_traces(self.reference, varied)
+        with self.assertRaisesRegex(ValueError, "variation_cm differs \\(reference 2.0, candidate 0.0\\)"):
+            parity.compare_traces(varied, self.reference)
+
+    def test_differing_action_lists_are_reported_as_a_warning_not_a_violation(self):
+        # Each backend's own perception issued its actions: the same episode may
+        # steer the arm to slightly different points.  That is visible in the
+        # report (first differing index and both actions) and never gated.
+        shifted = replace(self.reference.actions[0], action=Action("move", 28.5, 18.0, 15.6))
+        candidate = replace(self.reference, actions=(shifted,) + self.reference.actions[1:])
+        report = parity.compare_traces(self.reference, candidate)
+        self.assertTrue(report.within_tolerance)
+        self.assertEqual(report.violations, ())
+        difference = report.first_action_difference
+        self.assertEqual(difference, parity.ActionDifference(0, Action("move", 28.0, 18.0, 15.6),
+                                                             Action("move", 28.5, 18.0, 15.6)))
+        text = parity.format_report(report)
+        self.assertIn("warning: the traces issued different actions (informational, not gated); first difference at "
+                      "action 0: reference {\"kind\": \"move\", \"x_cm\": 28.0, \"y_cm\": 18.0, \"z_cm\": 15.6}, "
+                      "candidate {\"kind\": \"move\", \"x_cm\": 28.5, \"y_cm\": 18.0, \"z_cm\": 15.6}", text)
+        self.assertTrue(text.endswith("within_tolerance: True"))
+        # The first difference is the one reported; the rest of the list is not re-listed.
+        later = replace(self.reference.actions[3], action=Action("move", 54.0, 9.0, 15))
+        candidate = replace(candidate, actions=candidate.actions[:3] + (later,) + candidate.actions[4:])
+        self.assertEqual(parity.compare_traces(self.reference, candidate).first_action_difference, difference)
+        # Identical action lists carry no warning at all.
+        for clean in (parity.compare_traces(self.reference, record_fake()),
+                      parity.compare_traces(self.reference, replay_fake(self.reference))):
+            self.assertIsNone(clean.first_action_difference)
+            self.assertNotIn("warning:", parity.format_report(clean))
+
+    def test_action_list_length_difference_names_the_side_that_stopped_early(self):
+        candidate = record_fake(reject_at=3)
+        report = parity.compare_traces(self.reference, candidate)
+        # Actions 0-3 are identical (the rejection is an accepted-flag divergence, not an action one);
+        # the reference alone issued action 4.
+        self.assertEqual(report.first_action_difference,
+                         parity.ActionDifference(4, self.reference.actions[4].action, None))
+        self.assertIn(f"first difference at action 4: reference "
+                      f"{json.dumps(parity._action_to_dict(self.reference.actions[4].action))}, "
+                      f"candidate none (not issued)", parity.format_report(report))
+        self.assertFalse(report.within_tolerance)  # the exit code is still driven by the violations
+        reversed_report = parity.compare_traces(candidate, self.reference)
+        self.assertEqual(reversed_report.first_action_difference,
+                         parity.ActionDifference(4, None, self.reference.actions[4].action))
+        self.assertIn("first difference at action 4: reference none (not issued), candidate ",
+                      parity.format_report(reversed_report))
 
     def test_format_report_prints_tables_and_violations(self):
         clean = parity.format_report(parity.compare_traces(self.reference, record_fake()))
@@ -647,15 +789,21 @@ class SerializationTests(unittest.TestCase):
 
     def test_json_round_trip(self):
         data = parity.trace_to_dict(self.trace)
-        self.assertEqual(parity.trace_from_dict(json.loads(json.dumps(data))), self.trace)
+        self.assertEqual(parity.trace_from_dict(json.loads(json.dumps(data))), _without_wall_time(self.trace))
         with tempfile.TemporaryDirectory() as tempdir:
             path = Path(tempdir) / "trace.json"
             parity.write_trace(self.trace, path)
-            self.assertEqual(parity.read_trace(path), self.trace)
+            self.assertEqual(parity.read_trace(path), _without_wall_time(self.trace))
             text = path.read_text(encoding="utf-8")
             self.assertEqual(parity._json_text(json.loads(text)) + "\n", text)
             self.assertEqual(self.trace.actions[0].action, Action("move", 28.0, 18.0, 15.6))
             self.assertIsInstance(self.trace.actions[0].after.objects[0].position_m, tuple)
+            # What was measured in memory is not what the file keeps.
+            self.assertTrue(all(record_.wall_time_s > 0.0 for record_ in self.trace.actions))
+            self.assertTrue(all(record_.wall_time_s is None for record_ in parity.read_trace(path).actions))
+            self.assertIsNone(parity.read_trace(path).mean_wall_time_s())
+            self.assertAlmostEqual(self.trace.mean_wall_time_s(),
+                                   sum(r.wall_time_s for r in self.trace.actions) / len(self.trace.actions))
 
     def test_every_action_field_round_trips(self):
         done = replace(self.trace.actions[0], action=Action("done", object_id="blue-cube", goal_xy_cm=(1.0, 2.0)))
@@ -664,7 +812,7 @@ class SerializationTests(unittest.TestCase):
         restored = parity.trace_from_dict(json.loads(json.dumps(parity.trace_to_dict(trace))))
         self.assertEqual(restored.actions[0].action, Action("done", object_id="blue-cube", goal_xy_cm=(1.0, 2.0)))
         self.assertEqual(parity.trace_to_dict(trace)["actions"][1]["action"], {"kind": "gripper", "state": "open"})
-        self.assertEqual(restored, trace)
+        self.assertEqual(restored, _without_wall_time(trace))
 
     def test_identical_snapshots_are_stored_once(self):
         data = parity.trace_to_dict(self.trace)
@@ -679,12 +827,15 @@ class SerializationTests(unittest.TestCase):
         keys = ["schema_version", "origin", "recorded_at", "scenario", "seed", "variation_cm", "max_actions",
                 "environment", "states", "actions", "outcome", "placement", "settled", "captures"]
         self.assertEqual(list(parity.trace_to_dict(self.trace)), keys)
+        self.assertEqual(list(parity.trace_to_dict(self.trace)["actions"][0]),
+                         ["index", "action", "accepted", "detail", "held_object_id", "steps", "sim_time_s", "before",
+                          "after"])
         first, second = parity.trace_to_dict(record_fake()), parity.trace_to_dict(record_fake())
-        for data in (first, second):
-            data.pop("recorded_at")
-            for item in data["actions"]:
-                item.pop("wall_time_s")
+        # ``recorded_at`` is the only per-run field: two recordings of one episode differ in nothing else,
+        # so a regenerated fixture's diff is exactly that one line (wall time is measured but not written).
+        first.pop("recorded_at"), second.pop("recorded_at")
         self.assertEqual(first, second)
+        self.assertNotIn("wall_time_s", json.dumps(first))
         self.assertEqual(self.trace.schema_version, 1)
 
     def test_unsupported_schema_version_is_rejected(self):
@@ -692,6 +843,33 @@ class SerializationTests(unittest.TestCase):
         data["schema_version"] = 2
         with self.assertRaisesRegex(ValueError, "schema_version 2"):
             parity.trace_from_dict(data)
+
+    def test_shape_invalid_traces_are_rejected_as_value_errors(self):
+        # Parseable JSON that is not a trace must be a data error (exit 2 on the
+        # command line), never a KeyError/IndexError from inside the parser.
+        data = parity.trace_to_dict(self.trace)
+        for document, message in (
+            ({"schema_version": 1, "origin": "record"}, "missing 'recorded_at', 'scenario', 'seed', 'variation_cm'"),
+            ({**data, "states": []}, "not a parity trace: 'states' is empty"),
+            ({**data, "actions": [{"index": 0}]}, "malformed parity trace: KeyError: 'action'"),
+            ({**data, "actions": [{"index": 0, "action": {"kind": "move"}, "accepted": True, "detail": "x",
+                                   "held_object_id": None, "steps": 1, "sim_time_s": 0.1, "before": 0, "after": 99}]},
+             "malformed parity trace: IndexError"),
+            ({**data, "seed": "abc"}, "malformed parity trace: ValueError"),
+            ({**data, "outcome": {"success": True}}, "malformed parity trace: TypeError"),
+            ([1, 2, 3], "not a parity trace: expected a JSON object, got list"),
+            ([], "expected a JSON object, got list"),
+        ):
+            with self.subTest(document=document):
+                with self.assertRaisesRegex(ValueError, message):
+                    parity.trace_from_dict(document)
+
+    def test_a_trace_file_without_wall_time_still_reads(self):
+        # Traces written before wall time was dropped from the format carry the field; it is ignored.
+        data = parity.trace_to_dict(self.trace)
+        for item in data["actions"]:
+            item["wall_time_s"] = 0.5
+        self.assertEqual(parity.trace_from_dict(data), _without_wall_time(self.trace))
 
     def test_json_text_keeps_scalars_inline_and_items_on_their_own_lines(self):
         text = parity._json_text({"a": [], "b": {}, "c": [[1, 2], [3]], "d": None, "e": "x", "f": 1.5, "g": (1, 2)})
@@ -943,7 +1121,176 @@ class ParityCliTests(unittest.TestCase):
             self.assertIn("unsupported trace schema_version 99", message)
             other = FIXTURE_DIR / parity.fixture_name("two_object_sort", 1)
             message = self.assert_exits(["compare", "--reference", str(fixture), "--candidate", str(other)], 2)
-            self.assertIn("traces describe different episodes", message)
+            self.assertIn("traces describe different episodes: seed differs (reference 0, candidate 1)", message)
+
+    def test_a_trace_of_another_variation_is_refused_by_name(self):
+        # ``variation_cm`` is part of the episode's identity: a trace recorded at
+        # another variation is another scene, so comparing it against the committed
+        # set is a data error (exit 2) that names the field, never a divergence.
+        fixture = FIXTURE_DIR / parity.fixture_name("two_object_sort", 0)
+        with tempfile.TemporaryDirectory() as tempdir, self.stub_backend():
+            self.assertEqual(parity.read_trace(fixture).variation_cm, FIXTURE_VARIATION_CM)
+            # A reference recorded without ``--variation-cm`` (the default is 0) ...
+            var0 = Path(tempdir) / "var0.json"
+            code, stdout = self.run_main(["record", "--scenario", "two_object_sort", "--seed", "0", "--out", str(var0),
+                                          "--sim-backend", "coppeliasim"])
+            self.assertEqual(code, 0, stdout)
+            self.assertEqual(parity.read_trace(var0).variation_cm, 0.0)
+            # ... is refused as a candidate for the committed set, and vice versa.
+            for reference, candidate in ((fixture, var0), (var0, fixture)):
+                with self.subTest(reference=reference.name):
+                    message = self.assert_exits(["compare", "--reference", str(reference), "--candidate",
+                                                 str(candidate)], 2)
+                    self.assertIn("traces describe different episodes: variation_cm differs", message)
+            # A replay always runs at its reference's variation and stays comparable with it ...
+            replayed = Path(tempdir) / "replayed.json"
+            code, stdout = self.run_main(["replay", "--reference", str(var0), "--out", str(replayed),
+                                          "--sim-backend", "coppeliasim", "--engine", "Bullet"])
+            self.assertEqual(code, 0, stdout)
+            self.assertEqual(parity.read_trace(replayed).variation_cm, 0.0)
+            # ... but its result is refused as a candidate for a reference of another variation.
+            message = self.assert_exits(["compare", "--reference", str(fixture), "--candidate", str(replayed)], 2)
+            self.assertIn("variation_cm differs (reference 2.0, candidate 0.0)", message)
+
+    def test_parseable_but_shape_invalid_trace_exits_2(self):
+        # Exit 2 (data error), never 1 (the divergence code a script would read
+        # as a parity failure) and never a traceback.
+        fixture = FIXTURE_DIR / parity.fixture_name("two_object_sort", 0)
+        with tempfile.TemporaryDirectory() as tempdir:
+            bad = Path(tempdir) / "bad.json"
+            truncated = json.loads(fixture.read_text())
+            truncated["actions"][1]["after"] = 99
+            for document, expected in (({"schema_version": 1, "origin": "record"},
+                                        "not a parity trace: missing 'recorded_at', 'scenario', 'seed', "
+                                        "'variation_cm'"),
+                                       ({**json.loads(fixture.read_text()), "states": []},
+                                        "not a parity trace: 'states' is empty"),
+                                       ([1, 2, 3], "not a parity trace: expected a JSON object, got list"),
+                                       (truncated, "malformed parity trace: IndexError")):
+                with self.subTest(expected=expected):
+                    bad.write_text(json.dumps(document))
+                    message = self.assert_exits(["compare", "--reference", str(fixture), "--candidate", str(bad)], 2)
+                    self.assertIn(expected, message)
+            # The replay path reads the reference through the same parser.
+            with self.stub_backend():
+                message = self.assert_exits(["replay", "--reference", str(bad), "--sim-backend", "coppeliasim"], 2)
+            self.assertIn("malformed parity trace: IndexError", message)
+
+    def test_compare_prints_a_warning_when_action_lists_differ_without_changing_the_exit_code(self):
+        with tempfile.TemporaryDirectory() as tempdir, self.stub_backend():
+            reference, other = Path(tempdir) / "ref.json", Path(tempdir) / "other.json"
+            self.run_main(["record", "--scenario", "two_object_sort", "--seed", "0", "--out", str(reference),
+                           "--sim-backend", "coppeliasim"])
+            data = json.loads(reference.read_text())
+            data["actions"][0]["action"]["x_cm"] += 1.0
+            # The after-state follows the shifted move (end effector included), so no tolerance is left.
+            ee = data["states"][data["actions"][0]["after"]]["ee_position_m"]
+            data["states"][data["actions"][0]["after"]]["ee_position_m"] = [ee[0] + 0.01, ee[1], ee[2]]
+            other.write_text(json.dumps(data))
+            code, stdout = self.run_main(["compare", "--reference", str(reference), "--candidate", str(other)])
+            self.assertEqual(code, 0, stdout)
+            self.assertIn("violations: none", stdout)
+            self.assertIn("warning: the traces issued different actions (informational, not gated); first difference "
+                          "at action 0: reference {\"kind\": \"move\", \"x_cm\": 28.0, \"y_cm\": 18.0, "
+                          "\"z_cm\": 15.6}, candidate {\"kind\": \"move\", \"x_cm\": 29.0, \"y_cm\": 18.0, "
+                          "\"z_cm\": 15.6}", stdout)
+            self.assertIn("within_tolerance: True", stdout)
+            # Wall time is not stored in a trace file, so a file-vs-file comparison reports none.
+            self.assertIn("| mean wall time per action (s) | n/a | n/a | - |", stdout)
+            # Identical action lists: no warning line.
+            code, stdout = self.run_main(["compare", "--reference", str(reference), "--candidate", str(reference)])
+            self.assertEqual(code, 0, stdout)
+            self.assertNotIn("warning:", stdout)
+            # A replay in memory still reports its measured wall time next to the reference's absent one.
+            code, stdout = self.run_main(["replay", "--reference", str(reference), "--out", str(other),
+                                          "--sim-backend", "coppeliasim"])
+            self.assertEqual(code, 0, stdout)
+            self.assertNotIn("warning:", stdout)
+            self.assertRegex(stdout, r"\| mean wall time per action \(s\) \| n/a \| 0\.\d{4} \| - \|")
+            # The exit code stays driven by the tolerance result: a real divergence still exits 1.
+            data["states"][data["actions"][0]["after"]]["ee_position_m"] = [ee[0] + 0.05, ee[1], ee[2]]
+            other.write_text(json.dumps(data))
+            code, stdout = self.run_main(["compare", "--reference", str(reference), "--candidate", str(other)])
+            self.assertEqual(code, 1)
+            self.assertIn("first difference at action 0", stdout)
+            self.assertIn("within_tolerance: False", stdout)
+
+
+# ---------------------------------------------------------------------------
+# The fixture gate, pinned with FakeSim (the PyBullet run below never takes the exemption)
+# ---------------------------------------------------------------------------
+class FixtureGateTests(unittest.TestCase):
+    """``_assert_agreement`` is the gate the committed fixtures are held to on
+    every run.  On the machine that recorded them no violation is ever
+    produced, so the exemption it carries for cross-build pybullet divergence
+    is pinned here with hand-built traces: only the XY position of a
+    non-target object at the settle is reported and not gated."""
+
+    def setUp(self):
+        self.fixture = record_fake()
+        self.target = self.fixture.outcome.target_id
+        self.bystander = next(obj.object_id for obj in self.fixture.settled.objects if obj.object_id != self.target)
+        self.assertNotIn(self.bystander, (self.target,))
+        self.assertTrue(self.fixture.outcome.success)
+
+    def gate(self, candidate):
+        """Run the fixture gate on ``candidate`` and return ``(report, output)``."""
+        report = parity.compare_traces(self.fixture, candidate)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            _assert_agreement(self, "fake-0", self.fixture, candidate, report)
+        return report, output.getvalue()
+
+    def assert_gated(self, candidate, *messages):
+        with self.assertRaises(AssertionError) as caught:
+            self.gate(candidate)
+        for message in messages:
+            self.assertIn(message, str(caught.exception))
+
+    def test_settled_bystander_xy_is_reported_but_not_gated(self):
+        candidate = replace(self.fixture, settled=_with_object(self.fixture.settled, self.bystander, dx_cm=6.0))
+        report, output = self.gate(candidate)
+        # ``compare_traces`` itself stays strict: the violation is there ...
+        self.assertEqual([(v.kind, v.state, v.object_id) for v in report.violations],
+                         [("object_xy", "settled", self.bystander)])
+        # ... the gate exempts exactly that one and prints it on the single summary line.
+        self.assertEqual(len(output.strip().splitlines()), 1)
+        self.assertIn(f"gated max object XY 0.0000 cm", output)
+        self.assertIn(f"exempted settled-bystander XY (reported, not gated): {self.bystander} 6.000 cm", output)
+        self.assertIn("frame hashes identical", output)
+
+    def test_settled_bystander_z_is_a_violation(self):
+        candidate = replace(self.fixture, settled=_with_object(self.fixture.settled, self.bystander, dz_cm=5.0))
+        self.assert_gated(candidate, f"settled {self.bystander}: Z error 5.000 cm exceeds 1.0 cm")
+
+    def test_settled_bystander_orientation_is_a_violation(self):
+        candidate = replace(self.fixture, settled=_with_object(self.fixture.settled, self.bystander, yaw_deg=15.0))
+        self.assert_gated(candidate, f"settled {self.bystander}: orientation error 15.00 deg exceeds 12.0 deg")
+
+    def test_bystander_xy_before_the_settle_is_a_violation(self):
+        candidate = _after_perturbed(self.fixture, 2, self.bystander, dx_cm=6.0)
+        self.assert_gated(candidate, f"action 2 {self.bystander}: XY error 6.000 cm exceeds 1.5 cm")
+
+    def test_settled_target_xy_is_a_violation(self):
+        candidate = replace(self.fixture, settled=_with_object(self.fixture.settled, self.target, dx_cm=2.0))
+        self.assert_gated(candidate, f"settled {self.target}: XY error 2.000 cm exceeds 1.5 cm")
+
+    def test_initial_bystander_xy_is_a_violation(self):
+        candidate = replace(self.fixture, initial=_with_object(self.fixture.initial, self.bystander, dx_cm=6.0))
+        self.assert_gated(candidate, f"initial {self.bystander}: XY error 6.000 cm exceeds 1.5 cm")
+
+    def test_exemption_never_covers_a_different_outcome(self):
+        # The exempted XY does not excuse any outcome, placement, accepted, or held disagreement:
+        # those stay violations (and are gated) regardless of the settled bystander.
+        settled = _with_object(self.fixture.settled, self.bystander, dx_cm=6.0)
+        flipped = replace(self.fixture, settled=settled,
+                          outcome=replace(self.fixture.outcome, success=False))
+        self.assert_gated(flipped, "final success: reference=True, candidate=False")
+        held = list(self.fixture.actions)
+        held[3] = replace(held[3], held_object_id=None)
+        self.assert_gated(replace(self.fixture, settled=settled, actions=tuple(held)), "held object reference=")
+        placed = replace(self.fixture, settled=settled, placement=None)
+        self.assert_gated(placed, "fake-0: placement presence differs (reference scored, candidate none)")
 
 
 # ---------------------------------------------------------------------------
@@ -970,51 +1317,28 @@ class PyBulletFixtureTests(unittest.TestCase):
             self.assertEqual(fixture.environment["sim_backend"], "pybullet")
             self.assertEqual(fixture.environment["simulator_version"], package_version("pybullet"),
                              f"{name} was recorded with another pybullet; regenerate the fixtures")
+            # The set is the variation-2 catalog: regenerating without
+            # ``--variation-cm 2`` would silently replace it with the base layout.
+            self.assertEqual(fixture.variation_cm, FIXTURE_VARIATION_CM, name)
 
-    @staticmethod
-    def _is_settled_bystander(violation, fixture):
-        """A non-target object at the post-release settle (see ``_assert_agreement``)."""
-        return (violation.state == "settled" and violation.object_id is not None
-                and violation.object_id != fixture.outcome.target_id)
-
-    def _assert_agreement(self, name, fixture, trace, report):
-        """Gate on what is stable across pybullet builds and print everything.
-
-        Two recordings on one machine agree bit for bit, but pybullet is not
-        bit-reproducible across builds: on the CI runner (pip-built with the
-        runner's compiler) the arm and target trajectories agree with these
-        fixtures to within 0.35 cm / 3.2 deg, while in ``edge_to_edge`` the
-        released cube lands next to a bystander that comes to rest 6.2 cm
-        apart between the two builds.  The gate therefore requires every
-        outcome, placement, accepted, and held boolean to be identical and
-        every compared state to be within the characterization tolerances,
-        except for non-target objects at the settle, whose deltas are printed
-        and not gated.  ``compare_traces`` itself stays strict.
-        """
-        reported = [v for v in report.violations if self._is_settled_bystander(v, fixture)]
-        gated = [v for v in report.violations if not self._is_settled_bystander(v, fixture)]
-        deltas = _max_deltas(report)
-        frames = ("n/a" if report.frame_hashes_identical is None
-                  else "identical" if report.frame_hashes_identical else "DIFFERENT")
-        print(f"{name}: max object XY {deltas['max_object_xy_cm']:.4f} cm, Z {deltas['max_object_z_cm']:.4f} cm, "
-              f"angle {deltas['max_object_angle_deg']:.4f} deg; EE {deltas['ee_position_cm']:.4f} cm / "
-              f"{deltas['ee_orientation_deg']:.4f} deg; frame hashes {frames}")
-        for violation in reported:
-            print(f"{name}: settled bystander (reported, not gated): {violation.message}")
-        self.assertEqual(gated, [], f"{name} left the tolerances:\n{parity.format_report(report)}")
-        for field in _OUTCOME_FIELDS:
-            self.assertEqual(getattr(fixture.outcome, field), getattr(trace.outcome, field),
-                             f"{name}: outcome.{field} differs ({fixture.outcome} vs {trace.outcome})")
-        self.assertEqual(fixture.outcome.action_count, trace.outcome.action_count)
-        self.assertEqual([record_.accepted for record_ in fixture.actions],
-                         [record_.accepted for record_ in trace.actions])
-        self.assertEqual([record_.held_object_id for record_ in fixture.actions],
-                         [record_.held_object_id for record_ in trace.actions], name)
-        self.assertEqual(fixture.placement is None, trace.placement is None, name)
-        if fixture.placement is not None:
-            for field in ("success", "released", "on_table", "stationary"):
-                self.assertEqual(getattr(fixture.placement, field), getattr(trace.placement, field),
-                                 f"{name}: placement.{field} differs")
+    def test_fixture_seeds_are_distinct_scenes_and_honest_failures_are_kept(self):
+        by_scenario = {}
+        for name, scenario, _seed in self.fixtures():
+            by_scenario.setdefault(scenario, []).append(parity.read_trace(FIXTURE_DIR / name))
+        for scenario, traces in by_scenario.items():
+            with self.subTest(scenario=scenario):
+                layouts = {tuple(tuple(obj.position_m) for obj in trace.initial.objects) for trace in traces}
+                self.assertEqual(len(layouts), len(FIXTURE_SEEDS), f"{scenario}: seeds share one layout")
+        failures = [trace for traces in by_scenario.values() for trace in traces if not trace.outcome.success]
+        self.assertTrue(failures, "no honest failure in the fixture set")
+        for trace in failures:
+            # An honest failure keeps its rejected action, has no placement, and was not relaxed.
+            self.assertFalse(trace.actions[-1].accepted, trace.outcome)
+            self.assertEqual(trace.outcome.detail, trace.actions[-1].detail)
+            self.assertEqual(trace.outcome.action_count, len(trace.actions))
+            self.assertIsNone(trace.placement)
+            self.assertIsNone(trace.settled)
+            self.assertFalse(trace.outcome.success)
 
     def test_record_trace_leaves_the_episode_unchanged(self):
         trace = parity.record_trace("two_object_sort", seed=0, sim_factory=sim_factory_for("pybullet"))
@@ -1028,15 +1352,17 @@ class PyBulletFixtureTests(unittest.TestCase):
         for name, scenario, seed in self.fixtures():
             with self.subTest(fixture=name):
                 fixture = parity.read_trace(FIXTURE_DIR / name)
-                trace = parity.record_trace(scenario, seed=seed, sim_factory=sim_factory_for("pybullet"))
-                self._assert_agreement(name, fixture, trace, parity.compare_traces(fixture, trace))
+                trace = parity.record_trace(scenario, seed=seed, variation_cm=fixture.variation_cm,
+                                            sim_factory=sim_factory_for("pybullet"))
+                _assert_agreement(self, name, fixture, trace, parity.compare_traces(fixture, trace))
 
     def test_every_fixture_replays_on_pybullet_within_tolerance(self):
         for name, _scenario, _seed in self.fixtures():
             with self.subTest(fixture=name):
                 fixture = parity.read_trace(FIXTURE_DIR / name)
                 replayed = parity.replay_trace(fixture, sim_factory=sim_factory_for("pybullet"))
-                self._assert_agreement(name, fixture, replayed, parity.compare_traces(fixture, replayed))
+                self.assertEqual(replayed.variation_cm, fixture.variation_cm)
+                _assert_agreement(self, name, fixture, replayed, parity.compare_traces(fixture, replayed))
 
 
 if __name__ == "__main__":

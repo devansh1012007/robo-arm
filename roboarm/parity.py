@@ -12,8 +12,14 @@ This module is that separation for the scripted baseline
    the oracle measured, the ``TaskOutcome`` fields, the placement score, and
    sha256 hashes (never pixels) of every camera frame the evaluator
    captured.  The PyBullet traces under ``tests/fixtures/parity`` are the
-   committed reference; ``tests/test_parity.py`` re-records them on every
-   run and fails with the exact deltas when the default backend drifts.
+   committed reference: seven scenarios x seeds 0, 1, 2 recorded with
+   ``--variation-cm 2``, so every seed is a distinct seeded scene and the set
+   keeps its honest failures (episodes the oracle rejects, with the rejected
+   action and no placement).  ``tests/test_parity.py`` re-records them on
+   every run and fails with the exact deltas when the default backend drifts.
+   ``variation_cm`` is part of every trace, and :func:`compare_traces` (so the
+   ``compare`` and ``replay`` commands) refuses traces whose variation
+   differs: a trace recorded at another variation is another scene.
 2. **Replay** (:func:`replay_trace`) builds the same scenario on another
    backend and executes a recorded ``Action`` list verbatim, stopping at the
    first rejected action exactly like ``evaluate_scenario`` does.  Because
@@ -135,7 +141,11 @@ class ActionRecord:
     around ``execute``; ``held_object_id`` is the wrapped simulator's ``held``
     object after the action (the same ``sim.held`` the evaluator reads) or
     ``None``; ``steps`` and ``sim_time_s`` are the step-counter and sim-time
-    deltas; ``wall_time_s`` is the measured duration of ``execute``.
+    deltas; ``wall_time_s`` is the measured duration of ``execute``.  Wall
+    time is volatile per run, so it is kept in memory and in the CLI report
+    but never written to a trace file: a trace read from disk has
+    ``wall_time_s=None`` for every action, and a regenerated fixture differs
+    from the committed one only in ``recorded_at``.
     """
     index: int
     action: Action
@@ -144,7 +154,7 @@ class ActionRecord:
     held_object_id: str | None
     steps: int
     sim_time_s: float
-    wall_time_s: float
+    wall_time_s: float | None
     before: SimState
     after: SimState
 
@@ -186,7 +196,9 @@ class Trace:
     :func:`roboarm.backends.simulator_metadata` for the backend, with the
     engine the simulator reported (and its application version when it
     declares one), plus the ``numpy``/``pybullet`` versions.  ``recorded_at``
-    is the only field that changes between otherwise identical recordings.
+    is the only volatile field: two recordings of one episode on one backend
+    differ in nothing else, in memory (per-action ``wall_time_s`` is not
+    compared) and on disk (it is not written).
     """
     schema_version: int
     origin: str
@@ -207,9 +219,12 @@ class Trace:
         """Mean simulated seconds per action (0.0 for an episode without actions)."""
         return _mean(record.sim_time_s for record in self.actions)
 
-    def mean_wall_time_s(self) -> float:
-        """Mean wall-clock seconds per action (0.0 for an episode without actions)."""
-        return _mean(record.wall_time_s for record in self.actions)
+    def mean_wall_time_s(self) -> float | None:
+        """Mean wall-clock seconds per action, or ``None`` when no action
+        carries a measured wall time (a trace read from a file, or an empty
+        episode)."""
+        measured = [record.wall_time_s for record in self.actions if record.wall_time_s is not None]
+        return _mean(measured) if measured else None
 
 
 def _mean(values: Iterable[float]) -> float:
@@ -532,16 +547,33 @@ class Violation:
 
 
 @dataclass(frozen=True)
+class ActionDifference:
+    """Where two traces' ``Action`` lists first differ.
+
+    Informational only: a ``record`` trace carries the actions its backend's
+    own perception issued, so two recordings of one episode may steer the
+    arm to slightly different points while every compared state stays within
+    tolerance.  The report prints this instead of leaving it to be inferred
+    from the end-effector column; it is never a violation.  ``reference`` or
+    ``candidate`` is ``None`` when that trace did not issue the action.
+    """
+    index: int
+    reference: Action | None
+    candidate: Action | None
+
+
+@dataclass(frozen=True)
 class FinalComparison:
-    """Outcome, distance, and timing of both traces."""
+    """Outcome, distance, and timing of both traces (wall times are ``None``
+    for a trace read from a file, which does not store them)."""
     reference: OutcomeRecord
     candidate: OutcomeRecord
     reference_distance_cm: float | None
     candidate_distance_cm: float | None
     reference_mean_sim_time_s: float
     candidate_mean_sim_time_s: float
-    reference_mean_wall_time_s: float
-    candidate_mean_wall_time_s: float
+    reference_mean_wall_time_s: float | None
+    candidate_mean_wall_time_s: float | None
 
     def agrees(self, name: str) -> bool:
         """Whether both outcomes agree on outcome field ``name``."""
@@ -560,6 +592,9 @@ class ParityReport:
     (``None`` when either trace has no captures; ``captures`` holds the
     per-trace counts).  It is informational only -- different renderers never
     produce the same pixels, so it never contributes to ``within_tolerance``.
+    ``first_action_difference`` is likewise informational: the first index at
+    which the two traces issued different ``Action`` values (``None`` when the
+    lists are identical); the report prints it as a warning.
     """
     scenario: str
     seed: int
@@ -568,6 +603,7 @@ class ParityReport:
     tolerances: Tolerances
     within_tolerance: bool
     violations: tuple[Violation, ...]
+    first_action_difference: ActionDifference | None
     initial: StateComparison
     actions: tuple[ActionComparison, ...]
     settled: StateComparison | None
@@ -660,11 +696,12 @@ def compare_traces(reference: Trace, candidate: Trace, *, tolerances: Tolerances
     ``object_id``.  An action one trace issued and the other did not (one
     backend rejected earlier) is reported as a stage divergence through
     ``action_missing``, never as a crash.  ``within_tolerance`` is True only
-    when there are no violations at all.
+    when there are no violations at all.  A difference between the two
+    ``Action`` lists is not a violation (two ``record`` traces reflect their
+    own backends' perception); it is reported through
+    ``first_action_difference``.
     """
-    if _episode(reference) != _episode(candidate):
-        raise ValueError(f"traces describe different episodes: reference {_episode(reference)}, "
-                         f"candidate {_episode(candidate)}")
+    _require_same_episode(reference, candidate)
     violations: list[Violation] = []
     initial, found = _compare_state("initial", None, reference.initial, candidate.initial, tolerances)
     violations += found
@@ -714,13 +751,36 @@ def compare_traces(reference: Trace, candidate: Trace, *, tolerances: Tolerances
     return ParityReport(
         scenario=reference.scenario, seed=reference.seed, reference=_backend_label(reference.environment),
         candidate=_backend_label(candidate.environment), tolerances=tolerances,
-        within_tolerance=not violations, violations=tuple(violations), initial=initial, actions=tuple(actions),
-        settled=settled, final=final, frame_hashes_identical=identical, frames_compared=frames,
-        captures=(len(reference.captures), len(candidate.captures)))
+        within_tolerance=not violations, violations=tuple(violations),
+        first_action_difference=_first_action_difference(reference, candidate), initial=initial,
+        actions=tuple(actions), settled=settled, final=final, frame_hashes_identical=identical,
+        frames_compared=frames, captures=(len(reference.captures), len(candidate.captures)))
 
 
-def _episode(trace: Trace) -> tuple[str, int, float]:
-    return trace.scenario, trace.seed, trace.variation_cm
+_EPISODE_FIELDS = ("scenario", "seed", "variation_cm")
+
+
+def _require_same_episode(reference: Trace, candidate: Trace) -> None:
+    """Refuse to compare traces of different episodes, naming the field that
+    differs.  ``variation_cm`` is checked as strictly as scenario and seed: a
+    trace recorded at another variation describes another scene, so a
+    reference regenerated without ``--variation-cm`` must never be compared
+    (or replayed, which compares its own result) against the committed set."""
+    for name in _EPISODE_FIELDS:
+        ref, cand = getattr(reference, name), getattr(candidate, name)
+        if ref != cand:
+            raise ValueError(f"traces describe different episodes: {name} differs (reference {ref!r}, "
+                             f"candidate {cand!r})")
+
+
+def _first_action_difference(reference: Trace, candidate: Trace) -> ActionDifference | None:
+    """The first index at which the traces issued different actions, if any."""
+    for index in range(max(len(reference.actions), len(candidate.actions))):
+        ref = reference.actions[index].action if index < len(reference.actions) else None
+        cand = candidate.actions[index].action if index < len(candidate.actions) else None
+        if ref != cand:
+            return ActionDifference(index, ref, cand)
+    return None
 
 
 def _backend_label(environment: dict[str, str | None]) -> str:
@@ -730,6 +790,15 @@ def _backend_label(environment: dict[str, str | None]) -> str:
 
 def _opt(value: float | None) -> str:
     return "None" if value is None else f"{value:.3f}"
+
+
+def _opt_time(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.4f}"
+
+
+def _action_text(action: Action | None) -> str:
+    """An ``Action`` as its non-None fields (``none`` when it was not issued)."""
+    return "none (not issued)" if action is None else json.dumps(_action_to_dict(action))
 
 
 def _state_row(label: str, state: StateComparison, ref_accepted: bool | None, cand_accepted: bool | None,
@@ -751,6 +820,13 @@ def format_report(report: ParityReport) -> str:
         f"tolerances (characterization, not the task oracle): object XY {tol.object_xy_cm} cm, "
         f"Z {tol.object_z_cm} cm, angle {tol.object_angle_deg} deg; end-effector {tol.ee_position_cm} cm, "
         f"{tol.ee_orientation_deg} deg",
+    ]
+    if report.first_action_difference is not None:
+        difference = report.first_action_difference
+        lines.append(f"warning: the traces issued different actions (informational, not gated); first difference at "
+                     f"action {difference.index}: reference {_action_text(difference.reference)}, "
+                     f"candidate {_action_text(difference.candidate)}")
+    lines += [
         "",
         "| step | max object XY (cm) | max object Z (cm) | max object angle (deg) | EE position (cm) "
         "| EE angle (deg) | accepted (ref/cand) | held (ref/cand) |",
@@ -773,8 +849,8 @@ def format_report(report: ParityReport) -> str:
                  f"{_opt(final.candidate_distance_cm)} | - |")
     lines.append(f"| mean sim time per action (s) | {final.reference_mean_sim_time_s:.4f} | "
                  f"{final.candidate_mean_sim_time_s:.4f} | - |")
-    lines.append(f"| mean wall time per action (s) | {final.reference_mean_wall_time_s:.4f} | "
-                 f"{final.candidate_mean_wall_time_s:.4f} | - |")
+    lines.append(f"| mean wall time per action (s) | {_opt_time(final.reference_mean_wall_time_s)} | "
+                 f"{_opt_time(final.candidate_mean_wall_time_s)} | - |")
     if report.frame_hashes_identical is None:
         frames = f"not comparable ({report.captures[0]} reference / {report.captures[1]} candidate captures)"
     else:
@@ -809,7 +885,10 @@ def _action_from_dict(data: dict[str, Any]) -> Action:
 def trace_to_dict(trace: Trace) -> dict[str, Any]:
     """JSON-ready dict with a fixed key order.  Identical snapshots are stored
     once: ``states[0]`` is ``initial`` and every action references its
-    ``before``/``after`` state by index (``settled`` too)."""
+    ``before``/``after`` state by index (``settled`` too).  ``wall_time_s`` is
+    deliberately absent: it is the one per-run volatile measurement besides
+    ``recorded_at``, and leaving it out keeps a regenerated fixture's diff down
+    to that single line."""
     states: list[SimState] = []
     indices: dict[SimState, int] = {}
 
@@ -822,8 +901,8 @@ def trace_to_dict(trace: Trace) -> dict[str, Any]:
     intern(trace.initial)
     actions = [{"index": record.index, "action": _action_to_dict(record.action), "accepted": record.accepted,
                 "detail": record.detail, "held_object_id": record.held_object_id, "steps": record.steps,
-                "sim_time_s": record.sim_time_s, "wall_time_s": record.wall_time_s,
-                "before": intern(record.before), "after": intern(record.after)} for record in trace.actions]
+                "sim_time_s": record.sim_time_s, "before": intern(record.before), "after": intern(record.after)}
+               for record in trace.actions]
     settled = None if trace.settled is None else intern(trace.settled)
     return {
         "schema_version": trace.schema_version,
@@ -865,21 +944,22 @@ def _frame_from_dict(data: dict[str, Any]) -> FrameHashes:
     return FrameHashes(tuple(int(n) for n in data["shape"]), data["rgb"], data["depth_m"], data["segmentation_ids"])
 
 
-def trace_from_dict(data: dict[str, Any]) -> Trace:
-    """Rebuild a :class:`Trace` from :func:`trace_to_dict` output (validates the schema version)."""
-    version = data.get("schema_version")
-    if version != TRACE_SCHEMA_VERSION:
-        raise ValueError(f"unsupported trace schema_version {version!r}; expected {TRACE_SCHEMA_VERSION}")
+_TRACE_KEYS = ("origin", "recorded_at", "scenario", "seed", "variation_cm", "max_actions", "environment",
+               "states", "actions", "outcome", "placement", "settled", "captures")
+
+
+def _trace_from_validated(data: dict[str, Any]) -> Trace:
     states = [_state_from_dict(item) for item in data["states"]]
     placement = data["placement"]
     return Trace(
-        schema_version=version, origin=data["origin"], recorded_at=data["recorded_at"], scenario=data["scenario"],
-        seed=int(data["seed"]), variation_cm=float(data["variation_cm"]), max_actions=int(data["max_actions"]),
-        environment=dict(data["environment"]), initial=states[0],
+        schema_version=data["schema_version"], origin=data["origin"], recorded_at=data["recorded_at"],
+        scenario=data["scenario"], seed=int(data["seed"]), variation_cm=float(data["variation_cm"]),
+        max_actions=int(data["max_actions"]), environment=dict(data["environment"]), initial=states[0],
         actions=tuple(
             ActionRecord(int(item["index"]), _action_from_dict(item["action"]), bool(item["accepted"]),
                          item["detail"], item["held_object_id"], int(item["steps"]), float(item["sim_time_s"]),
-                         float(item["wall_time_s"]), states[item["before"]], states[item["after"]])
+                         # Wall time is not stored; a trace read from disk reports none.
+                         None, states[item["before"]], states[item["after"]])
             for item in data["actions"]),
         outcome=OutcomeRecord(**data["outcome"]),
         placement=None if placement is None else PlacementEvaluation(
@@ -890,6 +970,32 @@ def trace_from_dict(data: dict[str, Any]) -> Trace:
             CaptureHashes(_frame_from_dict(capture["primary"]),
                           tuple(_frame_from_dict(aux) for aux in capture["auxiliary"]))
             for capture in data["captures"]))
+
+
+def trace_from_dict(data: Any) -> Trace:
+    """Rebuild a :class:`Trace` from :func:`trace_to_dict` output.
+
+    Validates the schema version and the trace's shape, so that a parseable
+    but shape-invalid document (a truncated or hand-edited file, some other
+    JSON) is reported as a data error -- a ``ValueError`` naming what is
+    wrong -- instead of surfacing as a ``KeyError``/``IndexError`` from deep
+    inside the parser.  ``wall_time_s`` is not part of the file format; every
+    restored action has ``wall_time_s=None``.
+    """
+    if not isinstance(data, dict):
+        raise ValueError(f"not a parity trace: expected a JSON object, got {type(data).__name__}")
+    version = data.get("schema_version")
+    if version != TRACE_SCHEMA_VERSION:
+        raise ValueError(f"unsupported trace schema_version {version!r}; expected {TRACE_SCHEMA_VERSION}")
+    missing = [key for key in _TRACE_KEYS if key not in data]
+    if missing:
+        raise ValueError(f"not a parity trace: missing {', '.join(repr(key) for key in missing)}")
+    if not data["states"]:
+        raise ValueError("not a parity trace: 'states' is empty (states[0] is the initial state)")
+    try:
+        return _trace_from_validated(data)
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise ValueError(f"malformed parity trace: {type(exc).__name__}: {exc}") from exc
 
 
 def _scalar_array(value: Any) -> bool:
