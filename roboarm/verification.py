@@ -71,8 +71,14 @@ def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, 
     if obj is None:
         raise ValueError(f"unknown object_id: {object_id}")
     p = sim.p
-    for _ in range(settle_steps):
-        p.stepSimulation(physicsClientId=sim.client)
+    step = getattr(sim, "_step", None)
+    if step is not None:
+        # TableSim: step through its clock so the settle is counted in
+        # read_state().step_count / sim_time_s; only the arm reset may bypass it.
+        step(settle_steps)
+    else:  # stub sims without _step: step the backend directly
+        for _ in range(settle_steps):
+            p.stepSimulation(physicsClientId=sim.client)
     pos, _ = p.getBasePositionAndOrientation(obj.body_id, physicsClientId=sim.client)
     linear, angular = p.getBaseVelocity(obj.body_id, physicsClientId=sim.client)
     actual_xy_cm = ((pos[0] - WORKSPACE_ORIGIN_M[0]) * 100, (pos[1] - WORKSPACE_ORIGIN_M[1]) * 100)

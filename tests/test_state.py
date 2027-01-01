@@ -5,6 +5,7 @@ from dataclasses import asdict
 from roboarm.sim import TableSim
 from roboarm.state import SimState
 from roboarm.types import Action
+from roboarm.verification import PLACEMENT_SETTLE_STEPS, verify_placement
 
 
 class SimStateTests(unittest.TestCase):
@@ -139,6 +140,19 @@ class SimStateTests(unittest.TestCase):
         self.assertIsNone(state.held_id)
         self.assertFalse(any(obj.held for obj in state.objects))
         self.assertFalse(self.sim.grasp_constraint_active)
+
+    def test_placement_settle_advances_step_clock(self):
+        """verify_placement's settle steps go through _step, so the only steps
+        excluded from step_count are the initial arm reset's."""
+        obj = self.sim.objects[0]
+        target = (obj.spawn_x_cm, obj.spawn_y_cm)
+        before = self.sim.read_state().step_count
+        verify_placement(self.sim, obj.object_id, target, settle_steps=0)
+        self.assertEqual(self.sim.read_state().step_count, before)
+        verify_placement(self.sim, obj.object_id, target)  # default settle_steps
+        state = self.sim.read_state()
+        self.assertEqual(state.step_count - before, PLACEMENT_SETTLE_STEPS)
+        self.assertAlmostEqual(state.sim_time_s, state.step_count / 240)
 
     def test_unknown_body_id_raises_value_error_naming_the_id(self):
         for method in (self.sim.get_body_pose, self.sim.get_body_velocity):
