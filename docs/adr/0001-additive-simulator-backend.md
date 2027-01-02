@@ -108,8 +108,8 @@ example `"4.10.0 rev0"`) as `simulator_version`, so decision 7's
 static `simulator_metadata("coppeliasim")` keeps `None` because it contacts
 no application.
 
-Implementation status after PR #9, PR #10, PR #11 and PR #12: the parity
-harness and its PyBullet golden fixtures landed with PR #6, `compare` and
+Implementation status after PR #9, PR #10, PR #11, PR #12 and PR #13: the
+parity harness and its PyBullet golden fixtures landed with PR #6, `compare` and
 `replay` report the initial state without gating it (PR #9), and the
 CoppeliaSim backend places the native Panda model so joint 2 sits where the
 URDF puts it, solves every IK round from several seeds ranked by convergence
@@ -120,7 +120,9 @@ object in place before a lateral transport while a straight-up lift stays one
 move (PR #10, PR #12). The last two are motion-path differences that
 preserve PyBullet's action semantics, gates and detail strings; the oracle is
 unchanged on every backend, and PR #11 made every report and trace record
-`simulator_version`. The measured effect is in
+`simulator_version`. PR #13 routes the placement oracle through
+backend-neutral body methods (the same pose, velocity and AABB reads on both
+backends) and adds an opt-in headless auto-launch. The measured effect is in
 [`../SIM_BACKEND_COMPARISON.md`](../SIM_BACKEND_COMPARISON.md): on the final
 backend no replay rejects an action PyBullet accepts, and the scripted
 catalog scores 21/21 on both CoppeliaSim engines against 19/21 on PyBullet,
