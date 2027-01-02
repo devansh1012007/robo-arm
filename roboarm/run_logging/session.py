@@ -78,7 +78,7 @@ def _model_request_policy_snapshot() -> dict[str, Any]:
 
 def _write_json(path: Path, value: Any) -> None:
     path.write_text(
-        json.dumps(sanitize(value), indent=2, sort_keys=True, default=json_default) + "\n",
+        json.dumps(sanitize(value), indent=2, sort_keys=True, default=json_default, allow_nan=False) + "\n",
         encoding="utf-8",
     )
 
@@ -286,7 +286,7 @@ class RunLogger:
         pybullet_backend = manifest["sim_backend"] == "pybullet"
         if pybullet_backend:
             manifest.setdefault("simulator_version", manifest["pybullet_version"])
-            manifest.setdefault("physics_engine", "Bullet")
+            manifest.setdefault("physics_engine", "bullet")
         else:
             static = _static_simulator_metadata(manifest["sim_backend"])
             manifest.setdefault("simulator_version", static["simulator_version"])
@@ -318,6 +318,7 @@ class RunLogger:
         self._images_by_frame: dict[int, list[dict[str, Any]]] = {}
         self._call_count = 0
         self.turns_started = 0
+        self.observations_logged = 0
         self.model_requests = 0
         self.request_attempts = 0
         self.request_retries = 0
@@ -364,7 +365,7 @@ class RunLogger:
         if labelled is not None:
             event["diagnostic_ground_truth"] = labelled
         self._event_count += 1
-        self._events.write(json.dumps(sanitize(event), sort_keys=True, default=json_default) + "\n")
+        self._events.write(json.dumps(sanitize(event), sort_keys=True, default=json_default, allow_nan=False) + "\n")
         self._sync_events()
 
     def _sync_events(self) -> None:
@@ -395,6 +396,7 @@ class RunLogger:
         if isinstance(frame_id, int):
             self._frame_turn[frame_id] = turn
         self.turns_started = max(self.turns_started, _safe_int(turn))
+        self.observations_logged += 1
 
         views = payload.pop("views", []) or []
         images: list[dict[str, Any]] = []
@@ -831,7 +833,7 @@ class RunLogger:
                 verification_data.get("distance_cm") if isinstance(verification_data, Mapping) else None),
             "counts": {
                 "turns": self.turns_started,
-                "observations": self.turns_started,
+                "observations": self.observations_logged,
                 "model_requests": self.model_requests,
                 "request_attempts": self.request_attempts,
                 "request_retries": self.request_retries,

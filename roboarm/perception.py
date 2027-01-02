@@ -88,7 +88,8 @@ def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> d
     projection = np.asarray(info.projection_matrix).reshape((4, 4), order="F")
     inverse = np.linalg.inv(projection @ view)
     near, far = info.near_m, info.far_m
-    zbuf = (far - far * near / depth) / (far - near)
+    safe_depth = np.where(np.isfinite(depth) & (depth > near) & (depth < far), depth, far)
+    zbuf = (far - far * near / safe_depth) / (far - near)
     rows, cols = np.indices((h, w))
     clip = np.stack((2 * (cols + .5) / w - 1, 1 - 2 * (rows + .5) / h, 2 * zbuf - 1, np.ones_like(zbuf)), axis=-1)
     world = clip @ inverse.T

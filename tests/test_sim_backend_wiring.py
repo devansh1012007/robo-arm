@@ -140,6 +140,7 @@ def scripted_fake_sim(scene, engine=None):
     def execute(action):
         if action.kind == "gripper":
             sim.held = target if action.state == "closed" else None
+            sim._grasp_constraint = 1 if action.state == "closed" else None
         return ActionResult(True, "accepted")
 
     sim.execute = Mock(side_effect=execute)
@@ -227,7 +228,7 @@ class SimFactoryTests(unittest.TestCase):
     def test_simulator_metadata_records_the_version_dimension(self):
         self.assertEqual(simulator_metadata("pybullet"), {
             "sim_backend": "pybullet", "simulator_version": _PYBULLET_VERSION,
-            "physics_engine": "Bullet", "remote_api_version": _CLIENT_VERSION,
+            "physics_engine": "bullet", "remote_api_version": _CLIENT_VERSION,
         })
         # The configured engine, lower-case as the backend reports it; the
         # application version is None because no backend declares it yet.
@@ -282,7 +283,7 @@ class HarnessWiringTests(unittest.TestCase):
             summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
             markdown = (directory / "summary.md").read_text(encoding="utf-8")
         self.assertEqual((manifest["sim_backend"], manifest["physics_engine"], manifest["simulator_version"]),
-                         ("pybullet", "Bullet", _PYBULLET_VERSION))
+                         ("pybullet", "bullet", _PYBULLET_VERSION))
         self.assertEqual(manifest["pybullet_version"], _PYBULLET_VERSION)
         self.assertIn("remote_api_version", manifest)
         for key in backends.SIMULATOR_METADATA_KEYS:
@@ -389,7 +390,7 @@ class HarnessWiringTests(unittest.TestCase):
         # never passed it, so the stray value was never consulted; the two
         # explicit names were resolved (the invalid one then rejected).
         self.assertEqual(resolve.call_args_list, [call("coppeliasim"), call("vortex")])
-        self.assertEqual((manifest["sim_backend"], manifest["physics_engine"]), ("pybullet", "Bullet"))
+        self.assertEqual((manifest["sim_backend"], manifest["physics_engine"]), ("pybullet", "bullet"))
         self.assertEqual((named["sim_backend"], named["physics_engine"]), ("coppeliasim", "mujoco"))
 
     def test_pybullet_default_path_writes_the_manifest_once(self):
@@ -544,7 +545,7 @@ class LiveMatrixWiringTests(unittest.TestCase):
             report = self._matrix(tempdir)
             manifest = json.loads((Path(report.episodes[0].artifact_dir) / "manifest.json").read_text())
         self.assertEqual(run.call_args.kwargs["sim_backend"], "pybullet")
-        self.assertEqual((manifest["sim_backend"], manifest["physics_engine"]), ("pybullet", "Bullet"))
+        self.assertEqual((manifest["sim_backend"], manifest["physics_engine"]), ("pybullet", "bullet"))
         self.assertEqual(manifest["simulator_version"], _PYBULLET_VERSION)
         self.assertIn("remote_api_version", manifest)
         self.assertEqual(manifest["versions"]["python"], __import__("platform").python_version())
@@ -618,7 +619,7 @@ class RunLoggerSimulatorMetadataTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tempdir:
             logger = self._logger(tempdir)
             manifest = logger.manifest
-        self.assertEqual((manifest["sim_backend"], manifest["physics_engine"]), ("pybullet", "Bullet"))
+        self.assertEqual((manifest["sim_backend"], manifest["physics_engine"]), ("pybullet", "bullet"))
         self.assertEqual(manifest["simulator_version"], manifest["pybullet_version"])
         self.assertIn("remote_api_version", manifest)
 

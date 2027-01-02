@@ -32,7 +32,7 @@ class TableSim:
     min_tip_clearance_cm = 0.2
     move_orientation_tolerance_deg = 10.0
     backend = "pybullet"        # SimState.backend label for this simulator backend
-    physics_engine = "Bullet"   # SimState.physics_engine label
+    physics_engine = "bullet"   # SimState.physics_engine label
     time_step_s = 1 / 240       # seconds per physics step; the single source handed to
                                 # Bullet in __init__ and used by read_state for sim_time_s
     step_count = 0              # physics steps taken through _step (reset to 0 by __init__)
@@ -45,50 +45,54 @@ class TableSim:
             raise RuntimeError("Install requirements.txt to run the PyBullet simulation") from exc
         self.p = p
         self.client = p.connect(p.GUI if gui else p.DIRECT)
-        p.setAdditionalSearchPath(pybullet_data.getDataPath(), physicsClientId=self.client)
-        p.setGravity(0, 0, -9.81, physicsClientId=self.client)
-        p.setTimeStep(self.time_step_s, physicsClientId=self.client)
-        p.setPhysicsEngineParameter(fixedTimeStep=self.time_step_s, numSolverIterations=100, physicsClientId=self.client)
-        p.loadURDF("plane.urdf", physicsClientId=self.client)
-        table_collision = p.createCollisionShape(p.GEOM_BOX, halfExtents=(0.30, 0.30, 0.025), physicsClientId=self.client)
-        table_visual = p.createVisualShape(p.GEOM_BOX, halfExtents=(0.30, 0.30, 0.025), rgbaColor=(0.72, 0.70, 0.64, 1), physicsClientId=self.client)
-        self.table = p.createMultiBody(baseMass=0, baseCollisionShapeIndex=table_collision, baseVisualShapeIndex=table_visual,
-            basePosition=(0.45, 0, self.table_z - 0.025), physicsClientId=self.client)
-        # Mount at the near table edge so the arm does not pass through the
-        # table collision volume while approaching the tabletop.
-        self.robot = p.loadURDF("franka_panda/panda.urdf", basePosition=(0, -0.4, self.table_z), useFixedBase=True, flags=p.URDF_USE_INERTIA_FROM_FILE, physicsClientId=self.client)
-        self.ee_link = 11
-        self.arm_joints = [0, 1, 2, 3, 4, 5, 6]
-        self.gripper_joints = [9, 10]
-        self.objects: list[SimObject] = []
-        scene_objects = objects if objects is not None else [
-            ("blue-cube", "blue", 35, 16, 5), ("red-cube", "red", 42, 42, 8)]
-        self.body_colors: dict[int, str] = {}
-        for name, color, x_cm, y_cm, height_cm in scene_objects:
-            bid = self._make_box(color, x_cm, y_cm, height_cm)
-            self.objects.append(SimObject(name, color, bid, float(x_cm), float(y_cm), float(height_cm)))
-            self.body_colors[bid] = color
-        self.held: SimObject | None = None
-        self._grasp_constraint: int | None = None
-        self._reset_arm()
-        self.camera = BulletCamera(self.client, eye=(0.45, 0, 1.45), target=(0.45, 0, self.table_z), width=320, height=240, table_z_m=self.table_z, workspace_origin_m=WORKSPACE_ORIGIN_M)
-        self.wrist_camera = BulletCamera(
-            self.client,
-            eye=(0.0, 0.0, 0.0),
-            target=(0.0, 0.0, -0.1),
-            width=320,
-            height=240,
-            fov_deg=75,
-            near_m=0.015,
-            far_m=0.8,
-            table_z_m=self.table_z,
-            workspace_origin_m=WORKSPACE_ORIGIN_M,
-        )
-        # Physics-step clock. Reset steps bypass _step (they call p.stepSimulation
-        # directly), so a fresh sim reports 0; the explicit reset keeps it so even
-        # if _reset_arm is ever routed through _step. The class-level default
-        # makes _step safe to call before this point.
-        self.step_count = 0
+        try:
+            p.setAdditionalSearchPath(pybullet_data.getDataPath(), physicsClientId=self.client)
+            p.setGravity(0, 0, -9.81, physicsClientId=self.client)
+            p.setTimeStep(self.time_step_s, physicsClientId=self.client)
+            p.setPhysicsEngineParameter(fixedTimeStep=self.time_step_s, numSolverIterations=100, physicsClientId=self.client)
+            p.loadURDF("plane.urdf", physicsClientId=self.client)
+            table_collision = p.createCollisionShape(p.GEOM_BOX, halfExtents=(0.30, 0.30, 0.025), physicsClientId=self.client)
+            table_visual = p.createVisualShape(p.GEOM_BOX, halfExtents=(0.30, 0.30, 0.025), rgbaColor=(0.72, 0.70, 0.64, 1), physicsClientId=self.client)
+            self.table = p.createMultiBody(baseMass=0, baseCollisionShapeIndex=table_collision, baseVisualShapeIndex=table_visual,
+                basePosition=(0.45, 0, self.table_z - 0.025), physicsClientId=self.client)
+            # Mount at the near table edge so the arm does not pass through the
+            # table collision volume while approaching the tabletop.
+            self.robot = p.loadURDF("franka_panda/panda.urdf", basePosition=(0, -0.4, self.table_z), useFixedBase=True, flags=p.URDF_USE_INERTIA_FROM_FILE, physicsClientId=self.client)
+            self.ee_link = 11
+            self.arm_joints = [0, 1, 2, 3, 4, 5, 6]
+            self.gripper_joints = [9, 10]
+            self.objects: list[SimObject] = []
+            scene_objects = objects if objects is not None else [
+                ("blue-cube", "blue", 35, 16, 5), ("red-cube", "red", 42, 42, 8)]
+            self.body_colors: dict[int, str] = {}
+            for name, color, x_cm, y_cm, height_cm in scene_objects:
+                bid = self._make_box(color, x_cm, y_cm, height_cm)
+                self.objects.append(SimObject(name, color, bid, float(x_cm), float(y_cm), float(height_cm)))
+                self.body_colors[bid] = color
+            self.held: SimObject | None = None
+            self._grasp_constraint: int | None = None
+            self._reset_arm()
+            self.camera = BulletCamera(self.client, eye=(0.45, 0, 1.45), target=(0.45, 0, self.table_z), width=320, height=240, table_z_m=self.table_z, workspace_origin_m=WORKSPACE_ORIGIN_M)
+            self.wrist_camera = BulletCamera(
+                self.client,
+                eye=(0.0, 0.0, 0.0),
+                target=(0.0, 0.0, -0.1),
+                width=320,
+                height=240,
+                fov_deg=75,
+                near_m=0.015,
+                far_m=0.8,
+                table_z_m=self.table_z,
+                workspace_origin_m=WORKSPACE_ORIGIN_M,
+            )
+            # Physics-step clock. Reset steps bypass _step (they call p.stepSimulation
+            # directly), so a fresh sim reports 0; the explicit reset keeps it so even
+            # if _reset_arm is ever routed through _step. The class-level default
+            # makes _step safe to call before this point.
+            self.step_count = 0
+        except Exception:
+            self.close()
+            raise
 
     @classmethod
     def from_scenario(cls, scenario, *, gui: bool = False):
@@ -202,7 +206,12 @@ class TableSim:
             orientation_error = math.inf
             for _round in range(self.move_max_rounds):
                 joints = p.calculateInverseKinematics(self.robot, self.ee_link, target, orientation, maxNumIterations=100, residualThreshold=1e-4, physicsClientId=self.client)
-                if len(joints) >= len(self.arm_joints):
+                if len(joints) < len(self.arm_joints):
+                    return ActionResult(
+                        False,
+                        f"move rejected: IK returned {len(joints)} joints, expected at least {len(self.arm_joints)}",
+                    )
+                if True:
                     try:
                         min_tip_cm = self._predicted_min_tip_z_above_table_cm(joints)
                     except Exception as exc:  # fail closed: guard is a safety invariant
@@ -263,7 +272,7 @@ class TableSim:
                     return ActionResult(False, "grasp failed: gripper closed without both fingers contacting a single scene object")
                 if len(candidates) > 1:
                     return ActionResult(False, "grasp failed: gripper closed with both fingers contacting multiple scene objects (ambiguous grasp)")
-                self.held = candidates[0]
+                candidate = candidates[0]
                 # Defensive remove-before-create: unreachable after the
                 # already-holding guard above, kept so at most one grasp
                 # constraint can ever exist.
@@ -274,12 +283,21 @@ class TableSim:
                 # stabilizes the rigid-body grasp against solver jitter.
                 link = self.ee_link
                 link_pose = p.getLinkState(self.robot, link, computeForwardKinematics=True, physicsClientId=self.client)
-                body_pose = p.getBasePositionAndOrientation(self.held.body_id, physicsClientId=self.client)
+                body_pose = p.getBasePositionAndOrientation(candidate.body_id, physicsClientId=self.client)
                 inv_pos, inv_orn = p.invertTransform(link_pose[4], link_pose[5])
                 rel_pos, rel_orn = p.multiplyTransforms(inv_pos, inv_orn, body_pose[0], body_pose[1])
-                self._grasp_constraint = p.createConstraint(self.robot, link, self.held.body_id, -1, p.JOINT_FIXED,
+                cid = p.createConstraint(self.robot, link, candidate.body_id, -1, p.JOINT_FIXED,
                     (0, 0, 0), rel_pos, (0, 0, 0), parentFrameOrientation=rel_orn, physicsClientId=self.client)
-                p.changeConstraint(self._grasp_constraint, maxForce=100, physicsClientId=self.client)
+                try:
+                    p.changeConstraint(cid, maxForce=100, physicsClientId=self.client)
+                except Exception:
+                    try:
+                        p.removeConstraint(cid, physicsClientId=self.client)
+                    except Exception:
+                        pass
+                    raise
+                self._grasp_constraint = cid
+                self.held = candidate
             else:
                 self._release_grasp()
             return ActionResult(True, "parallel jaw gripper " + action.state)

@@ -6,11 +6,11 @@
  "seed": 1,
  "variation_cm": 2.0,
  "max_actions": 6,
- "environment": {"sim_backend": "pybullet", "simulator_version": "3.2.7", "physics_engine": "Bullet", "remote_api_version": "2.0.4", "numpy": "2.6.0", "pybullet": "3.2.7"},
+ "environment": {"sim_backend": "pybullet", "simulator_version": "3.2.7", "physics_engine": "bullet", "remote_api_version": "2.0.4", "numpy": "2.6.0", "pybullet": "3.2.7"},
  "states": [
   {
    "backend": "pybullet",
-   "physics_engine": "Bullet",
+   "physics_engine": "bullet",
    "sim_time_s": 0.0,
    "step_count": 0,
    "joint_positions_rad": [-4.840690294205943e-07, -0.4999997957588283, 3.2139874325451087e-06, -2.300010158466498, 9.603155250897519e-08, 1.7999999969510987, 0.7999999909394143],
@@ -27,7 +27,7 @@
   },
   {
    "backend": "pybullet",
-   "physics_engine": "Bullet",
+   "physics_engine": "bullet",
    "sim_time_s": 0.75,
    "step_count": 180,
    "joint_positions_rad": [0.2706459739165292, 0.26308314360580276, 0.37983927457164735, -2.299941577717846, -0.1706984397504158, 2.538267712437445, 1.5649225235089803],
@@ -44,7 +44,7 @@
   },
   {
    "backend": "pybullet",
-   "physics_engine": "Bullet",
+   "physics_engine": "bullet",
    "sim_time_s": 1.5,
    "step_count": 360,
    "joint_positions_rad": [0.36315133963380614, 0.5069127375512276, 0.2584713292799541, -2.264271050395358, -0.32165522082877596, 2.7383063436549357, 1.6731132710103],
@@ -61,7 +61,7 @@
   },
   {
    "backend": "pybullet",
-   "physics_engine": "Bullet",
+   "physics_engine": "bullet",
    "sim_time_s": 2.0,
    "step_count": 480,
    "joint_positions_rad": [0.36314974813335815, 0.5069131357251259, 0.25848574146576836, -2.2642682304357824, -0.3216613436342921, 2.7383061823533343, 1.6731132705499345],
@@ -78,7 +78,7 @@
   },
   {
    "backend": "pybullet",
-   "physics_engine": "Bullet",
+   "physics_engine": "bullet",
    "sim_time_s": 2.75,
    "step_count": 660,
    "joint_positions_rad": [0.058575871694110965, 0.740351887059836, 0.24541572503303163, -1.512392092345878, -0.20837837956158103, 2.2273936708490534, 1.1551124523798297],
@@ -95,7 +95,7 @@
   },
   {
    "backend": "pybullet",
-   "physics_engine": "Bullet",
+   "physics_engine": "bullet",
    "sim_time_s": 3.5,
    "step_count": 840,
    "joint_positions_rad": [0.0832624036519336, 0.9161315671131356, 0.21145798533971116, -1.4659969629901195, -0.2406938306438518, 2.363608582322822, 1.1708278257688276],
@@ -112,7 +112,7 @@
   },
   {
    "backend": "pybullet",
-   "physics_engine": "Bullet",
+   "physics_engine": "bullet",
    "sim_time_s": 4.0,
    "step_count": 960,
    "joint_positions_rad": [0.08326184259284895, 0.9146734688708915, 0.2115812857674389, -1.4660443692239449, -0.2408304389309607, 2.3636086183228664, 1.170877427206836],
@@ -129,7 +129,7 @@
   },
   {
    "backend": "pybullet",
-   "physics_engine": "Bullet",
+   "physics_engine": "bullet",
    "sim_time_s": 4.5,
    "step_count": 1080,
    "joint_positions_rad": [0.08327617306347537, 0.9231138763948404, 0.21163647615692194, -1.466033393099377, -0.24102567444465425, 2.363640033547641, 1.1709243088205332],

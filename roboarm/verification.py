@@ -45,6 +45,12 @@ class PlacementVerification:
     tolerance_cm: float = STRICT_PLACEMENT_TOLERANCE_CM
 
 
+def _require_non_negative_finite(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return float(value)
+
+
 def grasp_constraint_active(sim) -> bool:
     """Return whether ``sim`` currently holds an active grasp constraint."""
     if hasattr(sim, "grasp_constraint_active"):
@@ -77,10 +83,10 @@ def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, 
     if level not in _LEVEL_TOLERANCES_CM:
         raise ValueError(f"unknown placement level: {level!r}")
     resolved_tolerance_cm = _LEVEL_TOLERANCES_CM[level] if tolerance_cm is None else tolerance_cm
-    if resolved_tolerance_cm < 0:
-        raise ValueError("tolerance_cm must be non-negative")
-    if height_tolerance_cm < 0:
-        raise ValueError("height_tolerance_cm must be non-negative")
+    resolved_tolerance_cm = _require_non_negative_finite("tolerance_cm", resolved_tolerance_cm)
+    height_tolerance_cm = _require_non_negative_finite("height_tolerance_cm", height_tolerance_cm)
+    max_linear_speed_m_s = _require_non_negative_finite("max_linear_speed_m_s", max_linear_speed_m_s)
+    max_angular_speed_rad_s = _require_non_negative_finite("max_angular_speed_rad_s", max_angular_speed_rad_s)
     if settle_steps < 0:
         raise ValueError("settle_steps must be non-negative")
     obj = next((item for item in sim.objects if item.object_id == object_id), None)
@@ -115,16 +121,19 @@ def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, 
     released = sim.held is None and not constraint_active
     at_target = distance_cm <= resolved_tolerance_cm
     get_aabb = getattr(sim, "get_body_aabb", None)
-    try:
-        if callable(get_aabb):
-            aabb_min, _aabb_max = get_aabb(obj.body_id)
-        else:
-            aabb_min, _aabb_max = p.getAABB(obj.body_id, -1, physicsClientId=sim.client)
+    p_get_aabb = getattr(p, "getAABB", None) if p is not None else None
+    if callable(get_aabb):
+        aabb_min, _aabb_max = get_aabb(obj.body_id)
         on_table = abs((aabb_min[2] - sim.table_z) * 100) <= height_tolerance_cm
-    except AttributeError:
-        # Stub sims without getAABB: fall back to upright centre-z. Only the
-        # missing-capability error degrades (#143); a real backend error
-        # propagates instead of silently judging on_table by this formula.
+    elif callable(p_get_aabb):
+        try:
+            aabb_min, _aabb_max = p_get_aabb(obj.body_id, -1, physicsClientId=sim.client)
+            on_table = abs((aabb_min[2] - sim.table_z) * 100) <= height_tolerance_cm
+        except AttributeError:
+            # Legacy stub physics exposing a raising getAABB stub: fall back to upright centre-z.
+            on_table = abs(pos[2] - (sim.table_z + obj.height_cm / 200)) * 100 <= height_tolerance_cm
+    else:
+        # Stub sims without get_body_aabb/getAABB: fall back to upright centre-z.
         on_table = abs(pos[2] - (sim.table_z + obj.height_cm / 200)) * 100 <= height_tolerance_cm
     stationary = (math.sqrt(sum(v * v for v in linear)) <= max_linear_speed_m_s and
                   math.sqrt(sum(v * v for v in angular)) <= max_angular_speed_rad_s)

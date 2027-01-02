@@ -21,7 +21,7 @@ from pathlib import Path
 
 from .backends import resolve_sim_backend, sim_factory_for, simulator_metadata
 from .constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
-from .intent import PROMPT_VERSION, choose_actions
+from .intent import InvalidModelActionError, PROMPT_VERSION, choose_actions
 from .perception import perceive
 from .run_logging import NULL_LOGGER, create_run_logger, default_run_dir
 from .scenarios import make_scenario, scenario_names
@@ -65,9 +65,11 @@ class _Tee:
         self._streams = streams
 
     def write(self, text):
+        from .run_logging.sanitize import sanitize as _sanitize_log
+        safe_text = _sanitize_log(text) if isinstance(text, str) else text
         for stream in self._streams[1:]:  # artifact file(s)
             try:
-                stream.write(text)
+                stream.write(safe_text)
                 stream.flush()
             except Exception:
                 pass
@@ -862,7 +864,7 @@ def run_episode(
                 message = str(exc)
                 if turn not in recorded_model_turns:
                     _synthesized_model_event(turn, observation, error=message)
-                if not message.startswith("model returned an invalid action:"):
+                if not (isinstance(exc, InvalidModelActionError) or message.startswith("model returned an invalid action:")):
                     raise
                 inference_total_s += time.perf_counter() - phase
                 reject_turn(turn, None, message)
@@ -889,7 +891,9 @@ def run_episode(
                         force_single_next = True
                         replan = True
                         break
-                    target = next(item for item in sim.objects if item.object_id == scene.target_id)
+                    target = next((item for item in sim.objects if item.object_id == scene.target_id), None)
+                    if target is None:
+                        raise ValueError(f"unknown target_id {scene.target_id!r} in simulator objects")
                     expected_visible_id = f"body-{target.body_id}"
                     if action.object_id != expected_visible_id:
                         if target.body_id in {o.segmentation_id for o in observation.objects}:
@@ -908,7 +912,7 @@ def run_episode(
                         break
                     distance = ((action.goal_xy_cm[0] - scene.goal_xy_cm[0]) ** 2 +
                                 (action.goal_xy_cm[1] - scene.goal_xy_cm[1]) ** 2) ** 0.5
-                    if distance > STRICT_PLACEMENT_TOLERANCE_CM:
+                    if not (math.isfinite(distance) and distance <= STRICT_PLACEMENT_TOLERANCE_CM):
                         reject_turn(
                             turn, action,
                             f"completion claim named a goal outside the task's {STRICT_PLACEMENT_TOLERANCE_CM:g} cm tolerance; {expected_goal}",
@@ -1032,12 +1036,14 @@ def run_episode(
         # Nested finally (#96): the console tee is restored on every exit
         # path even if sim.close() raises (the one unguarded call here).
         try:
-            if sim is not None:
-                sim.close()
             try:
-                logger.close()
-            except Exception as exc:
-                print(f"warning: run artifact close failed: {exc}")
+                if sim is not None:
+                    sim.close()
+            finally:
+                try:
+                    logger.close()
+                except Exception as exc:
+                    print(f"warning: run artifact close failed: {exc}")
             if logger_directory is not None:
                 print(f"run_artifacts={logger_directory}")
         finally:

@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 import numpy as np
 
-from roboarm.backends import resolve_sim_backend, simulator_metadata
+from roboarm.backends import package_version, resolve_sim_backend, simulator_metadata
 from roboarm.intent import PROMPT_VERSION
 from roboarm.run_logging.chat_history import (
     reasoning_format,
@@ -67,7 +67,7 @@ def _json_default(value: Any) -> Any:
 
 
 def _write_json(path: Path, value: Any, *, fsync: bool = False) -> None:
-    text = json.dumps(sanitize(value), indent=2, sort_keys=True, default=_json_default) + "\n"
+    text = json.dumps(sanitize(value), indent=2, sort_keys=True, default=_json_default, allow_nan=False) + "\n"
     with path.open("w", encoding="utf-8") as stream:
         stream.write(text)
         if fsync:
@@ -161,17 +161,17 @@ def _termination_category(error: str | None, success: bool, *, outcome_kind=None
         "nodename nor servname", "temporary failure in name resolution",
         "connection reset", "broken pipe", "[errno",
     )
-    if any(token in without_parenthetical for token in transport_tokens):
+    if "transport_error" in without_parenthetical or any(token in without_parenthetical for token in transport_tokens):
         return "provider_transport_error"
     if "timeout" in without_parenthetical:
         return "inference_timeout"
-    # F3: existing feedback branches, unchanged, on the original text.
-    if "invalid action" in text or "json" in text:
+    if "move failed" in text or "grasp" in text or "simulator" in text:
+        return "simulator_action_failure"
+    # F3: existing feedback branches on the original text.
+    if "invalid action" in text or "invalid json" in text or "json object" in text or "expecting value" in text:
         return "invalid_model_action"
     if "completion claim" in text or "verification" in text or "placement" in text:
         return "verification_failure"
-    if "move failed" in text or "grasp" in text or "simulator" in text:
-        return "simulator_action_failure"
     return "episode_error"
 
 
@@ -255,7 +255,7 @@ class EpisodeArtifacts:
                  "recorded_at_utc": datetime.now(timezone.utc).isoformat(), **dict(payload)}
         self._event_count += 1
         with self.events_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(sanitize(event), sort_keys=True, default=_json_default) + "\n")
+            stream.write(json.dumps(sanitize(event), sort_keys=True, default=_json_default, allow_nan=False) + "\n")
 
     def record_observation(self, turn: int, observation: Any, *, stage: str = "pre_action") -> Path:
         """Save the exact RGB/depth/segmentation buffers and metadata."""
@@ -548,15 +548,19 @@ def run_live_matrix(
     run_dir.mkdir(parents=True, exist_ok=False)
     results: list[LiveEpisodeResult] = []
     python_packages = {"python": platform.python_version(), "numpy": np.__version__}
-    try:
-        import pybullet
-        python_packages["pybullet"] = getattr(pybullet, "__version__", "installed")
-    except ImportError:
-        python_packages["pybullet"] = "not-importable"
+    pb_ver = package_version("pybullet")
+    python_packages["pybullet"] = pb_ver if pb_ver is not None else "not-importable"
 
     def _episode_result(*, model, scenario, seed, modality, episode_dir, success, error,
                         episode_started, artifacts, outcome, exception_outcome_kind):
-        distance = outcome.get("distance_cm") if isinstance(outcome, Mapping) else None
+        raw_distance = outcome.get("distance_cm") if isinstance(outcome, Mapping) else None
+        distance = (
+            float(raw_distance)
+            if isinstance(raw_distance, (int, float))
+            and not isinstance(raw_distance, bool)
+            and math.isfinite(raw_distance)
+            else None
+        )
         returned_outcome_kind = outcome.get("outcome_kind") if isinstance(outcome, Mapping) else None
         if not isinstance(returned_outcome_kind, str):
             returned_outcome_kind = None

@@ -32,7 +32,7 @@ class SimStateTests(unittest.TestCase):
         self.assertEqual(state.step_count, 0)
         self.assertEqual(state.sim_time_s, 0.0)
         self.assertEqual(state.backend, "pybullet")
-        self.assertEqual(state.physics_engine, "Bullet")
+        self.assertEqual(state.physics_engine, "bullet")
         self.assertIsNone(state.held_id)
         self.assertEqual(len(state.joint_positions_rad), 7)
         self.assertEqual(len(state.finger_positions), 2)

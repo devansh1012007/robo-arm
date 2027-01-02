@@ -40,7 +40,7 @@ class SimState:
 
     ``backend`` names the simulator backend (``"pybullet"`` or
     ``"coppeliasim"``) and ``physics_engine`` the engine behind it
-    (``"Bullet"``, ``"MuJoCo"``, ...), or ``None`` when the backend cannot
+    (``"bullet"``, ``"mujoco"``, ...), or ``None`` when the backend cannot
     name one. ``step_count`` is the number of physics steps taken since the
     simulator was built, excluding the steps of the initial arm reset;
     ``sim_time_s`` is the backend's simulated time in seconds (the PyBullet

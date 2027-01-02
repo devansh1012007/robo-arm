@@ -95,7 +95,7 @@ class FakeSim:
         self.client = "fake-client"
         self.table_z = TABLE_Z_M
         self.backend = backend
-        self.physics_engine = "Bullet"
+        self.physics_engine = "bullet"
         self.simulator_version = None
         self.step_count = 0
         self.closed = False
@@ -494,13 +494,13 @@ class RecordingSimTests(unittest.TestCase):
     def test_environment_block_records_the_simulator_dimension(self):
         trace = record_fake()
         self.assertEqual(trace.environment, {
-            "sim_backend": "pybullet", "simulator_version": package_version("pybullet"), "physics_engine": "Bullet",
+            "sim_backend": "pybullet", "simulator_version": package_version("pybullet"), "physics_engine": "bullet",
             "remote_api_version": _CLIENT_VERSION, "numpy": np.__version__, "pybullet": package_version("pybullet")})
         # A backend outside settings.SIM_BACKENDS (a test double) is recorded by name without versions.
         unknown = record_fake(backend="stub")
         self.assertEqual({key: unknown.environment[key] for key in
                           ("sim_backend", "simulator_version", "physics_engine", "remote_api_version")},
-                         {"sim_backend": "stub", "simulator_version": None, "physics_engine": "Bullet",
+                         {"sim_backend": "stub", "simulator_version": None, "physics_engine": "bullet",
                           "remote_api_version": None})
 
 
@@ -521,7 +521,7 @@ class CompareTracesTests(unittest.TestCase):
         self.assertTrue(all(report.final.agrees(name) for name in _OUTCOME_FIELDS))
         self.assertTrue(report.frame_hashes_identical)
         self.assertEqual((report.frames_compared, report.captures), (1, (1, 1)))
-        self.assertEqual((report.reference, report.candidate), ("pybullet/Bullet " + package_version("pybullet"),) * 2)
+        self.assertEqual((report.reference, report.candidate), ("pybullet/bullet " + package_version("pybullet"),) * 2)
 
     def test_objects_are_matched_by_object_id_not_body_id(self):
         candidate = self.reference
@@ -1053,12 +1053,12 @@ class SerializationTests(unittest.TestCase):
         for document, message in (
             ({"schema_version": 1, "origin": "record"}, "missing 'recorded_at', 'scenario', 'seed', 'variation_cm'"),
             ({**data, "states": []}, "not a parity trace: 'states' is empty"),
-            ({**data, "actions": [{"index": 0}]}, "malformed parity trace: KeyError: 'action'"),
+            ({**data, "actions": [{"index": 0}]}, "missing required field actions\\[0\\]\\.'action'"),
             ({**data, "actions": [{"index": 0, "action": {"kind": "move"}, "accepted": True, "detail": "x",
                                    "held_object_id": None, "steps": 1, "sim_time_s": 0.1, "before": 0, "after": 99}]},
              "malformed parity trace: IndexError"),
             ({**data, "seed": "abc"}, "malformed parity trace: ValueError"),
-            ({**data, "outcome": {"success": True}}, "malformed parity trace: TypeError"),
+            ({**data, "outcome": {"success": True}}, "missing required field outcome\\.'scenario'"),
             ([1, 2, 3], "not a parity trace: expected a JSON object, got list"),
             ([], "expected a JSON object, got list"),
         ):
@@ -1248,7 +1248,7 @@ class ParityCliTests(unittest.TestCase):
             code, stdout = self.run_main(["record", "--scenario", "two_object_sort", "--seed", "0",
                                           "--out", str(reference)])
             self.assertEqual(code, 0)
-            self.assertIn("simulator=pybullet engine=Bullet version=" + package_version("pybullet"), stdout)
+            self.assertIn("simulator=pybullet engine=bullet version=" + package_version("pybullet"), stdout)
             self.assertIn("success=True", stdout)
             code, stdout = self.run_main(["replay", "--reference", str(reference), "--out", str(replayed),
                                           "--sim-backend", "pybullet"])
@@ -1465,8 +1465,8 @@ class ParityCliTests(unittest.TestCase):
             code, stdout = self.run_main(["compare", "--reference", str(reference), "--candidate", str(stopped)])
             self.assertEqual(code, 1)
             self.assertEqual(stdout.splitlines()[:3], expected + [
-                "parity: scenario=two_object_sort seed=0 reference=pybullet/Bullet "
-                + package_version("pybullet") + " candidate=pybullet/Bullet " + package_version("pybullet")])
+                "parity: scenario=two_object_sort seed=0 reference=pybullet/bullet "
+                + package_version("pybullet") + " candidate=pybullet/bullet " + package_version("pybullet")])
             self.assertIn("- action 3: reference accepted=True, candidate accepted=False", stdout)
             self.assertIn("within_tolerance: False", stdout)
             # The same block opens a replay whose candidate backend rejects the action.
@@ -1666,7 +1666,7 @@ class PyBulletFixtureTests(unittest.TestCase):
     def test_record_trace_leaves_the_episode_unchanged(self):
         trace = parity.record_trace("two_object_sort", seed=0, sim_factory=sim_factory_for("pybullet"))
         self.assertEqual(trace.outcome.as_task_outcome(trace.actions), evaluate_scenario("two_object_sort", seed=0))
-        self.assertEqual(trace.environment["physics_engine"], "Bullet")
+        self.assertEqual(trace.environment["physics_engine"], "bullet")
         self.assertEqual(len(trace.captures), 1)
         self.assertEqual(trace.captures[0].primary.shape, (240, 320, 3))
         self.assertEqual(len(trace.captures[0].auxiliary), 1)

@@ -63,7 +63,7 @@ installed at the versioned path.
 ## Install the Python client
 
 ```sh
-.venv/bin/pip install -r requirements-coppelia.txt
+.venv/bin/pip install -r requirements-coppelia.txt  # includes requirements-common.txt (numpy); no PyBullet required
 .venv/bin/python -c "from coppeliasim_zmqremoteapi_client import RemoteAPIClient"
 ```
 

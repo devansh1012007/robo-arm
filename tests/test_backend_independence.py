@@ -191,45 +191,27 @@ class BackendRuntimeIsolationTests(unittest.TestCase):
             assert callable(factory)
             assert CoppeliaTableSim is not None
 
-            # Verify neutral verification + evaluation work with a fake Coppelia-style sim
-            class _FakeSim:
-                def __init__(self, scene):
-                    self.table_z = TABLE_Z_M
-                    self.held = None
-                    self.grasp_constraint_active = False
-                    self.objects = [
-                        SimObject(obj_id, color, i + 1, x_cm, y_cm, h_cm)
-                        for i, (obj_id, color, x_cm, y_cm, h_cm) in enumerate(scene.objects)
-                    ]
-                    self._pos = {
-                        o.body_id: (
-                            WORKSPACE_ORIGIN_M[0] + o.spawn_x_cm / 100.0,
-                            WORKSPACE_ORIGIN_M[1] + o.spawn_y_cm / 100.0,
-                            self.table_z + o.height_cm / 200.0,
-                        )
-                        for o in self.objects
-                    }
-                    self._h = {o.body_id: o.height_cm / 100.0 for o in self.objects}
-
-                def _step(self, n):
-                    pass
-
-                def get_body_pose(self, body_id):
-                    return self._pos[body_id], (0.0, 0.0, 0.0, 1.0)
-
-                def get_body_velocity(self, body_id):
-                    return (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
-
-                def get_body_aabb(self, body_id):
-                    x, y, z = self._pos[body_id]
-                    hz = self._h[body_id] / 2.0
-                    return (x - 0.025, y - 0.025, z - hz), (x + 0.025, y + 0.025, z + hz)
+            # Instantiate the REAL CoppeliaTableSim against FakeRemoteClient with PyBullet blocked
+            from roboarm.types import Action
+            from tests.test_coppelia_sim import APP_DIR, FakeRemoteClient
 
             scene = make_scenario("two_object_sort", seed=0)
-            sim = _FakeSim(scene)
-            target = sim.objects[0]
-            result = verification.verify_placement(sim, target.object_id, (target.spawn_x_cm, target.spawn_y_cm))
-            assert result.success, result
+            client = FakeRemoteClient(app_dir=APP_DIR)
+            sim = CoppeliaTableSim.from_scenario(scene, gui=False, client=client, engine="mujoco")
+            try:
+                capture = sim.capture()
+                assert capture.rgb.shape[2] == 3
+                state = sim.read_state()
+                assert state.backend == "coppeliasim"
+                assert state.physics_engine == "mujoco"
+                assert len(state.objects) == len(scene.objects)
+                target = sim.objects[0]
+                move_res = sim.execute(Action("move", x_cm=target.spawn_x_cm, y_cm=target.spawn_y_cm, z_cm=20.0))
+                assert move_res.accepted, move_res
+                result = verification.verify_placement(sim, target.object_id, (target.spawn_x_cm, target.spawn_y_cm))
+                assert result.success, result
+            finally:
+                sim.close()
 
             leaked = [
                 name for name in sys.modules

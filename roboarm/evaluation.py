@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from .backends import resolve_sim_backend, sim_factory_for
 from .perception import perceive
 from .scenarios import evaluate_placement, make_scenario, scenario_names
+from .verification import grasp_constraint_active
 # Construction goes through ``roboarm.backends`` (``sim_factory_for`` resolves
 # the late-bound ``default_sim_factory`` for the PyBullet default), so the
 # default simulator is no longer built through this name.  It stays because
@@ -121,7 +122,7 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
                 return TaskOutcome(name, seed, scene.target_id, False, grasped, released, False, True,
                                    action_count, None, result.detail, tuple(trace))
             if index == 2:
-                grasped = sim.held is target
+                grasped = (sim.held is target and (grasp_constraint_active(sim) if (hasattr(sim, 'grasp_constraint_active') or hasattr(sim, '_grasp_constraint')) else True))
         terminated = action_count == len(actions)
         if not terminated:
             return TaskOutcome(name, seed, scene.target_id, False, grasped, released, False, False,

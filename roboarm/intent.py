@@ -210,26 +210,76 @@ def _png_bytes(rgb) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
 
+class InvalidModelActionError(RuntimeError):
+    """Raised when the model's action payload violates the action schema."""
+
+
+def _reject_nonfinite_json_constant(token: str):
+    raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
+
+
+def _reject_duplicate_json_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _strict_json_loads(raw: str):
+    return json.loads(
+        raw,
+        parse_constant=_reject_nonfinite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
+
+
+def _strict_finite_number(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return float(value)
+
+
 def _parse_action(result: dict, observation: Observation) -> Action:
     if not isinstance(result, dict):
         raise ValueError("each action must be a JSON object")
     kind = result["kind"]
     if kind == "done":
-        object_id = str(result["object_id"])
+        extra = set(result) - {"kind", "object_id", "goal_xy_cm"}
+        if extra:
+            raise ValueError(f"unexpected fields in done action: {sorted(extra)}")
+        raw_id = result["object_id"]
+        if not isinstance(raw_id, str) or not raw_id:
+            raise ValueError(f"completion object_id must be a non-empty string, got {raw_id!r}")
+        object_id = raw_id
         visible_ids = {o.object_id for o in observation.objects if o.depth_valid}
         if object_id not in visible_ids:
             raise ValueError("completion target must be currently visible with valid depth")
-        goal_x, goal_y = (float(value) for value in result["goal_xy_cm"])
+        raw_goal = result["goal_xy_cm"]
+        if not isinstance(raw_goal, (list, tuple)) or len(raw_goal) != 2:
+            raise ValueError("goal_xy_cm must be a 2-element list of numbers")
+        goal_x = _strict_finite_number(raw_goal[0], "goal_xy_cm[0]")
+        goal_y = _strict_finite_number(raw_goal[1], "goal_xy_cm[1]")
         if not (0 <= goal_x <= WORKSPACE_WIDTH_CM and 0 <= goal_y <= WORKSPACE_HEIGHT_CM):
             raise ValueError(f"completion target is outside the {WORKSPACE_WIDTH_CM:g} x {WORKSPACE_HEIGHT_CM:g} cm workspace")
         return Action("done", object_id=object_id, goal_xy_cm=(goal_x, goal_y))
     if kind == "move":
-        x, y, z = (float(result[k]) for k in ("x_cm", "y_cm", "z_cm"))
+        extra = set(result) - {"kind", "x_cm", "y_cm", "z_cm"}
+        if extra:
+            raise ValueError(f"unexpected fields in move action: {sorted(extra)}")
+        x = _strict_finite_number(result["x_cm"], "x_cm")
+        y = _strict_finite_number(result["y_cm"], "y_cm")
+        z = _strict_finite_number(result["z_cm"], "z_cm")
         if not (0 <= x <= WORKSPACE_WIDTH_CM and 0 <= y <= WORKSPACE_HEIGHT_CM and 0 <= z <= WORKSPACE_MAX_Z_CM):
             raise ValueError("model action is outside the simulation workspace")
         return Action("move", x, y, z)
-    if kind == "gripper" and result["state"] in ("open", "closed"):
-        return Action("gripper", state=result["state"])
+    if kind == "gripper":
+        extra = set(result) - {"kind", "state"}
+        if extra:
+            raise ValueError(f"unexpected fields in gripper action: {sorted(extra)}")
+        if result["state"] in ("open", "closed"):
+            return Action("gripper", state=result["state"])
     raise ValueError("unsupported action")
 
 
@@ -440,13 +490,14 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                     raw_body = response.read()
                 try:
                     body = json.loads(raw_body)
-                except ValueError as exc:
-                    # Uniform attempt schema even when the body is unparseable:
-                    # record invalid_response before the invalid-action path.
+                except json.JSONDecodeError as exc:
                     request_trace["attempt_records"].append(_attempt_record(
                         attempt + 1, attempt_started, "invalid_response",
                         request_trace["status_code"], f"{type(exc).__name__}: {exc}"))
-                    raise
+                    request_trace["error"] = f"model returned an invalid action: response body is not valid JSON: {exc}"
+                    raise InvalidModelActionError(
+                        f"model returned an invalid action: response body is not valid JSON: {exc}"
+                    ) from exc
                 try:
                     extracted_choice, extracted_message, extracted_content = (
                         _extract_choice_message(body))
@@ -533,7 +584,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         request_trace["response_reasoning_present"] = reasoning_present
         message = extracted_content
         request_trace["raw_response"] = message
-        result = json.loads(message) if isinstance(message, str) else message
+        result = _strict_json_loads(message) if isinstance(message, str) else message
         if isinstance(result, dict) and "actions" in result:
             if set(result) != {"actions"} or not isinstance(result["actions"], list):
                 raise ValueError("actions must be the only field and contain a JSON array")
@@ -555,7 +606,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         return actions
     except (KeyError, TypeError, ValueError, IndexError) as exc:
         request_trace["error"] = str(exc)
-        raise RuntimeError(f"model returned an invalid action: {exc}") from exc
+        raise InvalidModelActionError(f"model returned an invalid action: {exc}") from exc
     finally:
         if on_request is not None:
             if request_trace["latency_seconds"] is None:

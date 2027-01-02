@@ -41,7 +41,6 @@ from roboarm.evaluation import evaluate_scenario
 from roboarm.perception import BACKGROUND_SEGMENTATION_ID, perceive
 from roboarm.scenarios import make_scenario
 from roboarm.settings import CoppeliaSettings
-from roboarm.sim import TableSim
 from roboarm.state import SimState
 from roboarm.types import Action, ActionResult
 from roboarm.verification import PLACEMENT_SETTLE_STEPS, verify_placement
@@ -1081,6 +1080,7 @@ class ConstructionTests(unittest.TestCase):
         self.sim.close()
 
     def test_class_surface_matches_tablesim(self):
+        from roboarm.sim import TableSim
         for name in ("width_cm", "height_cm", "table_z", "move_tolerance_m", "move_max_rounds", "move_settle_blocks",
                      "move_stall_cm", "min_tip_clearance_cm", "move_orientation_tolerance_deg", "time_step_s"):
             self.assertEqual(getattr(cs.CoppeliaTableSim, name), getattr(TableSim, name), name)
@@ -1502,7 +1502,8 @@ class SteppingTests(unittest.TestCase):
 
     def test_advance_guard_stops_when_the_clock_does_not_move(self):
         self.client.sim.stopSimulation()
-        self.assertEqual(self.sim._advance(0.75), 180 + 40)
+        with self.assertRaises(RuntimeError):
+            self.sim._advance(0.75)
 
     def test_read_state_is_json_plain_and_complete(self):
         state = self.sim.read_state()
@@ -2389,7 +2390,7 @@ class NeutralAABBAndAutoLaunchTests(unittest.TestCase):
         with patch.dict(sys.modules, {cs.CLIENT_PACKAGE: SimpleNamespace(RemoteAPIClient=lambda host, port: client)}),                 patch.object(cs, "port_open", side_effect=lambda *a, **kw: next(port_states)),                 patch.object(cs, "_resolve_coppelia_binary", return_value="/fake/coppeliaSim.sh"),                 patch.object(cs.subprocess, "Popen", side_effect=fake_popen),                 patch.object(cs.os, "killpg", side_effect=lambda pid, sig: killed.append((pid, sig))):
             session.connect()
             self.assertEqual(len(popen_calls), 1)
-            self.assertEqual(popen_calls[0][0], ["/fake/coppeliaSim.sh", "-h"])
+            self.assertEqual(popen_calls[0][0], ["/fake/coppeliaSim.sh", "-h", "-GzmqRemoteApi.rpcPort=23000"])
             self.assertTrue(popen_calls[0][1]["start_new_session"])
             session.close()
         self.assertEqual(killed, [(424242, cs.signal.SIGTERM)])

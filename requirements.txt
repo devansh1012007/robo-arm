@@ -1,2 +1,1 @@
-numpy==2.6.0
-pybullet==3.2.7
+-r requirements-pybullet.txt

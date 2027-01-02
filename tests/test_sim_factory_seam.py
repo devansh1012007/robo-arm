@@ -54,6 +54,7 @@ def _fake_sim(scene):
     def execute(action):
         if action.kind == "gripper":
             sim.held = target if action.state == "closed" else None
+            sim._grasp_constraint = 1 if action.state == "closed" else None
         return ActionResult(True, "accepted")
 
     sim.execute = Mock(side_effect=execute)

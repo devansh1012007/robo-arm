@@ -1,4 +1,3 @@
-# Optional CoppeliaSim backend (roboarm/coppelia_sim.py). Pinned to the ZMQ remote API
-# client matching CoppeliaSim Edu 4.10.0 rev0; it pulls in `cbor` + `pyzmq` (NOT cbor2).
-# The CoppeliaSim application itself is installed separately (not a pip package).
+# Optional CoppeliaSim backend dependencies (independent of PyBullet).
+-r requirements-common.txt
 coppeliasim-zmqremoteapi-client==2.0.4

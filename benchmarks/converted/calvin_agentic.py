@@ -142,6 +142,7 @@ def run_calvin_agentic_cases(
                 session_id=kwargs["session_id"], on_request=kwargs["on_request"],
                 on_observation=kwargs["on_observation"],
                 on_action_result=kwargs["on_action_result"],
+                sim_backend=kwargs.get("sim_backend"),
             )
 
     report = run_live_matrix(

@@ -459,9 +459,7 @@ class _CoppeliaSession:
                 f"ROBOARM_COPPELIA_AUTO_LAUNCH only supports loopback hosts, got {self.host!r}"
             )
         binary = _resolve_coppelia_binary(self.coppelia_bin)
-        cmd = [binary, "-h"]
-        if self.port != DEFAULT_PORT:
-            cmd.append(f"-GzmqRemoteApi.rpcPort={self.port}")
+        cmd = [binary, "-h", f"-GzmqRemoteApi.rpcPort={self.port}"]
         try:
             self._proc = subprocess.Popen(
                 cmd,
@@ -520,7 +518,12 @@ class _CoppeliaSession:
                     proc.kill()
             except ProcessLookupError:
                 return
-            proc.wait(timeout=AUTO_LAUNCH_TERM_TIMEOUT_S)
+            try:
+                proc.wait(timeout=AUTO_LAUNCH_TERM_TIMEOUT_S)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"auto-launched CoppeliaSim pid {proc.pid} did not exit after SIGKILL"
+                ) from exc
 
     def connect(self) -> None:
         """Create (if needed) the client and fetch the ``sim`` and ``simIK`` namespaces."""
@@ -600,6 +603,7 @@ class _CoppeliaSession:
                 except Exception as exc:
                     failures.append(("context.term", exc))
                 self._owns_client = False
+                self.client = None
             self.sim = self.simIK = None
         finally:
             try:
@@ -662,6 +666,13 @@ class _CoppeliaSession:
     @_remote
     def engine_code(self) -> int:
         return int(self.sim.getInt32Param(self.sim.intparam_dynamic_engine))
+
+    @_remote
+    def set_gravity(self, gravity: tuple[float, float, float] = (0.0, 0.0, -9.81)) -> None:
+        param = getattr(self.sim, "arrayparam_gravity", None)
+        setter = getattr(self.sim, "setArrayParam", None)
+        if param is not None and callable(setter):
+            setter(param, [float(v) for v in gravity])
 
     @_remote
     def program_version(self) -> tuple[int, int]:
@@ -866,6 +877,8 @@ class _CoppeliaSession:
         """
         data, resolution = self.sim.getVisionSensorImg(int(handle))
         width, height = int(resolution[0]), int(resolution[1])
+        if width <= 0 or height <= 0:
+            raise RuntimeError(f"vision sensor {handle} returned invalid resolution {width}x{height}")
         pixels = np.asarray(self.sim.unpackUInt8Table(data), dtype=np.uint8)
         if pixels.size != width * height * 3:
             raise RuntimeError(f"vision sensor {handle} returned {pixels.size} bytes for {width}x{height} RGB")
@@ -876,6 +889,8 @@ class _CoppeliaSession:
         """Planar camera-space depth in metres, ``(height, width)`` float32, row 0 at the top; background = far."""
         data, resolution = self.sim.getVisionSensorDepth(int(handle), 1)
         width, height = int(resolution[0]), int(resolution[1])
+        if width <= 0 or height <= 0:
+            raise RuntimeError(f"vision sensor {handle} returned invalid depth resolution {width}x{height}")
         values = np.asarray(self.sim.unpackFloatTable(data), dtype=np.float32)
         if values.size != width * height:
             raise RuntimeError(f"vision sensor {handle} returned {values.size} depth values for {width}x{height}")
@@ -888,12 +903,16 @@ class _CoppeliaSession:
         (``sim.getContactInfo(sim.handle_all, handle, index)`` iterated until empty)."""
         pairs = []
         index = 0
-        while True:
+        max_contacts = 10000
+        while index < max_contacts:
             coll, _point, _force, _normal = self.sim.getContactInfo(self.sim.handle_all, int(handle), index)
             if not coll or coll[0] is None or int(coll[0]) < 0:
                 return pairs
+            if len(coll) < 2:
+                raise RuntimeError(f"getContactInfo returned malformed contact tuple {coll!r} at index {index}")
             pairs.append((int(coll[0]), int(coll[1])))
             index += 1
+        raise RuntimeError(f"getContactInfo exceeded {max_contacts} entries for handle {handle}")
 
     @_remote
     def create_force_sensor(self, track=None) -> int:
@@ -912,12 +931,19 @@ class _CoppeliaSession:
         (the finger joints hang off the hand beside the EE, not on the chain)."""
         simIK = self.simIK
         env = int(simIK.createEnvironment())
-        group = int(simIK.createGroup(env))
-        _element, sim_to_ik, _ik_to_sim = simIK.addElementFromScene(env, group, int(root), int(tip),
-                                                                    int(target_dummy), simIK.constraint_pose)
-        simIK.setGroupCalculation(env, group, getattr(simIK, IK_METHOD), IK_DAMPING, IK_MAX_ITERATIONS)
-        return env, group, [int(sim_to_ik[int(j)]) for j in chain_joints], int(sim_to_ik[int(tip)]), \
-            int(sim_to_ik[int(target_dummy)])
+        try:
+            group = int(simIK.createGroup(env))
+            _element, sim_to_ik, _ik_to_sim = simIK.addElementFromScene(env, group, int(root), int(tip),
+                                                                        int(target_dummy), simIK.constraint_pose)
+            simIK.setGroupCalculation(env, group, getattr(simIK, IK_METHOD), IK_DAMPING, IK_MAX_ITERATIONS)
+            return env, group, [int(sim_to_ik[int(j)]) for j in chain_joints], int(sim_to_ik[int(tip)]), \
+                int(sim_to_ik[int(target_dummy)])
+        except Exception:
+            try:
+                simIK.eraseEnvironment(env)
+            except Exception:
+                pass
+            raise
 
     @_remote
     def ik_sync(self, env: int, group: int) -> None:
@@ -1234,7 +1260,7 @@ class CoppeliaTableSim:
         path = self._panda_model or os.environ.get(PANDA_MODEL_ENV, "")
         if not path:
             app_path = self._session.string_param("stringparam_application_path")
-            base = os.path.dirname(app_path) if (os.path.isfile(app_path) or os.path.splitext(app_path)[1]) else app_path
+            base = os.path.dirname(app_path) if os.path.isfile(app_path) else app_path
             path = os.path.join(base, PANDA_MODEL_RELATIVE_PATH)
         if not os.path.isfile(path):
             raise RuntimeError(f"Franka Emika Panda model not found at {path!r}; pass panda_model= or set "
@@ -1244,7 +1270,15 @@ class CoppeliaTableSim:
     def _build(self) -> None:
         session = self._session
         session.stop_and_wait()   # objects created while the simulation runs vanish when it stops
-        session.set_engine(engine_code(self.physics_engine))
+        expected_engine = engine_code(self.physics_engine)
+        session.set_engine(expected_engine)
+        actual_engine = session.engine_code()
+        if actual_engine != expected_engine:
+            raise RuntimeError(
+                f"CoppeliaSim refused physics engine {self.physics_engine!r} "
+                f"(requested code {expected_engine}, active code {actual_engine})"
+            )
+        session.set_gravity((0.0, 0.0, -9.81))
         session.set_time_step(TIME_STEP_S)
         self.table = session.create_cuboid(TABLE_SIZES_M, TABLE_COLOR_RGB, static=True,
                                            respondable=True, alias="roboarm_table", track=self._track)
@@ -1409,12 +1443,18 @@ class CoppeliaTableSim:
     def _advance(self, seconds: float, stepper=None) -> int:
         """Step until the simulation clock advances by ``seconds`` (guard: expected steps + 40)."""
         stepper = self._step if stepper is None else stepper
+        if seconds > 0 and not (self._session.simulation_state() & self._session.sim.simulation_advancing):
+            raise RuntimeError("CoppeliaSim simulation is not running; cannot advance simulation clock")
         start = self._session.simulation_time()
         limit = int(seconds / TIME_STEP_S) + 40
         steps = 0
         while self._session.simulation_time() - start < seconds - 1e-9 and steps < limit:
+            if not (self._session.simulation_state() & self._session.sim.simulation_advancing):
+                raise RuntimeError("CoppeliaSim simulation stopped while advancing")
             stepper(1)
             steps += 1
+        if seconds > 0 and steps > 0 and self._session.simulation_time() <= start:
+            raise RuntimeError(f"CoppeliaSim simulation clock did not advance after {steps} steps")
         return steps
 
     # -- state ------------------------------------------------------------------------
@@ -1633,8 +1673,9 @@ class CoppeliaTableSim:
                 # rigid link (a dynamic body, never frozen) exactly like PyBullet's fixed constraint.
                 held = candidates[0]
                 self._release_grasp()   # defensive: at most one attachment can ever exist
+                sensor = self._attach(held)
+                self._grasp_constraint = sensor
                 self.held = held
-                self._grasp_constraint = self._attach(held)
             else:
                 self._release_grasp()   # fingers open while still attached, then the object is released
             return ActionResult(True, "parallel jaw gripper " + action.state)

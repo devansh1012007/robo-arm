@@ -73,7 +73,7 @@ def _check_backend(backend: str) -> None:
         raise ValueError(f"unknown simulator backend {backend!r}; expected one of {SIM_BACKENDS}")
 
 
-def simulator_metadata(backend: str) -> dict[str, str | None]:
+def simulator_metadata(backend: str, settings: CoppeliaSettings | None = None) -> dict[str, str | None]:
     """Static simulator metadata for ``backend``: the keys of ``SIMULATOR_METADATA_KEYS``.
 
     ``pybullet`` is fully static: the installed ``pybullet`` package version
@@ -95,9 +95,10 @@ def simulator_metadata(backend: str) -> dict[str, str | None]:
     """
     _check_backend(backend)
     if backend == "pybullet":
-        version, engine = package_version("pybullet"), "Bullet"
+        version, engine = package_version("pybullet"), "bullet"
     else:
-        version, engine = None, coppelia_settings().engine
+        resolved = coppelia_settings() if settings is None else settings
+        version, engine = None, resolved.engine
     return {
         "sim_backend": backend,
         "simulator_version": version,

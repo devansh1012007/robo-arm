@@ -175,8 +175,8 @@ def evaluate_placement(sim, object_id: str, target_xy_cm: tuple[float, float],
     not comparable (see
     the ``verification.py`` module docstring).
     """
-    if tolerance_cm < 0:
-        raise ValueError("tolerance_cm must be non-negative")
+    if isinstance(tolerance_cm, bool) or not isinstance(tolerance_cm, (int, float)) or not math.isfinite(tolerance_cm) or tolerance_cm < 0:
+        raise ValueError(f"tolerance_cm must be a finite non-negative number, got {tolerance_cm!r}")
     verified = verify_placement(sim, object_id, target_xy_cm, level="catalog",
                                 tolerance_cm=tolerance_cm, settle_steps=settle_steps)
     return PlacementEvaluation(object_id, target_xy_cm, verified.actual_xy_cm, verified.distance_cm,

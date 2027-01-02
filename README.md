@@ -10,7 +10,9 @@ Use Python 3.12 (PyBullet 3.2.7 publishes no cp312 wheel, so pip builds it from 
 
 ```sh
 python3.12 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+.venv/bin/pip install -r requirements.txt  # PyBullet backend (includes requirements-common.txt)
+# Or, for CoppeliaSim only without installing PyBullet:
+# .venv/bin/pip install -r requirements-coppelia.txt
 cp .env.example .env
 # Put your OpenCode Go credential in .env as OPENAI_API_KEY
 .venv/bin/python -m roboarm.cli --scenario four_object_clutter --seed 4 --variation-cm 2
@@ -34,7 +36,8 @@ Run the full live model matrix with `.venv/bin/python -m benchmarks.live_evaluat
 `roboarm/coppelia_sim.py` adds a second, duck-typed simulator backend (`CoppeliaTableSim`) that
 mirrors the PyBullet `TableSim` surface (same workspace, `execute` semantics and detail
 strings, RGB + metric depth + segmentation frames, `read_state()`). It stays out of the default
-path and out of CI. To try it locally: install the ZMQ remote API client with
+path and out of CI. To try it locally without installing PyBullet: install the standalone CoppeliaSim
+requirements (which include `requirements-common.txt` / `numpy`) with
 `.venv/bin/pip install -r requirements-coppelia.txt`, start CoppeliaSim Edu 4.10.0 rev0 with its
 ZMQ remote API add-on (see the [setup guide](docs/COPPELIASIM_SETUP.md)), then run
 `.venv/bin/python -m benchmarks.coppelia_smoke`, select the backend with `--sim-backend
