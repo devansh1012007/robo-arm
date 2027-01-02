@@ -51,7 +51,7 @@ artifacts/
 *.pth
 *.onnx
 .cache/
-benchmarks/upstream/
+src/backend/benchmarks/upstream/
 native-eval*.json
 
 # Warehouse dual-arm spike: tracked scripts live in spikes/; every generated

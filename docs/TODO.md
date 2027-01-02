@@ -85,3 +85,19 @@ live on each GitHub issue.
 - [x] #170 — scheduled deferred in part (summary.json power-loss fsync accepted won't-fix per #15; golden.json key order cosmetic). The dropping-episode sub-item was fixed separately.
 - [x] #176 — scheduled deferred (benchmarks constant-drift guard is review/grep only; CATALOG_URL unpinned; all values correct today).
 - [x] #181 — scheduled deferred (exotic credential shapes: literal-@ userinfo, digit-heavy >32-char schemes, scheme-word tails; confirmed pre-existing and unchanged).
+
+## Rules-compliance follow-ups (2027-01-03)
+
+Unbound repo-rules audit against `rules.md.pdf` (see the audit counted in
+the rules-compliance PR): every item below needs an owner action or an
+external asset, so it is deferred here instead of being faked in that PR.
+Format matches the entries above.
+
+- [ ] — priority: critical; assignee: architgore050; doc_ref: `rules.md.pdf` check 5 (Demo) + `demo/demo.md`; summary: record and upload the demo video, then paste exactly one anyone-with-the-link URL into `demo/demo.md` (two or more different links fail the check); deferred because no genuine demo-video link exists yet.
+- [ ] — priority: critical; assignee: architgore050; doc_ref: `rules.md.pdf` check 4 (Slides) + "Good to know" (anyone-with-the-link) + `ppt/ppt.md`; summary: verify the existing `ppt/ppt.md` presentation link is viewable by anyone with the link (the checker cannot test sharing, but judges must open it); deferred because Drive sharing settings are an owner-side setting not visible from the repo.
+- [ ] — priority: good-to-have; assignee: architgore050; doc_ref: `rules.md.pdf` check 4 (Slides: "Do not upload the presentation itself") + `landing_page/robo_arm_pitch.pdf`/`.odp`; summary: decide on the uploaded pitch binaries under `landing_page/` (added by #278): remove them from the repo so the presentation is link-only as the rules require, or explicitly accept the checker risk; deferred to the owner because they are a teammate's just-merged files, not this PR's to delete silently.
+- [ ] — priority: critical; assignee: architgore050; doc_ref: `rules.md.pdf` "Before you start"; summary: give the organisers the repo link (https://github.com/architgore050/robo-arm) — the repo is public and its default branch is `master`, but handing over the link is an owner-only external action.
+- [ ] — priority: good-to-have; assignee: architgore050; doc_ref: `rules.md.pdf` check 1 (README) + `README.md` Project overview/Team; summary: confirm the official team name and add it to the README overview — members are listed, but no collective team name exists anywhere in the repo to copy from.
+- [ ] — priority: good-to-have; assignee: architgore050; doc_ref: `rules.md.pdf` check 1 (README screenshots); summary: add genuine README screenshots captured from a real run (PDF: "if you have them") — no screenshots are committed today and runtime PNGs under `artifacts/` are git-ignored.
+- [ ] — priority: critical; assignee: architgore050; doc_ref: `rules.md.pdf` check 6 (Docker); summary: before code freeze, clone the repo into a fresh folder and run only the single README Docker command, confirming a clean start on the final `master`.
+- [ ] — priority: good-to-have; assignee: architgore050; doc_ref: `rules.md.pdf` "What the screen shows"; summary: after this lands on the default branch, check the hackathon screen after the screen refreshes and fix any checker-specific flag (e.g. misplaced-file counts) still showing.

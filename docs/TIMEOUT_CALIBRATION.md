@@ -1,7 +1,7 @@
 # How RoboArm chose its model-request timeouts
 
 This page is the canonical "why these numbers" record for the model-request
-timeout policy in [`roboarm/settings.py`](../roboarm/settings.py), as merged
+timeout policy in [`src/backend/roboarm/settings.py`](../roboarm/settings.py), as merged
 in [PR #269](https://github.com/architgore050/robo-arm/pull/269)
 (`825fd67`). It introduces no new measurements: every figure below comes
 from that PR's probe, the constants and comments now in `settings.py`, the
@@ -59,7 +59,7 @@ for typical turns while later attempts give slow generations room.
 
 **What was measured.** Full-response wall time: from sending the request
 to receiving and parsing the complete response body (the per-attempt
-`latency_s` recorded in `roboarm/intent.py` traces). Time-to-first-token
+`latency_s` recorded in `src/backend/roboarm/intent.py` traces). Time-to-first-token
 was deliberately not used: the endpoint appears to wait for full
 generation before responding, so first-token timing would not measure
 what a timeout actually cuts.
@@ -267,7 +267,7 @@ To recalibrate (e.g. after a model or effort change), in one PR:
 3. Choose the basis with the arithmetic shown (probe-only vs pooled
    with any secondary trace data vs conditional), then update together:
    the `MODEL_REQUEST_LATENCY_*` constants and comment in
-   `roboarm/settings.py`, the pinned values in tests, README and
+   `src/backend/roboarm/settings.py`, the pinned values in tests, README and
    `.env.example`, and the tables in this document. Run the full gates
    in `AGENTS.md`.
 

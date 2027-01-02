@@ -328,7 +328,7 @@ the authority; a change violating `AGENTS.md` is at least BLOCKING.
 8. **Artifact and secret hygiene.**
    `.env` (and `.env.*` except the tracked template `.env.example`) must
    never be committed — flag any `.env`, key, token, generated
-   `artifacts/`, upstream benchmark checkout (`benchmarks/upstream/`),
+   `artifacts/`, upstream benchmark checkout (`src/backend/benchmarks/upstream/`),
    or scratch output in the diff as BLOCKING. Runtime outputs belong in
    `artifacts/` (ignored). Where a change introduces per-run artifacts
    (e.g. PR #7's run artifacts, on bases that have them — see (5)),

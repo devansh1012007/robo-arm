@@ -6,6 +6,7 @@ on:
     paths:
       - "docker/**"
       - ".dockerignore"
+      - "pyproject.toml"
       - "requirements-common.txt"
       - "requirements-coppelia.txt"
       - "scripts/install_wheelhouse.sh"
@@ -15,6 +16,7 @@ on:
     paths:
       - "docker/**"
       - ".dockerignore"
+      - "pyproject.toml"
       - "requirements-common.txt"
       - "requirements-coppelia.txt"
       - "scripts/install_wheelhouse.sh"
@@ -36,15 +38,16 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Build single-stage CoppeliaSim Docker image
-        run: docker build -f docker/Dockerfile -t robo-arm-coppelia:4.10.0 .
+        run: docker build -f docker/coppelia.Dockerfile -t robo-arm-coppelia:4.10.0 .
 
       - name: Verify non-root user and fast utility command (no sim startup)
         run: |
           docker run --rm robo-arm-coppelia:4.10.0 id | grep -q "uid=10001(roboarm)"
           docker run --rm robo-arm-coppelia:4.10.0 python3 -m unittest \
-            tests.test_coppelia_labs \
-            tests.test_backend_independence.BackendFolderLayoutTests \
-            tests.test_backend_independence.BackendRuntimeIsolationTests.test_coppelia_system_runs_independently_with_pybullet_blocked -v
+            tests.backend.test_repo_layout \
+            tests.backend.test_coppelia_labs \
+            tests.backend.test_backend_independence.BackendFolderLayoutTests \
+            tests.backend.test_backend_independence.BackendRuntimeIsolationTests.test_coppelia_system_runs_independently_with_pybullet_blocked -v
 
       - name: Run live headless CoppeliaSim dual-arm lab inside container
         run: |

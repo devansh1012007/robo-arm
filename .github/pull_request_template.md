@@ -20,7 +20,7 @@
       findings addressed and re-reviewed until clean.
 - [ ] Local branch kept in sync with `origin/master` (fetch/pull).
 - [ ] No secrets (`.env`), generated artifacts (`artifacts/`,
-      `benchmarks/upstream/`, `native-eval*.json`), or caches committed.
+      `src/backend/benchmarks/upstream/`, `native-eval*.json`), or caches committed.
 - [ ] Model-evaluation changes label input modality and only rank
       image-capable models in VLA matrices; no live inference was run
       unless explicitly stated here: <!-- state model id + modality +

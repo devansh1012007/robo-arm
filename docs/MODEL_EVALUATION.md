@@ -24,7 +24,7 @@ recorded separately and do not increase the policy's action budget. Connection,
 read-timeout, rate-limit, and selected server failures get three bounded
 attempts (percentile-based escalating per-attempt timeouts by default,
 overridable via the `ROBOARM_MODEL_*` environment variables in
-`roboarm/settings.py`) with
+`src/backend/roboarm/settings.py`) with
 jittered exponential backoff; every attempt and retry count is preserved.
 
 VLA evaluation requires RGB image input. On 2026-12-31 the public free catalog
@@ -116,8 +116,8 @@ episode record per model/task/seed. Store:
 - error/termination reason and episode wall time.
 
 This is the live-benchmark layout written by `EpisodeArtifacts`
-(`benchmarks/live_evaluation.py`). It is distinct from single CLI `--model`
-runs, whose run logger (`roboarm/run_logging/`) additionally writes per-view
+(`src/backend/benchmarks/live_evaluation.py`). It is distinct from single CLI `--model`
+runs, whose run logger (`src/backend/roboarm/run_logging/`) additionally writes per-view
 PNGs under `images/` alongside `sensors/*.npz` (see `README.md` §Run logs and
 artifacts); the live matrix's default runner passes no `artifact_dir` to
 `run_episode`, so campaigns get the `.npz`+JSON layout above only.

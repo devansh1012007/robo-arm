@@ -99,7 +99,7 @@ case "${CMD}" in
     shift
     start_coppelia
     # Run as child (not exec) so EXIT/INT/TERM trap cleanly shuts down CoppeliaSim.
-    python3 /app/scripts/run_coppelia_lab.py \
+    python3 /app/src/backend/scripts/run_coppelia_lab.py \
       --lab "${LAB_NAME}" \
       --host "${HOST}" \
       --port "${PORT}" \

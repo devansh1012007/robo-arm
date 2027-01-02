@@ -37,6 +37,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+          # Editable install wires the src/backend packages (roboarm,
+          # benchmarks) onto sys.path via pyproject.toml.
+          python -m pip install -e .
           # Coverage is a CI-only measurement tool; deliberately not in
           # requirements.txt so local installs stay runtime-only.
           python -m pip install "coverage>=7,<8"
@@ -45,12 +48,12 @@ jobs:
       # it from sdist on the runner (the preinstalled gcc/g++/make on
       # ubuntu-latest are sufficient; the resulting cp312 build is what the
       # maintainer's .venv uses). No Xvfb/display is needed: the simulator
-      # connects with p.DIRECT unless gui=True (roboarm/backends/pybullet/sim.py)
-      # and renders with p.ER_TINY_RENDERER (roboarm/backends/pybullet/camera.py),
+      # connects with p.DIRECT unless gui=True (src/backend/roboarm/backends/pybullet/sim.py)
+      # and renders with p.ER_TINY_RENDERER (src/backend/roboarm/backends/pybullet/camera.py),
       # so tests run headless.
 
       - name: Compile all sources
-        run: python -m compileall -q roboarm benchmarks tests
+        run: python -m compileall -q src/backend tests
 
       - name: Whitespace check on changed lines
         shell: bash
@@ -136,6 +139,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements-coppelia.txt
+          python -m pip install -e .
 
       - name: Verify CoppeliaSim runs without PyBullet
-        run: python -m unittest tests.test_backend_independence.BackendFolderLayoutTests tests.test_backend_independence.BackendRuntimeIsolationTests.test_coppelia_system_runs_independently_with_pybullet_blocked -v
+        run: python -m unittest tests.backend.test_backend_independence.BackendFolderLayoutTests tests.backend.test_backend_independence.BackendRuntimeIsolationTests.test_coppelia_system_runs_independently_with_pybullet_blocked -v

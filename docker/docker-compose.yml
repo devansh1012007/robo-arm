@@ -1,8 +1,14 @@
 services:
-  roboarm-coppelia:
+  backend:
     build:
       context: ..
-      dockerfile: docker/Dockerfile
+      dockerfile: docker/backend.Dockerfile
+
+  roboarm-coppelia:
+    profiles: ["coppelia"]
+    build:
+      context: ..
+      dockerfile: docker/coppelia.Dockerfile
       args:
         BASE_IMAGE: ${BASE_IMAGE:-ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f}
         COPPELIASIM_SHA256: ${COPPELIASIM_SHA256:-7449f483f7974a664b036da524e2e45aee0753f30b08580533cc482c0d3129c8}

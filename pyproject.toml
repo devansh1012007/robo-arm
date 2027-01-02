@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "roboarm"
+version = "0.1.0"
+description = "Software-only PyBullet simulation and closed-loop manipulation harness."
+requires-python = ">=3.12"
+
+# Runtime dependencies stay pinned in requirements.txt (the canonical
+# install list used by CI and the Dockerfile); this project table only
+# wires the src/backend packages onto sys.path for editable installs.
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src/backend"]

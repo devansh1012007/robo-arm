@@ -19,6 +19,7 @@ htmlcov
 .cache
 artifacts
 benchmarks/upstream
+src/backend/benchmarks/upstream
 gui-frames
 outputs
 wheelhouse

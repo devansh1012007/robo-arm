@@ -1,6 +1,6 @@
 # CoppeliaSim backend setup (optional)
 
-RoboArm's default simulator is PyBullet (`roboarm/sim.py`). The CoppeliaSim
+RoboArm's default simulator is PyBullet (`src/backend/roboarm/sim.py`). The CoppeliaSim
 backend is an **additive, optional** second backend: it drives a local
 CoppeliaSim Edu 4.10.0 rev0 application over the ZeroMQ remote API and offers
 the same simulator surface (`from_scenario`, `capture`, `execute`, `close`) to
@@ -18,7 +18,7 @@ separate baseline, not a delta against PyBullet results; see
 
 | Verified on 2027-01-02 in this sandbox (Debian 13, x86_64, no root) | Not verified here |
 | --- | --- |
-| Version matrix below; offscreen `-h` launch; ZeroMQ connect and stepping; RGB, depth and coded-handle capture; engine switch between MuJoCo and Bullet; IK moves; grasp, carry and release; perspective camera calibration against the PyBullet camera matrices (scorecard row 6b); the backend module (`roboarm/coppelia_sim.py`): the opt-in live module, scripted evaluation through `sim_factory_for("coppeliasim")` under both engines, `simulator_version` read back as `4.10.0 rev0`, and a scene object count that is unchanged across episodes. | Other operating systems or builds; GUI start; `-H`; auto-run/quit flags; the ODE and Newton engines; POV-Ray and OpenGL3 renderers; model-in-the-loop runs on Coppelia (`harness.run_episode`, which the CLI's `--model` path and `roboarm.harness` wrap); the scripted CLI command under "Verify the backend" runs through the verified `sim_factory_for("coppeliasim")` evaluation seam. |
+| Version matrix below; offscreen `-h` launch; ZeroMQ connect and stepping; RGB, depth and coded-handle capture; engine switch between MuJoCo and Bullet; IK moves; grasp, carry and release; perspective camera calibration against the PyBullet camera matrices (scorecard row 6b); the backend module (`src/backend/roboarm/backends/coppelia/sim.py`, shim `src/backend/roboarm/coppelia_sim.py`): the opt-in live module, scripted evaluation through `sim_factory_for("coppeliasim")` under both engines, `simulator_version` read back as `4.10.0 rev0`, and a scene object count that is unchanged across episodes. | Other operating systems or builds; GUI start; `-H`; auto-run/quit flags; the ODE and Newton engines; POV-Ray and OpenGL3 renderers; model-in-the-loop runs on Coppelia (`harness.run_episode`, which the CLI's `--model` path and `roboarm.harness` wrap); the scripted CLI command under "Verify the backend" runs through the verified `sim_factory_for("coppeliasim")` evaluation seam. |
 
 Treat everything in the right-hand column as unverified until you have run it
 yourself. Labels: **[verified]** = exercised in this sandbox on 2027-01-02,
@@ -209,7 +209,7 @@ One scripted episode through the CLI, and the opt-in live tests:
 
 ```sh
 .venv/bin/python -m roboarm.cli --scenario four_object_clutter --seed 4 --variation-cm 2 --sim-backend coppeliasim
-ROBOARM_COPPELIA_TEST=1 .venv/bin/python -m unittest tests.test_coppelia_live -v
+ROBOARM_COPPELIA_TEST=1 .venv/bin/python -m unittest tests.backend.test_coppelia_live -v
 ```
 
 `--sim-backend` defaults to `pybullet`. The live tests are opt-in: they run
@@ -217,15 +217,15 @@ only when `ROBOARM_COPPELIA_TEST=1` is set and a running application passes
 the capture health check; otherwise they skip. The default test suite never
 needs a running application. The spec (§7.13) describes an OR rule (the module
 auto-skips unless `ROBOARM_COPPELIA_TEST=1` is set or a reachable instance is
-found) and a single `tests/test_coppelia_sim.py`; the implementation plan
-splits the tests into always-run `tests/test_coppelia_sim.py` (fake client) and
-opt-in `tests/test_coppelia_live.py` with the AND rule above. Confirm the spec
+found) and a single `tests/backend/test_coppelia_sim.py`; the implementation plan
+splits the tests into always-run `tests/backend/test_coppelia_sim.py` (fake client) and
+opt-in `tests/backend/test_coppelia_live.py` with the AND rule above. Confirm the spec
 is updated in that pull request.
 
 ## Select the engine [verified: settings covered by unit tests; both engines exercised live on 2027-01-02]
 
 The engine is chosen per run through an environment variable that the wiring
-(`roboarm/settings.py`, `roboarm/backends.py`) reads when a simulator is built:
+(`src/backend/roboarm/settings.py`, `src/backend/roboarm/backends.py`) reads when a simulator is built:
 
 | Variable | Values | Default |
 | --- | --- | --- |
@@ -272,7 +272,7 @@ their JSON (since PR #11; the report header prints it as `version=4.10.0 rev0`).
 
 ## Grasp and release order [verified live 2027-01-02]
 
-The backend mirrors PyBullet's order (`roboarm/sim.py`). Closing: the finger
+The backend mirrors PyBullet's order (`src/backend/roboarm/sim.py`). Closing: the finger
 targets go to 0.0 m and the simulation advances 0.5 s; a grasp is accepted
 only when both pads contact a single scene object, which is then attached
 through a force sensor parented to the hand (the object stays a dynamic
@@ -288,7 +288,7 @@ records that the landed backend follows PyBullet's order instead.
 
 A later calibration spike (`scratch/spike/spike_06_camera.py`, recon note 07)
 measured a perspective vision sensor against the PyBullet camera matrices that
-`roboarm/camera.py` builds. The spike script is not committed; the facts:
+`src/backend/roboarm/camera.py` builds. The spike script is not committed; the facts:
 
 - **Perspective needs options 2.** `sim.createVisionSensor(0, ...)` (the first
   spike's form) creates an orthographic sensor: the third float parameter is
@@ -317,7 +317,7 @@ measured a perspective vision sensor against the PyBullet camera matrices that
   sensor: the depth buffer after a coded handle is not the normal depth (up
   to 21 mm off at object edges).
 - **Calibration errors**: unprojecting the flipped depth with the formulas in
-  `roboarm/perception.py` gives a table-plane error of at most 0.001 mm over
+  `src/backend/roboarm/perception.py` gives a table-plane error of at most 0.001 mm over
   22 688 pixels and a cube-centre error of 0.07 cm for both cubes (tolerances
   3 mm and 1 cm). The numpy `lookAt` and `perspective` matrices equal the
   PyBullet matrices to 2.3e-7.
@@ -356,7 +356,7 @@ not part of the bundle.
 | The GUI cannot start for lack of `libxkbcommon-x11` | The default `xcb` Qt platform needs that library, which was not installable without root in this sandbox. | Use `QT_QPA_PLATFORM=offscreen ./coppeliaSim.sh -h`. |
 | `-H` is rejected | No `libcoppeliaSimHeadless.so` in this build. | Use `-h` with the offscreen platform. |
 | Client raises errors or refuses calls after an upgrade | client and add-on versions differ | pin `coppeliasim-zmqremoteapi-client==2.0.4` for the 4.10 application |
-| Handles or objects accumulate across episodes | Measured on 2027-01-02: the scene object count is the same before and after every episode and after a close while still holding an object (the live module's leak test). A teardown that fails keeps its handles registered, so a repeated `close()` or `reset()` removes them. | If the count drifts, run `ROBOARM_COPPELIA_TEST=1 .venv/bin/python -m unittest tests.test_coppelia_live -v` and check `/tmp/coppelia-zmq.log`. |
+| Handles or objects accumulate across episodes | Measured on 2027-01-02: the scene object count is the same before and after every episode and after a close while still holding an object (the live module's leak test). A teardown that fails keeps its handles registered, so a repeated `close()` or `reset()` removes them. | If the count drifts, run `ROBOARM_COPPELIA_TEST=1 .venv/bin/python -m unittest tests.backend.test_coppelia_live -v` and check `/tmp/coppelia-zmq.log`. |
 
 ## Licensing
 
