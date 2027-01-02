@@ -313,9 +313,9 @@ pose for that object after the release settle.
 | `occluded_pair` | 0 | 0.84 / 0.75 / 0.28 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.99 / 0.60 | 26.17 / +0.00 / 17.8 | 25.58 / -0.52 / 90.0 | 0.41 / 0.19 ; 0.28 / 0.06 | no (8 violations) / no (8 violations) | 4.00 / 5.50 / 5.50 | 2.72 / 2.72 |
 | `occluded_pair` | 1 | 0.49 / 0.25 / 0.92 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.38 / 0.43 | 22.28 / +62.50 / 61.7 | 27.20 / +62.48 / 180.0 | 0.41 / 0.19 ; 0.20 / 0.06 | no (12 violations) / no (12 violations) | 4.00 / 5.50 / 5.50 | 2.71 / 2.53 |
 | `occluded_pair` | 2 | 0.84 / 0.29 / 1.22 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.76 / 0.38 | 22.80 / +0.00 / 7.1 | 22.89 / -0.52 / 93.3 | 0.41 / 0.17 ; 0.36 / 0.05 | no (4 violations) / no (8 violations) | 4.00 / 5.50 / 5.50 | 2.77 / 2.56 |
-| `edge_to_edge` | 0 | None / None / None | no grasp / no grasp (2 actions, budget exhausted) / no grasp (2 actions, budget exhausted) | 2 / 2 / 2 | no (accepts action 1) / no (accepts action 1) | 0.00 / 0.00 | 0.01 / +0.00 / 0.1 | 0.01 / -0.02 / 0.1 | 0.28 / 0.28 ; 0.25 / 0.25 | no (3 violations) / no (3 violations) | 6.75 / 2.25 / 2.25 | 3.34 / 3.28 |
+| `edge_to_edge` | 0 | None / None / None | no grasp / no grasp (2 actions, budget exhausted) / no grasp (2 actions, budget exhausted) | 2 / 2 / 2 | no (accepts action 1) / no (accepts action 1) | 0.00 / 0.00 | 0.01 / +0.00 / 0.1 | 0.01 / -0.02 / 0.1 | 0.28 / 0.28 ; 0.25 / 0.25 (only the hover is commonly accepted; at the descend PyBullet rejected, the arms rest 2.28 / 2.21 cm apart) | no (3 violations) / no (3 violations) | 6.75 / 2.25 / 2.25 | 3.34 / 3.28 |
 | `edge_to_edge` | 1 | 1.34 / 0.79 / 1.09 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.73 / 1.79 | 17.25 / -62.50 / 114.8 | 1.76 / -0.01 / 2.1 | 1.51 / 0.04 ; 1.42 / 0.03 | no (12 violations) / no (8 violations) | 7.75 / 6.25 / 7.00 | 2.98 / 3.49 |
-| `edge_to_edge` | 2 | None / None / None | no grasp / no grasp (2 actions, budget exhausted) / no grasp (2 actions, budget exhausted) | 2 / 2 / 2 | no (accepts action 1) / no (accepts action 1) | 0.00 / 0.00 | 0.01 / +0.00 / 0.1 | 0.01 / -0.02 / 0.1 | 0.29 / 0.29 ; 0.26 / 0.26 | no (3 violations) / no (2 violations) | 6.75 / 2.25 / 2.25 | 3.41 / 3.37 |
+| `edge_to_edge` | 2 | None / None / None | no grasp / no grasp (2 actions, budget exhausted) / no grasp (2 actions, budget exhausted) | 2 / 2 / 2 | no (accepts action 1) / no (accepts action 1) | 0.00 / 0.00 | 0.01 / +0.00 / 0.1 | 0.01 / -0.02 / 0.1 | 0.29 / 0.29 ; 0.26 / 0.26 (only the hover is commonly accepted; at the descend PyBullet rejected, the arms rest 2.06 / 1.99 cm apart) | no (3 violations) / no (2 violations) | 6.75 / 2.25 / 2.25 | 3.41 / 3.37 |
 | `dense_cluster` | 0 | 0.88 / 0.14 / 1.10 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.83 / 1.79 | 17.74 / +0.00 / 75.8 | 2.68 / -0.01 / 180.0 | 0.41 / 0.38 ; 0.48 / 0.36 | no (8 violations) / no (12 violations) | 4.00 / 5.50 / 5.50 | 2.63 / 2.37 |
 | `dense_cluster` | 1 | 0.87 / 0.26 / 0.49 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.64 / 1.15 | 9.59 / +0.00 / 172.9 | 8.57 / -1.52 / 90.3 | 0.41 / 0.29 ; 0.56 / 0.56 | no (8 violations) / no (12 violations) | 4.00 / 5.50 / 5.50 | 2.56 / 2.78 |
 | `dense_cluster` | 2 | 0.84 / 0.35 / 0.58 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.59 / 0.77 | 19.94 / +1.50 / 147.3 | 21.66 / +1.48 / 90.4 | 0.41 / 0.36 ; 0.24 / 0.24 | no (20 violations) / no (30 violations) | 4.00 / 5.50 / 5.50 | 2.76 / 2.71 |
@@ -549,8 +549,8 @@ Observed in the spike or fixed by the design; the parity run quantifies them.
   with a 180 degree turn about the approach axis
   (`EE_PYBULLET_FRAME_QUATERNION`), so a reached move target reads
   (1, 0, 0, 0) under either backend, and the parity replays measure at most
-  2.41 degrees (MuJoCo) and 0.37 degrees (Bullet) between the two at accepted
-  moves. The convention does not hold at the home pose, where the two
+  2.71 degrees (MuJoCo) and 0.60 degrees (Bullet) between the two over all
+  accepted moves (2.41 and 0.37 degrees after the final action). The convention does not hold at the home pose, where the two
   models' joint zeros put the wrist about 45 degrees apart and the reported
   quaternion is about 135 degrees from PyBullet's; `joint_positions_rad` is
   likewise the native model's. The move gate and the fingertip guard judge
