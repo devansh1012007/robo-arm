@@ -203,7 +203,7 @@ carry it, and release it at (54, 8) cm.
 | 8 | IK move | EE error, ms per solve | 0.0 cm in 12 ms (one settle block) | `simIK` solve about 2 ms; settled EE error 0.03-0.30 cm and at most 0.66 degrees on 4 of the 5 moves under MuJoCo (Bullet: 0.13-0.47 cm, at most 7.86 degrees). The first move from the home pose reached 1.21 cm and 10.60 degrees on MuJoCo (0.47 cm, 7.86 degrees on Bullet) because joint 7 saturated; a second IK round is needed. Position control with default gains tracks the target once the model script is removed. | PASS |
 | 9 | Grasp | contact to carry, n = 10 | 10/10 (fixed constraint) | Both pads contact the cube (`getContactInfo(handle_all, pad, i)`). Attaching the cube to a force sensor (`createForceSensor(0, [0]*5, [0.0]*5)`, then `setObjectParent(cube, fs, True)`) carries it as a dynamic body through lift and transport. Spike: MuJoCo 1/1, Bullet 1/1. Backend measurement 2027-01-02 on master `3c1ebf3`, before the IK hardening (`sim.execute` hover, descend, close on ten fresh `two_object_sort` seed-0 scenes, PyBullet's recorded action targets; the grasp model is unchanged since): 10/10 held the target under MuJoCo and 10/10 under Bullet. Finger positions when closed: (-0.0022, 0.0350) m under MuJoCo (sum 3.28 cm, narrower than the 5 cm cube, as in the spike) and 0.0114-0.0242 / 0.0258-0.0386 m under Bullet (sum 5.0 cm). The live module runs one grasp cycle (`test_contact_enumeration_and_one_grasp_cycle`); the 21-episode catalog per engine is the larger sample (21/21 held on each engine in the final run). | PASS |
 | 10 | Release settle | residual speed after 0.5 s | 0.0009 m/s, 0.032 rad/s (gates 0.03 and 0.5) | `setObjectParent(cube, -1, True)` then open: 0.000 m/s and 0.000 rad/s under both engines, with no freezing and no velocity zeroing. | PASS |
-| 11 | Episode time | six scripted actions, wall seconds | 0.41 s per episode (21-episode catalog in 8.6 s including start-up; the spike measured 0.34-0.36 s) | About 11-13 ms per step with the robot and a dynamic scene, so the spike estimated 25-30 s per episode. Measured 2027-01-02 on `360d394`: a six-action replay takes 16.6 s of wall time on MuJoCo (14.2-20.9 s over 19 replays) and 16.7 s on Bullet (15.0-17.9 s over 19); the 21-episode scripted catalog ran in 428 s (MuJoCo) and 419 s (Bullet) including start-up and perception, 20.4 and 20.0 s per episode, against 8.0 s for 21 PyBullet episodes (0.38 s each). The two-action `edge_to_edge` replays take about 9 s. | PASS (slow) |
+| 11 | Episode time | six scripted actions, wall seconds | 0.38-0.41 s per episode (21-episode catalog in 8.0-8.6 s including start-up over three runs on this sandbox; the spike measured 0.34-0.36 s) | About 11-13 ms per step with the robot and a dynamic scene, so the spike estimated 25-30 s per episode. Measured 2027-01-02 on `360d394`: a six-action replay takes 16.6 s of wall time on MuJoCo (14.2-20.9 s over 19 replays) and 16.7 s on Bullet (15.0-17.9 s over 19); the 21-episode scripted catalog ran in 428 s (MuJoCo) and 419 s (Bullet) including start-up and perception, 20.4 and 20.0 s per episode, against 8.0 s for the 21 PyBullet episodes of the same run (0.38 s each; 8.4 s and 8.6 s in two earlier runs). The two-action `edge_to_edge` replays take about 9 s. | PASS (slow) |
 | 12 | Headless | capture without a display | DIRECT: yes | Qt `offscreen` plus `-h` renders RGB, depth and coded images (modes 9 and 10 excepted). `-H` is unavailable in this build. Xvfb and `xcb` were not needed. | PASS |
 | 13 | Cleanup | handles left after 2 episodes | n/a | Measured 2027-01-02 on `360d394`: `ROBOARM_COPPELIA_TEST=1 .venv/bin/python -m unittest tests.test_coppelia_live -v` ran 6 tests in 122.2 s, OK, including `test_two_sequential_episodes_leave_no_handles` (the scene object count is the same before and after two scripted episodes and after a build/close cycle while still holding an object; PR #7 records the count as 15 before and 15 after each episode). | PASS (live module) |
 | 14 | Engines | selectable, grasp under both | Bullet 2.x | `setInt32Param(intparam_dynamic_engine, 4 or 0)` while stopped, with readback; grasp and release verified under MuJoCo 3.2.6 and Bullet. | PASS |
@@ -240,9 +240,12 @@ why its first hover exceeded the current 10-degree orientation gate on
 MuJoCo (10.60 degrees). The backend now solves every IK round from several
 seeds ranked by convergence and joint-limit margin (PR #10, see "Known
 differences"), and the parity harness measures the result: on the final
-backend the end-effector position at accepted moves agrees with PyBullet's
-within 0.01-0.56 cm (MuJoCo) and 0.04-0.46 cm (Bullet) and the orientation
-within 2.41 and 0.37 degrees.
+backend the end-effector at accepted moves is within 1.51 cm (Bullet) and
+1.42 cm (MuJoCo) of PyBullet's, and within 0.60 and 2.71 degrees -- the
+maximum is the `edge_to_edge` seed-1 descend, where PyBullet itself stopped
+1.4 cm short of its target -- and within 0.46 / 0.56 cm and 0.37 / 2.41
+degrees after the final action. Every value is inside the 2 cm / 12 degree
+characterization tolerances.
 
 ### Grasp and release detail
 
@@ -287,36 +290,38 @@ run, on master `3c1ebf3` before the IK hardening, had 0 of 42 within tolerance
 and 9 (MuJoCo) and 12 (Bullet) replays stopped by a rejected move.
 
 Cells read "track B / track C" (B = CoppeliaSim/Bullet, C =
-CoppeliaSim/MuJoCo) unless a column names A. The end-effector columns cover
-the moves after the first one; the home pose is excluded (see below). Wall
+CoppeliaSim/MuJoCo) unless a column names A. The end-effector column gives,
+per engine, the largest position difference over the accepted moves after the
+first one and the difference after the final action; the home pose is excluded
+(see below). Wall
 seconds per action are the candidate's mean over its actions, read from the
 `replay` output; the trace files do not store wall time. "Held target at
 settle" and "bystander" are the candidate's largest distance from PyBullet's
 pose for that object after the release settle.
 
-| Scenario | Seed | Final XY to goal A / B / C (cm) | Outcome A / B / C | Actions A / B / C | Same accepted flags B / C | Held target at settle, XY delta B / C (cm) | Largest bystander delta at settle, XY / Z / angle: B | C | EE position delta at moves B / C (cm) | Within tolerance B / C | Sim s per episode A / B / C | Wall s per action B / C |
+| Scenario | Seed | Final XY to goal A / B / C (cm) | Outcome A / B / C | Actions A / B / C | Same accepted flags B / C | Held target at settle, XY delta B / C (cm) | Largest bystander delta at settle, XY / Z / angle: B | C | EE position delta after the first move, largest over accepted moves / after the final action B / C (cm) | Within tolerance B / C | Sim s per episode A / B / C | Wall s per action B / C |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `two_object_sort` | 0 | 1.42 / 0.32 / 1.45 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 1.10 / 0.24 | 0.01 / +0.00 / 0.1 | 0.01 / -0.02 / 0.1 | 0.38 / 0.38 | yes / yes | 4.00 / 5.50 / 5.50 | 2.83 / 2.62 |
-| `two_object_sort` | 1 | 1.06 / 0.70 / 0.38 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.58 / 1.15 | 0.01 / +0.00 / 0.1 | 0.01 / -0.02 / 0.1 | 0.30 / 0.42 | yes / yes | 4.00 / 5.50 / 5.50 | 2.91 / 2.43 |
-| `two_object_sort` | 2 | 1.42 / 1.20 / 0.65 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.40 / 1.10 | 0.01 / +0.00 / 0.1 | 0.01 / -0.02 / 0.1 | 0.35 / 0.43 | yes / yes | 4.00 / 5.50 / 5.50 | 2.88 / 2.68 |
-| `four_object_clutter` | 0 | 1.03 / 0.35 / 0.50 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.86 / 1.20 | 9.31 / -0.50 / 154.2 | 10.39 / -0.02 / 147.9 | 0.43 / 0.20 | no (8 violations) / no (8 violations) | 4.00 / 5.50 / 7.00 | 2.67 / 3.46 |
-| `four_object_clutter` | 1 | 1.45 / 0.12 / 0.40 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 1.34 / 1.28 | 4.42 / +0.00 / 49.9 | 4.42 / -0.02 / 49.9 | 0.45 / 0.25 | no (9 violations) / no (8 violations) | 4.00 / 5.50 / 6.25 | 2.83 / 3.12 |
-| `four_object_clutter` | 2 | 1.39 / 0.23 / 1.53 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 1.16 / 0.15 | 20.44 / -62.50 / 169.0 | 48.07 / -63.02 / 174.6 | 0.43 / 0.25 | no (11 violations) / no (12 violations) | 4.00 / 5.50 / 6.25 | 2.51 / 3.10 |
-| `tall_and_short` | 0 | 1.04 / 0.89 / 1.12 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.26 / 1.71 | 41.05 / +0.00 / 180.0 | 55.53 / +0.98 / 90.3 | 0.28 / 0.05 | no (8 violations) / no (10 violations) | 4.00 / 5.50 / 5.50 | 2.83 / 2.64 |
-| `tall_and_short` | 1 | 1.02 / 0.64 / 0.71 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.49 / 0.70 | 102.55 / -1.00 / 92.9 | 35.42 / +61.49 / 90.2 | 0.26 / 0.03 | no (8 violations) / no (12 violations) | 4.00 / 5.50 / 5.50 | 2.81 / 2.59 |
-| `tall_and_short` | 2 | 0.84 / 1.18 / 1.68 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.66 / 1.86 | 21.66 / +0.00 / 180.0 | 29.34 / -0.02 / 180.0 | 0.25 / 0.05 | no (8 violations) / no (13 violations) | 4.00 / 5.50 / 5.50 | 2.74 / 2.59 |
-| `occluded_pair` | 0 | 0.84 / 0.75 / 0.28 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.99 / 0.60 | 26.17 / +0.00 / 17.8 | 25.58 / -0.52 / 90.0 | 0.19 / 0.06 | no (8 violations) / no (8 violations) | 4.00 / 5.50 / 5.50 | 2.72 / 2.72 |
-| `occluded_pair` | 1 | 0.49 / 0.25 / 0.92 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.38 / 0.43 | 22.28 / +62.50 / 61.7 | 27.20 / +62.48 / 180.0 | 0.19 / 0.06 | no (12 violations) / no (12 violations) | 4.00 / 5.50 / 5.50 | 2.71 / 2.53 |
-| `occluded_pair` | 2 | 0.84 / 0.29 / 1.22 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.76 / 0.38 | 22.80 / +0.00 / 7.1 | 22.89 / -0.52 / 93.3 | 0.17 / 0.05 | no (4 violations) / no (8 violations) | 4.00 / 5.50 / 5.50 | 2.77 / 2.56 |
-| `edge_to_edge` | 0 | None / None / None | no grasp / no grasp (2 actions, budget exhausted) / no grasp (2 actions, budget exhausted) | 2 / 2 / 2 | no (accepts action 1) / no (accepts action 1) | 0.00 / 0.00 | 0.01 / +0.00 / 0.1 | 0.01 / -0.02 / 0.1 | 2.28 / 2.21 | no (3 violations) / no (3 violations) | 6.75 / 2.25 / 2.25 | 3.34 / 3.28 |
-| `edge_to_edge` | 1 | 1.34 / 0.79 / 1.09 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.73 / 1.79 | 17.25 / -62.50 / 114.8 | 1.76 / -0.01 / 2.1 | 0.04 / 0.03 | no (12 violations) / no (8 violations) | 7.75 / 6.25 / 7.00 | 2.98 / 3.49 |
-| `edge_to_edge` | 2 | None / None / None | no grasp / no grasp (2 actions, budget exhausted) / no grasp (2 actions, budget exhausted) | 2 / 2 / 2 | no (accepts action 1) / no (accepts action 1) | 0.00 / 0.00 | 0.01 / +0.00 / 0.1 | 0.01 / -0.02 / 0.1 | 2.06 / 1.99 | no (3 violations) / no (2 violations) | 6.75 / 2.25 / 2.25 | 3.41 / 3.37 |
-| `dense_cluster` | 0 | 0.88 / 0.14 / 1.10 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.83 / 1.79 | 17.74 / +0.00 / 75.8 | 2.68 / -0.01 / 180.0 | 0.38 / 0.36 | no (8 violations) / no (12 violations) | 4.00 / 5.50 / 5.50 | 2.63 / 2.37 |
-| `dense_cluster` | 1 | 0.87 / 0.26 / 0.49 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.64 / 1.15 | 9.59 / +0.00 / 172.9 | 8.57 / -1.52 / 90.3 | 0.29 / 0.56 | no (8 violations) / no (12 violations) | 4.00 / 5.50 / 5.50 | 2.56 / 2.78 |
-| `dense_cluster` | 2 | 0.84 / 0.35 / 0.58 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.59 / 0.77 | 19.94 / +1.50 / 147.3 | 21.66 / +1.48 / 90.4 | 0.35 / 0.24 | no (20 violations) / no (30 violations) | 4.00 / 5.50 / 5.50 | 2.76 / 2.71 |
-| `height_variety` | 0 | 0.94 / 0.44 / 1.50 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.90 / 0.60 | 91.42 / -62.50 / 101.9 | 119.22 / -62.52 / 111.9 | 0.46 / 0.01 | no (12 violations) / no (12 violations) | 4.00 / 5.50 / 5.50 | 2.85 / 2.68 |
-| `height_variety` | 1 | 0.88 / 0.73 / 0.88 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.17 / 1.70 | 59.37 / +0.00 / 180.0 | 54.48 / -0.02 / 122.9 | 0.46 / 0.01 | no (9 violations) / no (13 violations) | 4.00 / 5.50 / 5.50 | 2.85 / 2.77 |
-| `height_variety` | 2 | 0.29 / 0.44 / 0.71 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.18 / 0.62 | 36.18 / +0.00 / 161.4 | 53.78 / -0.02 / 7.2 | 0.46 / 0.01 | no (9 violations) / no (6 violations) | 4.00 / 5.50 / 5.50 | 2.91 / 2.75 |
+| `two_object_sort` | 0 | 1.42 / 0.32 / 1.45 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 1.10 / 0.24 | 0.01 / +0.00 / 0.1 | 0.01 / -0.02 / 0.1 | 0.41 / 0.38 ; 0.51 / 0.38 | yes / yes | 4.00 / 5.50 / 5.50 | 2.83 / 2.62 |
+| `two_object_sort` | 1 | 1.06 / 0.70 / 0.38 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.58 / 1.15 | 0.01 / +0.00 / 0.1 | 0.01 / -0.02 / 0.1 | 0.41 / 0.30 ; 0.43 / 0.42 | yes / yes | 4.00 / 5.50 / 5.50 | 2.91 / 2.43 |
+| `two_object_sort` | 2 | 1.42 / 1.20 / 0.65 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.40 / 1.10 | 0.01 / +0.00 / 0.1 | 0.01 / -0.02 / 0.1 | 0.40 / 0.35 ; 0.46 / 0.43 | yes / yes | 4.00 / 5.50 / 5.50 | 2.88 / 2.68 |
+| `four_object_clutter` | 0 | 1.03 / 0.35 / 0.50 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.86 / 1.20 | 9.31 / -0.50 / 154.2 | 10.39 / -0.02 / 147.9 | 0.43 / 0.43 ; 0.34 / 0.20 | no (8 violations) / no (8 violations) | 4.00 / 5.50 / 7.00 | 2.67 / 3.46 |
+| `four_object_clutter` | 1 | 1.45 / 0.12 / 0.40 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 1.34 / 1.28 | 4.42 / +0.00 / 49.9 | 4.42 / -0.02 / 49.9 | 0.45 / 0.45 ; 0.51 / 0.25 | no (9 violations) / no (8 violations) | 4.00 / 5.50 / 6.25 | 2.83 / 3.12 |
+| `four_object_clutter` | 2 | 1.39 / 0.23 / 1.53 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 1.16 / 0.15 | 20.44 / -62.50 / 169.0 | 48.07 / -63.02 / 174.6 | 0.43 / 0.43 ; 0.53 / 0.25 | no (11 violations) / no (12 violations) | 4.00 / 5.50 / 6.25 | 2.51 / 3.10 |
+| `tall_and_short` | 0 | 1.04 / 0.89 / 1.12 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.26 / 1.71 | 41.05 / +0.00 / 180.0 | 55.53 / +0.98 / 90.3 | 0.41 / 0.28 ; 0.16 / 0.05 | no (8 violations) / no (10 violations) | 4.00 / 5.50 / 5.50 | 2.83 / 2.64 |
+| `tall_and_short` | 1 | 1.02 / 0.64 / 0.71 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.49 / 0.70 | 102.55 / -1.00 / 92.9 | 35.42 / +61.49 / 90.2 | 0.41 / 0.26 ; 0.15 / 0.03 | no (8 violations) / no (12 violations) | 4.00 / 5.50 / 5.50 | 2.81 / 2.59 |
+| `tall_and_short` | 2 | 0.84 / 1.18 / 1.68 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.66 / 1.86 | 21.66 / +0.00 / 180.0 | 29.34 / -0.02 / 180.0 | 0.41 / 0.25 ; 0.55 / 0.05 | no (8 violations) / no (13 violations) | 4.00 / 5.50 / 5.50 | 2.74 / 2.59 |
+| `occluded_pair` | 0 | 0.84 / 0.75 / 0.28 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.99 / 0.60 | 26.17 / +0.00 / 17.8 | 25.58 / -0.52 / 90.0 | 0.41 / 0.19 ; 0.28 / 0.06 | no (8 violations) / no (8 violations) | 4.00 / 5.50 / 5.50 | 2.72 / 2.72 |
+| `occluded_pair` | 1 | 0.49 / 0.25 / 0.92 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.38 / 0.43 | 22.28 / +62.50 / 61.7 | 27.20 / +62.48 / 180.0 | 0.41 / 0.19 ; 0.20 / 0.06 | no (12 violations) / no (12 violations) | 4.00 / 5.50 / 5.50 | 2.71 / 2.53 |
+| `occluded_pair` | 2 | 0.84 / 0.29 / 1.22 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.76 / 0.38 | 22.80 / +0.00 / 7.1 | 22.89 / -0.52 / 93.3 | 0.41 / 0.17 ; 0.36 / 0.05 | no (4 violations) / no (8 violations) | 4.00 / 5.50 / 5.50 | 2.77 / 2.56 |
+| `edge_to_edge` | 0 | None / None / None | no grasp / no grasp (2 actions, budget exhausted) / no grasp (2 actions, budget exhausted) | 2 / 2 / 2 | no (accepts action 1) / no (accepts action 1) | 0.00 / 0.00 | 0.01 / +0.00 / 0.1 | 0.01 / -0.02 / 0.1 | 0.28 / 0.28 ; 0.25 / 0.25 | no (3 violations) / no (3 violations) | 6.75 / 2.25 / 2.25 | 3.34 / 3.28 |
+| `edge_to_edge` | 1 | 1.34 / 0.79 / 1.09 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.73 / 1.79 | 17.25 / -62.50 / 114.8 | 1.76 / -0.01 / 2.1 | 1.51 / 0.04 ; 1.42 / 0.03 | no (12 violations) / no (8 violations) | 7.75 / 6.25 / 7.00 | 2.98 / 3.49 |
+| `edge_to_edge` | 2 | None / None / None | no grasp / no grasp (2 actions, budget exhausted) / no grasp (2 actions, budget exhausted) | 2 / 2 / 2 | no (accepts action 1) / no (accepts action 1) | 0.00 / 0.00 | 0.01 / +0.00 / 0.1 | 0.01 / -0.02 / 0.1 | 0.29 / 0.29 ; 0.26 / 0.26 | no (3 violations) / no (2 violations) | 6.75 / 2.25 / 2.25 | 3.41 / 3.37 |
+| `dense_cluster` | 0 | 0.88 / 0.14 / 1.10 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.83 / 1.79 | 17.74 / +0.00 / 75.8 | 2.68 / -0.01 / 180.0 | 0.41 / 0.38 ; 0.48 / 0.36 | no (8 violations) / no (12 violations) | 4.00 / 5.50 / 5.50 | 2.63 / 2.37 |
+| `dense_cluster` | 1 | 0.87 / 0.26 / 0.49 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.64 / 1.15 | 9.59 / +0.00 / 172.9 | 8.57 / -1.52 / 90.3 | 0.41 / 0.29 ; 0.56 / 0.56 | no (8 violations) / no (12 violations) | 4.00 / 5.50 / 5.50 | 2.56 / 2.78 |
+| `dense_cluster` | 2 | 0.84 / 0.35 / 0.58 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.59 / 0.77 | 19.94 / +1.50 / 147.3 | 21.66 / +1.48 / 90.4 | 0.41 / 0.36 ; 0.24 / 0.24 | no (20 violations) / no (30 violations) | 4.00 / 5.50 / 5.50 | 2.76 / 2.71 |
+| `height_variety` | 0 | 0.94 / 0.44 / 1.50 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.90 / 0.60 | 91.42 / -62.50 / 101.9 | 119.22 / -62.52 / 111.9 | 0.46 / 0.46 ; 0.35 / 0.01 | no (12 violations) / no (12 violations) | 4.00 / 5.50 / 5.50 | 2.85 / 2.68 |
+| `height_variety` | 1 | 0.88 / 0.73 / 0.88 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.17 / 1.70 | 59.37 / +0.00 / 180.0 | 54.48 / -0.02 / 122.9 | 0.46 / 0.46 ; 0.47 / 0.01 | no (9 violations) / no (13 violations) | 4.00 / 5.50 / 5.50 | 2.85 / 2.77 |
+| `height_variety` | 2 | 0.29 / 0.44 / 0.71 | placed / placed / placed | 6 / 6 / 6 | yes / yes | 0.18 / 0.62 | 36.18 / +0.00 / 161.4 | 53.78 / -0.02 / 7.2 | 0.46 / 0.46 ; 0.38 / 0.01 | no (9 violations) / no (6 violations) | 4.00 / 5.50 / 5.50 | 2.91 / 2.75 |
 
 ### Where the tracks agree
 
@@ -328,19 +333,30 @@ pose for that object after the release settle.
   from the goal on MuJoCo and 0.12-1.20 cm on Bullet, against 0.29-1.45 cm
   for PyBullet on the same 19 seeds.
 - **The arm reaches the same places.** After the first move the
-  end-effector position at accepted moves agrees with PyBullet's within
-  0.01-0.56 cm on MuJoCo and 0.04-0.46 cm on Bullet, and the orientation
-  within 2.41 and 0.37 degrees; after the release settle the position agrees
-  within 0.007-0.038 cm on MuJoCo and 0.45 cm on Bullet. At the home pose
-  the position agrees within 0.084 cm (MuJoCo) and 0.057 cm (Bullet) and
-  every object within 0.001 cm in XY, 0.02 cm in Z and 0.01 degrees.
-- **Objects nobody touches stay put.** In every replay the objects neither
-  arm touches agree within 0.01 cm and 0.1 degrees from the initial state
-  to the settled state (for example the red cube in `two_object_sort`, whose
-  three replays are within tolerance on both engines).
+  end-effector position at accepted moves is within 1.51 cm of PyBullet's
+  on Bullet and 1.42 cm on MuJoCo, and the orientation within 0.60 and 2.71
+  degrees; the maximum is the `edge_to_edge` seed-1 descend (action 1),
+  where PyBullet's own move was accepted with a 1.4 cm residual and the two
+  arms ended 1.5 cm apart. After the final action the position agrees
+  within 0.04-0.46 cm (Bullet) and 0.01-0.56 cm (MuJoCo) and the orientation
+  within 0.06-0.37 and 0.00-2.41 degrees, and after the release settle the
+  position within 0.007-0.038 cm on MuJoCo and 0.45 cm on Bullet. All of
+  these are inside the 2 cm / 12 degree characterization tolerances. At the
+  home pose the position agrees within 0.084 cm (MuJoCo) and 0.057 cm
+  (Bullet) and every object within 0.001 cm in XY, 0.02 cm in Z and 0.01
+  degrees.
+- **Objects that neither the arm nor the carried or released target touches
+  stay put.** In every completed replay such objects agree within 0.01 cm
+  and 0.1 degrees from the initial state to the settled state (for example
+  the red cube in `two_object_sort`, whose three replays are within
+  tolerance on both engines); the cubes the target touches are the
+  bystanders that move, in the next section.
 - **Simulation time has the same shape.** PyBullet steps 4.0 s per six-action
-  episode: hover 0.75 s, descend 0.75 s, close 0.5 s, transport 0.75 s,
-  place 0.75 s, open 0.5 s. CoppeliaSim steps the descend, close, place and
+  episode in 18 of the 19 completed fixtures: hover 0.75 s, descend 0.75 s,
+  close 0.5 s, transport 0.75 s,
+  place 0.75 s, open 0.5 s; the exception is `edge_to_edge` seed 1, where
+  PyBullet's descend took 3.75 s and its transport 1.50 s (7.75 s). CoppeliaSim
+  steps the descend, close, place and
   open actions in the same 0.75, 0.5, 0.75 and 0.5 s, but 1.50 s for the
   hover from the home pose (360 steps), so an episode steps 5.5 s when the
   transport takes 1.50 s and 6.25 or 7.0 s when it takes 2.25 or 3.0 s.
@@ -372,8 +388,9 @@ pose for that object after the release settle.
   more than 1.5 cm from PyBullet's pose for it: 1.8-119 cm in XY, up to 1.5 cm
   in Z while both stay on the table, and 2-180 degrees in orientation. The
   largest cases are the tall yellow cube in `tall_and_short` and
-  `height_variety`: PyBullet's reference ends with it off the table (58-60 cm
-  below the surface) in `tall_and_short` 0-2, `height_variety` 1-2 and
+  `height_variety`: PyBullet's reference ends with it off the table (its
+  centre 60-61 cm below the surface) in `tall_and_short` 0-2, `height_variety`
+  1-2 and
   `occluded_pair` 1, and the CoppeliaSim replay usually knocks it off too,
   but it comes to rest 22-103 cm away. In `tall_and_short` 1 (MuJoCo) and
   `occluded_pair` 1 (both engines) PyBullet knocks it off while CoppeliaSim
@@ -388,8 +405,9 @@ pose for that object after the release settle.
   `read_state()` is 135.07 degrees (MuJoCo) and 135.04 degrees (Bullet) from
   PyBullet's. The parity harness prints this on the initial-state line and
   does not gate it; at every pose reached through the IK the reported
-  orientation is in PyBullet's EE-link convention (the 2.41 and 0.37 degree
-  maxima above).
+  orientation is in PyBullet's EE-link convention (within 2.71 and 0.60
+  degrees of PyBullet's at accepted moves after the first, 2.41 and 0.37
+  degrees after the final action).
 - **Timing.** A six-action episode takes 16.6 s of wall time on MuJoCo and
   16.7 s on Bullet as a replay (19 completed replays each; 14.2-20.9 and
   15.0-17.9 s), against 0.41 s on PyBullet. Section "Known differences" has
@@ -416,7 +434,10 @@ the fixtures and the replays:
   seeds whose reference script ends early (record: six actions, placed;
   replay: two actions, budget exhausted).
 - The per-action simulation times equal the replays' (section "Known
-  differences"), so the arm's behaviour, not its perception, is what the
+  differences") in 19 of 19 completed seeds on Bullet and 18 of 19 on
+  MuJoCo; the exception is `four_object_clutter` seed 2 on MuJoCo, whose
+  transport took 1.50 s in the record and 2.25 s in the replay (one more
+  settle block). So the arm's behaviour, not its perception, is what the
   replay measures.
 
 ## Seven-scenario three-way results (measured 2027-01-02 on `360d394`)
@@ -504,8 +525,11 @@ Observed in the spike or fixed by the design; the parity run quantifies them.
   degrees inside its interval) and moves the arm least from its current
   joints, taking the widest limit margin while an object is held
   (`IKCandidate.rank`). Measured: no replay rejects an action PyBullet
-  accepts, and the end-effector at accepted moves is within 0.56 cm (MuJoCo)
-  and 0.46 cm (Bullet) of PyBullet's.
+  accepts, and the end-effector at accepted moves is within 1.51 cm (Bullet)
+  and 1.42 cm (MuJoCo) of PyBullet's and within 0.60 and 2.71 degrees -- the
+  maximum is the `edge_to_edge` seed-1 descend, where PyBullet itself
+  stopped 1.4 cm short of its target -- and within 0.46 / 0.56 cm and
+  0.37 / 2.41 degrees after the final action.
 - **Robot placement (PR #10).** The native model's root is the centre of its
   base pedestal, not the URDF base frame, so the model is placed at URDF
   base (0, -0.40, 0.625) + (-0.0413, 0, 0.070) (`ROBOT_ROOT_M`), which puts
@@ -544,8 +568,9 @@ Observed in the spike or fixed by the design; the parity run quantifies them.
   lift target passes the same 2 cm / 10 degree gate and fingertip guard, a
   failed lift fails the move with the same detail string, and no threshold
   changes. Its cost is simulation time. The scripted baseline's transport
-  (action 3) rises and moves 13 cm or more sideways on every seed, so it is
-  always split: PyBullet takes 0.75 s, CoppeliaSim 1.50 s in 33 of the 38
+  (action 3) rises and moves 27-48 cm sideways on every seed, so it is
+  always split: PyBullet takes 0.75 s (1.50 s in `edge_to_edge` seed 1,
+  whose descend also took it 3.75 s), CoppeliaSim 1.50 s in 33 of the 38
   six-action replays (lift 0.75 s + transport 0.75 s), 2.25 s in 3 and
   3.0 s in 2 (a stage needing a second or third settle block). The same-policy
   records show the same split (MuJoCo 1.50 s in 16, 2.25 s in 1, 3.0 s in 4
@@ -674,7 +699,7 @@ scripts/coppelia_launch.sh restart  # see COPPELIASIM_SETUP.md for the foregroun
 | 2027-01-02 | Phase-0 spike: GO. Legacy coded mode 2 replaces the unavailable OpenGL3 coded mode; the gripper is built in code; pad geometry is raised in the backend. | Scorecard above. |
 | 2027-01-02 | Camera: perspective sensor (options 2) with the larger-axis angle, two co-located sensors per view, wrist sensor parented to the hand. | Scorecard row 6b; 0.001 mm table-plane and 0.07 cm cube-centre errors. |
 | 2027-01-02 | First three-way run recorded on master `3c1ebf3` (before the IK hardening): 19/21 on PyBullet against 10/21 on CoppeliaSim/MuJoCo and 7/21 on CoppeliaSim/Bullet; 0/42 replays within tolerance; every CoppeliaSim failure a rejected move before the grasp. Follow-up: harden the CoppeliaSim arm (PR #10). | Sections "Parity results" and "Seven-scenario three-way results" of that run; raw files replaced by the final run. |
-| 2027-01-02 | Final three-way run on master `360d394`; the default is not reconsidered. Under the unchanged oracle the scripted catalog scores 19/21 on PyBullet against 21/21 on CoppeliaSim/MuJoCo and 21/21 on CoppeliaSim/Bullet, the two extra episodes being `edge_to_edge` seeds 0 and 2, where PyBullet's own descend move is rejected at 2.0-2.2 cm; no episode that reached the grasp failed on any track. Parity: 6/42 replays within tolerance, no replay rejects an action PyBullet accepts, the end-effector at accepted moves within 0.56 cm of PyBullet's, and the remaining divergence in touched bystander objects. The default stays PyBullet on throughput: a six-action episode costs 20.0-20.4 s of wall time on CoppeliaSim (16.6-16.7 s as a replay) against 0.38 s on PyBullet, about 50x, and a rising transport costs 1.50-3.0 s of simulation against 0.75 s. The catalog result is a divergence between two stacks, not evidence that CoppeliaSim is the better simulator, and the model runs that would test that question have not been made. | Sections "Parity results", "Seven-scenario three-way results" and "Known differences"; raw files under `parity/2027-01-02/`. |
+| 2027-01-02 | Final three-way run on master `360d394`; the default is not reconsidered. Under the unchanged oracle the scripted catalog scores 19/21 on PyBullet against 21/21 on CoppeliaSim/MuJoCo and 21/21 on CoppeliaSim/Bullet, the two extra episodes being `edge_to_edge` seeds 0 and 2, where PyBullet's own descend move is rejected at 2.0-2.2 cm; no episode that reached the grasp failed on any track. Parity: 6/42 replays within tolerance, no replay rejects an action PyBullet accepts, the end-effector at accepted moves within 1.51 cm (Bullet) / 1.42 cm (MuJoCo) and 0.60 / 2.71 degrees of PyBullet's (0.46 / 0.56 cm and 0.37 / 2.41 degrees after the final action), and the remaining divergence in touched bystander objects. The default stays PyBullet on throughput: a six-action episode costs 20.0-20.4 s of wall time on CoppeliaSim (16.6-16.7 s as a replay) against 0.38 s on PyBullet, about 50x, and a rising transport costs 1.50-3.0 s of simulation against 0.75 s. The catalog result is a divergence between two stacks, not evidence that CoppeliaSim is the better simulator, and the model runs that would test that question have not been made. | Sections "Parity results", "Seven-scenario three-way results" and "Known differences"; raw files under `parity/2027-01-02/`. |
 | open | Whether CoppeliaSim ever becomes the default. No switch before the seven-scenario three-way run shows fewer IK and grasp failures at acceptable throughput with unchanged thresholds, and model runs on both backends exist. | The scripted catalog now shows 21/21 against PyBullet's 19/21 at unchanged thresholds, but a six-action episode costs about 50x the wall time and no model run on CoppeliaSim exists, so the condition is not met. |
 
 Rollback is always "omit the flag": without `--sim-backend coppeliasim` (or
