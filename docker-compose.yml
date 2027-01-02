@@ -1,0 +1,20 @@
+services:
+  roboarm-coppelia:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        COPPELIASIM_BASE_IMAGE: ${COPPELIASIM_BASE_IMAGE:-murilomarinho/coppeliasim:latest}
+    image: robo-arm-coppelia:local
+    ports:
+      - "23000:23000"
+    environment:
+      ROBOARM_SIM_BACKEND: coppeliasim
+      ROBOARM_COPPELIA_ENGINE: ${ROBOARM_COPPELIA_ENGINE:-mujoco}
+      ROBOARM_COPPELIA_LAB: ${ROBOARM_COPPELIA_LAB:-dual_arm_handoff_lab}
+      ROBOARM_COPPELIA_HOST: 127.0.0.1
+      ROBOARM_COPPELIA_PORT: 23000
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    volumes:
+      - ./outputs:/app/outputs
+    restart: unless-stopped
