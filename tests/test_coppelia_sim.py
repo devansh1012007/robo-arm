@@ -2239,3 +2239,55 @@ class SmokeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VersionAndLifecycleHardeningTests(unittest.TestCase):
+    def test_simulator_version_survives_reset_and_close(self):
+        sim, _client = _build()
+        self.assertEqual(sim.simulator_version, "4.10.0 rev0")
+        sim.reset()
+        self.assertEqual(sim.simulator_version, "4.10.0 rev0")
+        sim.close()
+        self.assertEqual(sim.simulator_version, "4.10.0 rev0")
+
+    def test_session_close_terms_context_and_clears_state_when_socket_close_fails(self):
+        closed_events = []
+
+        class BrokenSocket:
+            def close(self):
+                closed_events.append("socket")
+                raise RuntimeError("socket close failed")
+
+        class GoodContext:
+            def term(self):
+                closed_events.append("context")
+
+        session = cs._CoppeliaSession(client=SimpleNamespace(socket=BrokenSocket(), context=GoodContext()))
+        session._owns_client = True
+        session.sim = object()
+        session.simIK = object()
+        with self.assertRaisesRegex(RuntimeError, "socket.close"):
+            session.close()
+        self.assertEqual(closed_events, ["socket", "context"])
+        self.assertFalse(session._owns_client)
+        self.assertIsNone(session.sim)
+        self.assertIsNone(session.simIK)
+
+    def test_release_grasp_clears_held_when_remove_objects_fails(self):
+        sim, client = _build()
+        try:
+            sim.held = sim.objects[0]
+            sim._grasp_constraint = sim._attach(sim.objects[0])
+            client.fail_on["sim.removeObjects"] = RuntimeError("remove failed")
+            with self.assertRaisesRegex(RuntimeError, "remove failed"):
+                sim._release_grasp()
+            self.assertIsNone(sim.held)
+            self.assertIsNone(sim._attached_body_id)
+            self.assertIsNotNone(sim._grasp_constraint)
+        finally:
+            sim.close()
+
+    def test_coppelia_smoke_uses_settings_host_default(self):
+        from roboarm.settings import COPPELIA_HOST_DEFAULT, COPPELIA_PORT_DEFAULT
+        self.assertEqual(coppelia_smoke.HOST_DEFAULT, COPPELIA_HOST_DEFAULT)
+        self.assertEqual(coppelia_smoke.PORT_DEFAULT, COPPELIA_PORT_DEFAULT)

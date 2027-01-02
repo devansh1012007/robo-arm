@@ -261,6 +261,7 @@ class _Recorder:
     initial: SimState
     actions: list[ActionRecord]
     captures: list[CaptureHashes]
+    version: str | None = None
 
 
 def array_sha256(array: Any) -> str:
@@ -292,7 +293,11 @@ class RecordingSim:
     def __init__(self, sim: Any):
         if not callable(getattr(sim, "read_state", None)):
             raise TypeError("simulator must expose read_state() (the shared TableSim surface)")
-        object.__setattr__(self, "_recorder", _Recorder(sim, sim.read_state(), [], []))
+        object.__setattr__(
+            self,
+            "_recorder",
+            _Recorder(sim, sim.read_state(), [], [], getattr(sim, "simulator_version", None)),
+        )
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._recorder.sim, name)
@@ -318,7 +323,7 @@ class RecordingSim:
     @property
     def version(self) -> str | None:
         """The application version the wrapped simulator declares, if any."""
-        return getattr(self._recorder.sim, "simulator_version", None)
+        return getattr(self._recorder.sim, "simulator_version", None) or self._recorder.version
 
     def execute(self, action: Action) -> ActionResult:
         sim = self._recorder.sim

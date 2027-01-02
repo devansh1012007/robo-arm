@@ -451,15 +451,21 @@ class _CoppeliaSession:
     def close(self) -> None:
         """Release the namespaces; a client the backend created is shut down, an injected one is left alone."""
         self._open = False
+        errors: list[str] = []
         if self._owns_client and self.client is not None:
             try:
                 self.client.socket.close()
+            except Exception as exc:
+                errors.append(f"socket.close: {type(exc).__name__}: {exc}")
+            try:
                 self.client.context.term()
             except Exception as exc:
-                raise RuntimeError(f"closing the ZMQ remote API client for {self.host}:{self.port} failed: "
-                                   f"{type(exc).__name__}: {exc}") from exc
+                errors.append(f"context.term: {type(exc).__name__}: {exc}")
             self._owns_client = False
         self.sim = self.simIK = None
+        if errors:
+            raise RuntimeError(f"closing the ZMQ remote API client for {self.host}:{self.port} failed: "
+                               + "; ".join(errors))
 
     # -- simulation lifecycle ---------------------------------------------------------
     @_remote
@@ -1552,6 +1558,8 @@ class CoppeliaTableSim:
         if self._grasp_constraint is not None:
             if self._attached_body_id is not None:
                 self._session.set_object_parent(self._attached_body_id, self._session.sim.handle_world, True)
+                self._attached_body_id = None
+                self.held = None
             self._session.remove_objects([self._grasp_constraint])
             self._untrack(self._grasp_constraint)
             self._grasp_constraint = None
@@ -1630,7 +1638,6 @@ class CoppeliaTableSim:
         self.arm_joints, self.gripper_joints, self.pads = [], [], []
         self._joint_limits, self._ik_solution = [], None
         self.camera = self.wrist_camera = None
-        self.simulator_version = None
         if close_session and not errors:
             session.close()
         if errors:
