@@ -40,7 +40,7 @@ WORKDIR /app
 # Install headless Xvfb, Qt/XCB/OpenGL runtime libraries, curl/xz-utils, and Python 3.12
 # (requirements-common.txt pins numpy==2.6.0, which requires Python >= 3.12 to match CI).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl xz-utils software-properties-common \
+      ca-certificates curl xz-utils gnupg software-properties-common \
       xvfb libgl1 libglu1-mesa \
       libx11-6 libxcb1 libxau6 \
       libxkbcommon-x11-0 libxcb-cursor0 libxcb-xinerama0 \
