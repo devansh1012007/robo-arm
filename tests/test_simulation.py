@@ -219,10 +219,15 @@ class SimulationTests(unittest.TestCase):
             for pose in ((30, 30, 20), (30, 30, 6)):
                 result = sim.execute(Action("move", *pose))
                 self.assertTrue(result.accepted, result.detail)
+            # Raw-contact precondition (#118): the trap is actually staged --
+            # red touches only via the hand link (8), blue not yet at all.
+            self.assertEqual(self._contact_links_by_object(sim), {"red-cube": {8}})
             result = sim.execute(Action("gripper", state="closed"))
             self.assertTrue(result.accepted, result.detail)
             self.assertEqual(sim.held.object_id, "blue-cube")
             self.assertIsNotNone(sim._grasp_constraint)
+            self.assertEqual(self._contact_links_by_object(sim),
+                             {"red-cube": {8}, "blue-cube": {9, 10}})
         finally:
             sim.close()
 
@@ -349,12 +354,20 @@ class SimulationTests(unittest.TestCase):
 
     def test_unreachable_moves_reject_loudly_and_sim_recovers(self):
         pattern = re.compile(r"^move failed: end-effector position error (\d+\.\d) cm exceeds 2\.0 cm$")
+        # Stall-break pins (#131): both poses reject well below the
+        # 4 rounds x 3 blocks x 180 = 2160-step cap; an always-maximum
+        # (2160-step) mutant must not survive.
+        expected_blocks = {(49, 48, 9): [180] * 7, (52, 52, 12): [180] * 5}
         for pose in ((49, 48, 9), (52, 52, 12)):
             with self.subTest(pose=pose):
                 sim = TableSim()
                 try:
+                    counts = self._count_steps(sim)
                     result = sim.execute(Action("move", *pose))
                     self.assertFalse(result.accepted)
+                    self.assertEqual(counts, expected_blocks[pose])
+                    self.assertLess(sum(counts), TableSim.move_max_rounds
+                                    * TableSim.move_settle_blocks * 180)
                     match = pattern.match(result.detail)
                     self.assertIsNotNone(match, result.detail)
                     self.assertGreater(float(match.group(1)), 2.0)
@@ -436,6 +449,61 @@ class SimulationTests(unittest.TestCase):
         finally:
             sim.close()
 
+    def test_fingertip_guard_fails_closed_when_probe_raises(self):
+        # #131: a guard-probe exception rejects fail-closed — no swallow-and-
+        # proceed, no stepping, and joint positions+velocities restored exact.
+        joints_before = [self.sim.p.getJointState(self.sim.robot, j, physicsClientId=self.sim.client)[:2]
+                         for j in self.sim.arm_joints]
+        counts = self._count_steps(self.sim)
+        steps_before = self.sim.step_count
+        with patch.object(self.sim.p, "getAABB", side_effect=RuntimeError("probe-boom")):
+            result = self.sim.execute(Action("move", 35, 16, 15))
+        self.assertFalse(result.accepted)
+        self.assertEqual(result.detail,
+                         "move rejected: fingertip clearance check failed (RuntimeError: probe-boom)")
+        self.assertEqual(counts, [])
+        self.assertEqual(self.sim.step_count, steps_before)
+        self.assertEqual(
+            [self.sim.p.getJointState(self.sim.robot, j, physicsClientId=self.sim.client)[:2]
+             for j in self.sim.arm_joints],
+            joints_before)
+
+    def test_fingertip_guard_restore_continues_after_joint_failure(self):
+        # #132: a restore resetJointState raising for one joint must not
+        # strand the later joints at the IK candidate; the remaining joints
+        # are still restored exact and the move still fails closed.
+        staged = self.sim.execute(Action("move", 35, 16, 15))
+        self.assertTrue(staged.accepted, staged.detail)
+        joints_before = [self.sim.p.getJointState(self.sim.robot, j, physicsClientId=self.sim.client)[:2]
+                         for j in self.sim.arm_joints]
+        failing_joint = self.sim.arm_joints[2]
+        original_reset = self.sim.p.resetJointState
+
+        def flaky_reset(robot, joint, *args, **kwargs):
+            # Restore calls carry targetVelocity; candidate-setting calls do not.
+            if joint == failing_joint and "targetVelocity" in kwargs:
+                raise RuntimeError("restore-boom")
+            return original_reset(robot, joint, *args, **kwargs)
+
+        counts = self._count_steps(self.sim)
+        with patch.object(self.sim.p, "resetJointState", side_effect=flaky_reset):
+            result = self.sim.execute(Action("move", 30, 30, 15))
+        self.assertFalse(result.accepted)
+        self.assertEqual(result.detail,
+                         "move rejected: fingertip clearance check failed (RuntimeError: restore-boom)")
+        self.assertEqual(counts, [])
+        joints_after = [self.sim.p.getJointState(self.sim.robot, j, physicsClientId=self.sim.client)[:2]
+                        for j in self.sim.arm_joints]
+        for index, joint in enumerate(self.sim.arm_joints):
+            if joint == failing_joint:
+                # The joint whose restore raised stays at the IK candidate.
+                self.assertNotEqual(joints_after[index][0], joints_before[index][0])
+            else:
+                self.assertEqual(joints_after[index], joints_before[index])
+        # The next move reseeds IK from current joints and recovers.
+        recovered = self.sim.execute(Action("move", 35, 16, 15))
+        self.assertTrue(recovered.accepted, recovered.detail)
+
     def test_fingertip_guard_preserves_held_grasp(self):
         for pose in ((35, 16, 15), (35, 16, 5)):
             result = self.sim.execute(Action("move", *pose))
@@ -478,14 +546,22 @@ class SimulationTests(unittest.TestCase):
         staged = self.sim.execute(Action("move", 30, 30, 25))
         self.assertTrue(staged.accepted, staged.detail)
         original_ik = self.sim.p.calculateInverseKinematics
+        ik_calls = []
 
         def rolled_ik(robot, link, target_pose, commanded, **kwargs):
+            ik_calls.append(1)
             roll = self.sim.p.getQuaternionFromEuler((0, 0, math.radians(30)))
             rolled = self.sim.p.multiplyTransforms((0, 0, 0), commanded, (0, 0, 0), roll)[1]
             return original_ik(robot, link, target_pose, rolled, **kwargs)
 
+        counts = self._count_steps(self.sim)
         with patch.object(self.sim.p, "calculateInverseKinematics", side_effect=rolled_ik):
             result = self.sim.execute(Action("move", 30, 30, 15))
+        # 4-round exhaustion pin (#131): the terminal orientation reject
+        # comes only after move_max_rounds (4) IK rounds, one 180-step
+        # block each; an early-reject-on-round-1 mutant must not survive.
+        self.assertEqual(len(ik_calls), 4)
+        self.assertEqual(counts, [180] * 4)
         self.assertFalse(result.accepted)
         self.assertTrue(result.detail.startswith("move failed:"), result.detail)
         match = re.search(r"orientation error (\d+\.\d) deg", result.detail)
@@ -546,6 +622,12 @@ class SimulationTests(unittest.TestCase):
         self.assertTrue(outcome.on_table)
         self.assertTrue(outcome.stationary)
         self.assertEqual(outcome.level, "catalog")
+        self.assertEqual(outcome.tolerance_cm, 5.0)
+        # #143: an explicit catalog override is recorded as applied, not
+        # implied by the level label.
+        narrowed = evaluate_placement(self.sim, obj.object_id, (30, 30), tolerance_cm=3.0, settle_steps=0)
+        self.assertEqual((narrowed.level, narrowed.tolerance_cm), ("catalog", 3.0))
+        self.assertFalse(narrowed.success)
         self.assertAlmostEqual(outcome.distance_cm, 4.0, delta=0.1)
         self._reset_cube(self.sim, obj, 32, 30, 2.5)
         self.assertTrue(evaluate_placement(self.sim, obj.object_id, (30, 30)).success)
@@ -653,6 +735,53 @@ class OrientationCheckTests(unittest.TestCase):
         sixty_about_z = (0.0, 0.0, math.sin(math.radians(30)), math.cos(math.radians(30)))
         self.assertAlmostEqual(_orientation_error_deg(identity, sixty_about_z), 60.0, places=9)
         self.assertAlmostEqual(_orientation_error_deg(identity, (0.0, 0.0, 1.0, 0.0)), 180.0, places=9)
+
+    def test_orientation_error_deg_nonunit_sign_and_degenerate_cases(self):
+        # #132: inputs are normalized, so pure scaling must not change the
+        # angle (0.5x previously read 128.7 deg for 60 deg; 2x read a silent
+        # 0.0 deg). Sign flips stay equivalent at any scale.
+        identity = (0.0, 0.0, 0.0, 1.0)
+        sixty_about_z = (0.0, 0.0, math.sin(math.radians(30)), math.cos(math.radians(30)))
+        scaled_half = tuple(0.5 * v for v in sixty_about_z)
+        scaled_two = tuple(2.0 * v for v in sixty_about_z)
+        self.assertAlmostEqual(_orientation_error_deg(identity, scaled_half), 60.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(scaled_half, identity), 60.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(scaled_two, identity), 60.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(tuple(0.5 * v for v in identity), identity), 0.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(tuple(-v for v in scaled_half), identity), 60.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(tuple(-v for v in scaled_half), sixty_about_z), 0.0, places=9)
+        # Issue #190: extreme scales normalize without overflow/underflow
+        # (sum-of-squares norms read 180.0 at 1e200/1e-200), on either
+        # side and with different scales per side.
+        for scale in (1e200, 1e-200, 1e308, 1e-308):
+            with self.subTest(scale=scale):
+                extreme = tuple(scale * v for v in sixty_about_z)
+                self.assertAlmostEqual(
+                    _orientation_error_deg(identity, extreme), 60.0, places=9)
+                self.assertAlmostEqual(
+                    _orientation_error_deg(extreme, identity), 60.0, places=9)
+        self.assertAlmostEqual(
+            _orientation_error_deg(
+                tuple(1e-200 * v for v in identity),
+                tuple(1e200 * v for v in sixty_about_z)),
+            60.0, places=9)
+        # Non-finite components have no direction: fail closed at 180.0,
+        # on either side.
+        for bad in (math.nan, math.inf, -math.inf):
+            with self.subTest(bad=bad):
+                self.assertAlmostEqual(
+                    _orientation_error_deg((bad, 0.0, 0.0, 1.0), identity),
+                    180.0, places=9)
+                self.assertAlmostEqual(
+                    _orientation_error_deg(identity, (0.0, 0.0, 0.0, bad)),
+                    180.0, places=9)
+        # Degenerate input has no direction: fail closed at the maximum,
+        # on either side (zero quaternion, wrong length both ways).
+        zero = (0.0, 0.0, 0.0, 0.0)
+        self.assertAlmostEqual(_orientation_error_deg(zero, identity), 180.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(identity, zero), 180.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg((0.0, 0.0, 1.0), identity), 180.0, places=9)
+        self.assertAlmostEqual(_orientation_error_deg(identity, (0.0, 0.0, 0.0, 1.0, 0.0)), 180.0, places=9)
 
     def test_move_accepted_truth_table_and_boundaries(self):
         tolerances = (0.02, 10.0)

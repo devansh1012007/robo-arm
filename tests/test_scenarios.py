@@ -4,9 +4,10 @@ import unittest
 from unittest.mock import patch
 
 from roboarm import scenarios
+from roboarm.constants import CUBE_SIDE_CM
 from roboarm.scenarios import Scenario, make_scenario, scenario_names
 
-_CUBE_SIDE_CM = 5.0
+_CUBE_SIDE_CM = CUBE_SIDE_CM
 _GOAL_XY_CM = (54.0, 8.0)
 _EPS = 1e-9
 
@@ -89,6 +90,47 @@ class ScenarioJitterTests(unittest.TestCase):
                     ("green-cube", "green", 49, 48, 9),
                 ),
                 "yellow-cube",
+                (54.0, 8.0),
+            ),
+        )
+
+    def test_cube_side_single_source_value_is_pinned(self):
+        # #130: sims and spawn-validity share constants.CUBE_SIDE_CM; pinning
+        # the value here means changing the footprint is a deliberate edit
+        # that fails loudly instead of silently following the constant.
+        self.assertEqual(CUBE_SIDE_CM, 5.0)
+
+    def test_variation_positive_golden_scene_is_frozen(self):
+        # #130: a currently-valid var>0 scene (first attempt accepted, clamp
+        # inactive -- bit-identical to the pre-#120 single-pass algorithm,
+        # verified by reconstructing that algorithm) stays frozen, so an
+        # RNG-stream refactor churning valid scenes fails here.
+        self.assertEqual(
+            make_scenario("two_object_sort", seed=0, variation_cm=2),
+            Scenario(
+                "two_object_sort",
+                (("blue-cube", "blue", 29.126, 19.583, 5), ("red-cube", "red", 47.825, 43.081, 7)),
+                "blue-cube",
+                (54.0, 8.0),
+            ),
+        )
+
+    def test_shrink_ladder_descent_is_frozen(self):
+        # #130: dense_cluster seed 2223 var 6 exhausts all 32 attempts at
+        # scale 6 and is accepted at attempt 2 of scale 3 (replicated
+        # externally). Freezing the descended scene pins the ladder: its
+        # RNG draws differ if the scale-6 attempts are skipped or reordered.
+        self.assertEqual(
+            make_scenario("dense_cluster", seed=2223, variation_cm=6),
+            Scenario(
+                "dense_cluster",
+                (
+                    ("red-cube", "red", 27.401, 22.976, 5),
+                    ("green-cube", "green", 33.305, 25.997, 8),
+                    ("blue-cube", "blue", 26.657, 30.046, 3),
+                    ("yellow-cube", "yellow", 35.811, 35.074, 10),
+                ),
+                "red-cube",
                 (54.0, 8.0),
             ),
         )

@@ -50,24 +50,30 @@ def _model_request_policy_snapshot() -> dict[str, Any]:
     (shell or ``.env``-loaded) / ``"default"`` literals from
     ``settings.model_request_policy_sources()``; computed inside the
     same ``try`` so any failure yields the exact error shape below.
+    A non-mapping helper return (#149) is normalized to ``{}`` (all
+    sources ``"default"``) rather than raising on ``.get`` -- the
+    never-raises contract holds for shape failures too, not just
+    raising helpers.
     """
     try:
         policy = settings.model_request_policy()
         sources = settings.model_request_policy_sources()
+        if not isinstance(sources, Mapping):
+            sources = {}
+        return {
+            "available": True,
+            "timeout_seconds": policy.timeout_seconds,
+            "timeout_seconds_source": sources.get("timeout_seconds", "default"),
+            "max_attempts": policy.max_attempts,
+            "max_attempts_source": sources.get("max_attempts", "default"),
+            "backoff_base_seconds": policy.backoff_base_seconds,
+            "backoff_base_seconds_source": sources.get("backoff_base_seconds", "default"),
+            "backoff_max_seconds": policy.backoff_max_seconds,
+            "backoff_max_seconds_source": sources.get("backoff_max_seconds", "default"),
+            "worst_case_seconds": policy.worst_case_seconds,
+        }
     except Exception as exc:  # message may embed the offending env value; record type only
         return {"available": False, "error_type": type(exc).__name__}
-    return {
-        "available": True,
-        "timeout_seconds": policy.timeout_seconds,
-        "timeout_seconds_source": sources.get("timeout_seconds", "default"),
-        "max_attempts": policy.max_attempts,
-        "max_attempts_source": sources.get("max_attempts", "default"),
-        "backoff_base_seconds": policy.backoff_base_seconds,
-        "backoff_base_seconds_source": sources.get("backoff_base_seconds", "default"),
-        "backoff_max_seconds": policy.backoff_max_seconds,
-        "backoff_max_seconds_source": sources.get("backoff_max_seconds", "default"),
-        "worst_case_seconds": policy.worst_case_seconds,
-    }
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -108,7 +114,9 @@ def default_run_dir(task: str, *, base: str | Path = Path("artifacts/runs"),
 def _safe_int(value: Any) -> int:
     try:
         return int(value or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: int(±inf) -- an infinite attempts count must
+        # degrade to 0, not raise out of log_model_call (#193).
         return 0
 
 
@@ -138,10 +146,24 @@ def _static_simulator_metadata(backend: Any) -> dict[str, Any]:
 
 
 def _numeric(value: Any) -> float | int | None:
-    """Numeric value or ``None`` (redacted/missing/non-numeric sub-fields)."""
+    """Finite numeric value or ``None`` for skipped sub-fields.
+
+    ``None`` covers redacted/missing/non-numeric values and, since
+    #193, non-finite floats (``nan``/``±inf``, incl. numpy scalars):
+    skipping them like redacted sub-fields keeps one poisoned usage
+    value from turning every later cost accumulator into ``NaN`` /
+    ``Infinity``. The finiteness check is float-shaped only --
+    ``math.isfinite`` raises ``OverflowError`` on huge ints, which are
+    finite by definition and pass through untouched.
+    """
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
-    return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    try:
+        return value if math.isfinite(value) else None
+    except (OverflowError, TypeError):
+        return value
 
 
 def _diagnostic_timing_fields(timings: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -154,7 +176,9 @@ def _diagnostic_timing_fields(timings: Mapping[str, Any] | None) -> dict[str, An
     (measured-none, distinct from a measured 0.0 capture). A numeric
     ``diagnostic_s`` supplied by the caller is kept (the harness
     supplies ``round(sum(list), 6)``); otherwise it is filled from the
-    normalized list sum.
+    normalized list sum. A present-but-non-list value also returns
+    ``{}`` here; ``finish()`` drops that raw key (#150) so it is
+    omitted from the summary instead of passing through verbatim.
     """
     raw = (timings or {}).get("diagnostic_captures_s")
     if not isinstance(raw, (list, tuple)):
@@ -302,6 +326,7 @@ class RunLogger:
         self.rejected_decisions = 0
         self._model_latency_total_s = 0.0
         self._post_action_image_count = 0
+        self._post_action_image_failures: list[dict[str, Any]] = []
         # Cost rollup accumulators (filled from recorded traces in
         # log_model_call; see _record_cost).
         self._cost_attempts_total = 0
@@ -444,7 +469,15 @@ class RunLogger:
         self.request_retries += max(0, retries)
         latency = trace.get("latency_seconds")
         if isinstance(latency, (int, float)):
-            self._model_latency_total_s += float(latency)
+            # Skip non-finite latencies instead of poisoning the total
+            # for every later call (#193 family; huge ints that overflow
+            # float() degrade to a skip rather than raising).
+            try:
+                latency_s = float(latency)
+            except (OverflowError, ValueError):
+                latency_s = None
+            if latency_s is not None and math.isfinite(latency_s):
+                self._model_latency_total_s += latency_s
 
         self._call_count += 1
         turn_label = f"turn-{int(turn):03d}" if isinstance(turn, int) else "turn-000"
@@ -653,6 +686,45 @@ class RunLogger:
             refs = {**refs, "event_error": f"{type(exc).__name__}: {exc}"}
         return refs
 
+    def record_post_action_image_failure(self, turn: int, batch_index: int,
+                                         error: Any) -> dict[str, Any]:
+        """Persist a harness-side post-action capture/record failure (#166).
+
+        The harness guard around ``sim.capture()``/``record_action_image``
+        catches exceptions so a failure never crashes the episode; this
+        is the artifact-side counterpart, appending a
+        ``post_action_image_failed`` event (sanitized via ``_append``)
+        carrying the reason and counting it for
+        ``counts.post_action_image_failures`` in the summary -- archived
+        runs can then distinguish capture-failed from feature-inactive.
+        Contract: ``record_post_action_image_failure(turn, batch_index,
+        error) -> dict`` where ``error`` is the caught exception (or a
+        plain message). Never raises: an event-append failure is noted
+        as ``event_error`` on the returned refs; returns ``{}`` when
+        disabled/finished/closed (nothing is counted then).
+        """
+        if not self.is_enabled or self._finished or self._events.closed:
+            return {}
+        if isinstance(error, BaseException):
+            error_type: Any = type(error).__name__
+            message = str(error)
+        else:
+            error_type = None
+            message = str(error)
+        refs: dict[str, Any] = {
+            "turn": turn,
+            "batch_index": batch_index,
+            "stage": "post_action",
+            "error_type": error_type,
+            "error": message,
+        }
+        self._post_action_image_failures.append(refs)
+        try:
+            self._append("post_action_image_failed", turn, refs)
+        except Exception as exc:
+            refs["event_error"] = f"{type(exc).__name__}: {exc}"
+        return refs
+
     def record_simulator(self, simulator: Any) -> dict[str, Any]:
         """Complete the manifest's simulator keys from the constructed backend.
 
@@ -721,6 +793,13 @@ class RunLogger:
             error_type = error_message = None
 
         verification_data = sanitize(verification) if verification is not None else None
+        # #150: a present-but-non-list diagnostic_captures_s is dropped
+        # (omitted, never fabricated/passed through verbatim); a list is
+        # normalized by _diagnostic_timing_fields below, absent stays absent.
+        raw_timings = dict(timings or {})
+        if "diagnostic_captures_s" in raw_timings and not isinstance(
+                raw_timings["diagnostic_captures_s"], (list, tuple)):
+            raw_timings.pop("diagnostic_captures_s")
         summary: dict[str, Any] = {
             "task": self.manifest.get("task"),
             "task_prompt": self.manifest.get("task_prompt", self.manifest.get("task")),
@@ -760,11 +839,12 @@ class RunLogger:
                 "accepted_actions": self.accepted_actions,
                 "rejected_decisions": self.rejected_decisions,
                 "post_action_images": self._post_action_image_count,
+                "post_action_image_failures": len(self._post_action_image_failures),
                 "synthesized_model_events": self._synthesized_model_events,
             },
             "cost": self._cost_summary(),
             "timings": {
-                **dict(timings or {}),
+                **raw_timings,
                 **_diagnostic_timing_fields(timings),
                 "wall_seconds": wall_seconds,
                 "total_model_latency_s": round(self._model_latency_total_s, 6),
@@ -886,6 +966,11 @@ class RunLogger:
             lines.append(
                 f"- Synthesized model events (no intent trace; system_prompt null by design): "
                 f"{counts.get('synthesized_model_events')}")
+        if counts.get("post_action_image_failures"):
+            lines.append(
+                f"- Post-action image failures (capture/record failed; "
+                f"post_action_image_failed events in events.jsonl): "
+                f"{counts.get('post_action_image_failures')}")
         lines += [
             "",
             "## Cost and usage",
@@ -972,6 +1057,9 @@ class NullRunLogger:
         return None
 
     def record_action_image(self, turn, batch_index, frame):
+        return {}
+
+    def record_post_action_image_failure(self, turn, batch_index, error):
         return {}
 
     def record_simulator(self, simulator):

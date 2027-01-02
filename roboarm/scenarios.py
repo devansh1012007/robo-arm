@@ -5,14 +5,13 @@ from dataclasses import dataclass
 import math
 import random
 
-from .constants import WORKSPACE_HEIGHT_CM, WORKSPACE_WIDTH_CM
+from .constants import CUBE_SIDE_CM, WORKSPACE_HEIGHT_CM, WORKSPACE_WIDTH_CM
 from .verification import CATALOG_PLACEMENT_TOLERANCE_CM, PLACEMENT_SETTLE_STEPS, verify_placement
 
 
 # Jitter-validity constants (spawn rules only; placement-success tolerances
 # such as evaluate_placement's 5 cm are different quantities).
 _TABLE_CENTRE_MARGIN_CM = 7.0
-_CUBE_SIDE_CM = 5.0
 _PAIR_CLEARANCE_CM = 0.5
 _GOAL_CLEARANCE_CM = 1.0
 _GOAL_XY_CM = (54.0, 8.0)
@@ -67,11 +66,11 @@ def _aabb_sep_cm(ax: float, ay: float, bx: float, by: float) -> float:
     """Edge-to-edge gap of two axis-aligned 5x5 cm footprints (negative = penetration)."""
     dx = abs(ax - bx)
     dy = abs(ay - by)
-    gx = max(dx - _CUBE_SIDE_CM, 0.0)
-    gy = max(dy - _CUBE_SIDE_CM, 0.0)
+    gx = max(dx - CUBE_SIDE_CM, 0.0)
+    gy = max(dy - CUBE_SIDE_CM, 0.0)
     if gx > 0 or gy > 0:
         return math.hypot(gx, gy)
-    return -min(_CUBE_SIDE_CM - dx, _CUBE_SIDE_CM - dy)
+    return -min(CUBE_SIDE_CM - dx, CUBE_SIDE_CM - dy)
 
 
 def _base_scenario(name: str) -> Scenario:
@@ -158,6 +157,8 @@ class PlacementEvaluation:
     on_table: bool = False
     stationary: bool = False
     level: str = "catalog"
+    # Resolved XY tolerance actually applied (see PlacementVerification).
+    tolerance_cm: float = CATALOG_PLACEMENT_TOLERANCE_CM
 
 
 def evaluate_placement(sim, object_id: str, target_xy_cm: tuple[float, float],
@@ -167,9 +168,11 @@ def evaluate_placement(sim, object_id: str, target_xy_cm: tuple[float, float],
 
     Thin delegate to ``verification.verify_placement``: success requires
     released, on-table (AABB bottom gap), and stationary after settle, with
-    XY distance within ``tolerance_cm`` (5 cm by default). Catalog success is
-    not harness-strict success — the levels differ only in XY tolerance, and
-    episode success rates across the two harnesses are not comparable (see
+    XY distance within ``tolerance_cm`` (5 cm by default; the resolved value
+    is recorded on the result alongside the ``catalog`` level, #143).
+    Catalog success is not harness-strict success — the levels differ only
+    in XY tolerance, and episode success rates across the two harnesses are
+    not comparable (see
     the ``verification.py`` module docstring).
     """
     if tolerance_cm < 0:
@@ -178,4 +181,4 @@ def evaluate_placement(sim, object_id: str, target_xy_cm: tuple[float, float],
                                 tolerance_cm=tolerance_cm, settle_steps=settle_steps)
     return PlacementEvaluation(object_id, target_xy_cm, verified.actual_xy_cm, verified.distance_cm,
                                verified.success, verified.released, verified.on_table,
-                               verified.stationary, verified.level)
+                               verified.stationary, verified.level, verified.tolerance_cm)

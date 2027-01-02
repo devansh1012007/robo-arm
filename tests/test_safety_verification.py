@@ -7,6 +7,7 @@ from roboarm.constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from roboarm.sim import TableSim
 from roboarm.types import Action
 from roboarm.verification import (
+    CATALOG_PLACEMENT_TOLERANCE_CM,
     PLACEMENT_SETTLE_STEPS,
     STRICT_PLACEMENT_TOLERANCE_CM,
     verify_placement,
@@ -27,6 +28,7 @@ class SafetyVerificationTests(unittest.TestCase):
         default = inspect.signature(verify_placement).parameters["tolerance_cm"].default
         self.assertIsNone(default)
         self.assertEqual(STRICT_PLACEMENT_TOLERANCE_CM, 3.0)
+        self.assertEqual(CATALOG_PLACEMENT_TOLERANCE_CM, 5.0)
 
     def _place(self, sim, obj, x_cm, y_cm, centre_z_cm, velocity=(0, 0, 0), euler=(0, 0, 0)):
         pos = (WORKSPACE_ORIGIN_M[0] + x_cm / 100, WORKSPACE_ORIGIN_M[1] + y_cm / 100,
@@ -50,6 +52,27 @@ class SafetyVerificationTests(unittest.TestCase):
         self._place(self.sim, obj, 32, 30, 2.5)
         accepted = verify_placement(self.sim, obj.object_id, (30, 30))
         self.assertTrue(accepted.success, accepted.detail)
+
+    def test_exact_tolerance_boundaries_pass_and_just_over_fails(self):
+        # #142: at/below the level tolerance passes (<=), just over fails.
+        # Pins both level values behaviourally -- mutating the strict level
+        # 3.0 -> 2.5 or the catalog level 5.0 -> 4.5 fails here, which the
+        # 2 cm / 4 cm brackets alone did not catch.
+        obj = self.sim.objects[0]
+        cases = (
+            ("strict", 3.0, True),
+            ("strict", 3.1, False),
+            ("catalog", 5.0, True),
+            ("catalog", 5.1, False),
+        )
+        for level, offset_cm, expected_at_target in cases:
+            with self.subTest(level=level, offset_cm=offset_cm):
+                self._place(self.sim, obj, 30 + offset_cm, 30, 2.5)
+                outcome = verify_placement(
+                    self.sim, obj.object_id, (30, 30), level=level, settle_steps=0)
+                self.assertAlmostEqual(outcome.distance_cm, offset_cm, delta=0.1)
+                self.assertEqual(outcome.at_target, expected_at_target)
+                self.assertEqual(outcome.success, expected_at_target, outcome.detail)
 
     def test_moving_object_judged_after_settle_not_instantly(self):
         obj = self.sim.objects[0]
@@ -124,8 +147,51 @@ class SafetyVerificationTests(unittest.TestCase):
             verify_placement(self.sim, obj.object_id, (30, 30), tolerance_cm=-1)
         with self.assertRaises(ValueError):
             verify_placement(self.sim, obj.object_id, (30, 30), height_tolerance_cm=-1)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as caught:
             verify_placement(self.sim, "no-such-cube", (30, 30), settle_steps=0)
+        # #143: the quoted form restored from the pre-oracle catalog message.
+        self.assertEqual(str(caught.exception), "unknown object_id: 'no-such-cube'")
+
+    def test_explicit_tolerance_override_is_recorded_separately_from_level(self):
+        # #143: level records the requested level; tolerance_cm records the
+        # window actually applied, so an explicit override cannot be misread
+        # from the level alone.
+        obj = self.sim.objects[0]
+        self._place(self.sim, obj, 34, 30, 2.5)  # 4 cm from target
+        overridden = verify_placement(
+            self.sim, obj.object_id, (30, 30), level="catalog", tolerance_cm=3.0, settle_steps=0)
+        self.assertEqual(overridden.level, "catalog")
+        self.assertEqual(overridden.tolerance_cm, 3.0)
+        self.assertFalse(overridden.at_target)
+        widened = verify_placement(
+            self.sim, obj.object_id, (30, 30), level="strict", tolerance_cm=5.0, settle_steps=0)
+        self.assertEqual(widened.level, "strict")
+        self.assertEqual(widened.tolerance_cm, 5.0)
+        self.assertTrue(widened.at_target)
+        defaulted = verify_placement(self.sim, obj.object_id, (30, 30), settle_steps=0)
+        self.assertEqual((defaulted.level, defaulted.tolerance_cm), ("strict", 3.0))
+
+    def test_getaabb_backend_error_propagates_instead_of_falling_back(self):
+        # #143: only the missing-capability AttributeError degrades to the
+        # centre-z fallback; a real backend failure must not be silently
+        # judged by the upright formula.
+        class StubPhysics:
+            def getBasePositionAndOrientation(self, body_id, physicsClientId=None):
+                return (WORKSPACE_ORIGIN_M[0] + 0.30, WORKSPACE_ORIGIN_M[1] + 0.30,
+                        TABLE_Z_M + 0.025), (0, 0, 0, 1)
+
+            def getBaseVelocity(self, body_id, physicsClientId=None):
+                return (0, 0, 0), (0, 0, 0)
+
+            def getAABB(self, body_id, link_index, physicsClientId=None):
+                raise RuntimeError("backend AABB exploded")
+
+        stub = SimpleNamespace(
+            objects=[SimpleNamespace(object_id="stub-cube", body_id=1, height_cm=5.0)],
+            p=StubPhysics(), client=0, table_z=TABLE_Z_M, held=None, _grasp_constraint=None,
+        )
+        with self.assertRaises(RuntimeError):
+            verify_placement(stub, "stub-cube", (30, 30), settle_steps=0)
 
     def test_on_table_falls_back_to_centre_z_without_getaabb(self):
         # Stub sims without getAABB use the old upright centre-z formula.
@@ -190,6 +256,31 @@ class SafetyVerificationTests(unittest.TestCase):
         steps.clear()
         verify_placement(stub, "stub-cube", (30, 30), settle_steps=0)
         self.assertEqual(steps, [])
+
+    def test_stub_sim_without_any_step_surface_skips_settle(self):
+        # #141: a stub exposing neither _step nor stepSimulation (and no
+        # getAABB) must not crash at the default settle -- the settle is
+        # skipped (snapshot) and on_table takes the centre-z fallback, the
+        # same degradation the getAABB fallback already gave.
+        class StubPhysics:
+            def getBasePositionAndOrientation(self, body_id, physicsClientId=None):
+                return (WORKSPACE_ORIGIN_M[0] + 0.30, WORKSPACE_ORIGIN_M[1] + 0.30,
+                        TABLE_Z_M + 0.025), (0, 0, 0, 1)
+
+            def getBaseVelocity(self, body_id, physicsClientId=None):
+                return (0, 0, 0), (0, 0, 0)
+
+        stub = SimpleNamespace(
+            objects=[SimpleNamespace(object_id="stub-cube", body_id=1, height_cm=5.0)],
+            p=StubPhysics(), client=0, table_z=TABLE_Z_M, held=None, _grasp_constraint=None,
+        )
+        self.assertFalse(hasattr(stub.p, "stepSimulation"))
+        self.assertFalse(hasattr(stub.p, "getAABB"))
+
+        settled = verify_placement(stub, "stub-cube", (30, 30))  # default settle_steps
+
+        self.assertTrue(settled.on_table)
+        self.assertTrue(settled.success, settled.detail)
 
     def test_move_result_reports_measured_end_effector_error(self):
         result = self.sim.execute(Action("move", 35, 16, 15))

@@ -721,14 +721,17 @@ def run_episode(
             except Exception as exc:
                 _console_stack.close()
                 print(f"warning: console.log disabled for {logger_directory}: {exc}")
-    if logger_directory is not None:
-        print(f"run_artifacts={logger_directory}")
-
     sim = None
     perception_total_s = 0.0
     inference_total_s = 0.0
     simulation_total_s = 0.0
     try:
+        # Inside the episode try (#148): a start-print failure (e.g. a
+        # broken-pipe caller stdout) must run the finally below, which
+        # restores sys.stdout via _console_stack.close() and records a
+        # terminal_error finish, instead of leaking the installed tee.
+        if logger_directory is not None:
+            print(f"run_artifacts={logger_directory}")
         sim = (sim_factory if sim_factory is not None else sim_factory_for(backend))(scene, gui=gui)
         # The logger predates the simulator (a construction failure must
         # still be recorded as terminal_error), so the backend's own
@@ -967,6 +970,21 @@ def run_episode(
                             record_image(turn, index, sim.capture())
                         except Exception as exc:
                             print(f"warning: post-action image capture failed: {exc}")
+                            # Persist the failure to the run artifacts
+                            # (#166), not stdout only: a guarded optional
+                            # logger method (loggers predating it keep the
+                            # stdout-only warning), itself guarded so a
+                            # recording failure never crashes the episode
+                            # or disables the logger.
+                            record_failure = getattr(
+                                logger, "record_post_action_image_failure", None)
+                            if callable(record_failure):
+                                try:
+                                    record_failure(turn, index, exc)
+                                except Exception as failure_exc:
+                                    print(
+                                        "warning: post-action image failure "
+                                        f"recording failed: {failure_exc}")
                         finally:
                             recording_total_s += time.perf_counter() - image_started
                 print(

@@ -11,6 +11,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import os
 import platform
 import math
 import subprocess
@@ -65,8 +66,36 @@ def _json_default(value: Any) -> Any:
     raise TypeError(f"cannot serialize {type(value).__name__}")
 
 
-def _write_json(path: Path, value: Any) -> None:
-    path.write_text(json.dumps(sanitize(value), indent=2, sort_keys=True, default=_json_default) + "\n", encoding="utf-8")
+def _write_json(path: Path, value: Any, *, fsync: bool = False) -> None:
+    text = json.dumps(sanitize(value), indent=2, sort_keys=True, default=_json_default) + "\n"
+    with path.open("w", encoding="utf-8") as stream:
+        stream.write(text)
+        if fsync:
+            # Flush + fsync before close so the bytes are durable before
+            # any atomic rename onto the destination (#170.1).
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Best-effort fsync of a directory so a rename inside it survives power loss (#170.1, #200).
+
+    Some platforms/filesystems reject directory fsync; that must never fail
+    an otherwise successful run whose ``summary.json`` was already written
+    correctly (mirrors the G5 ``_sync_events`` best-effort precedent). The
+    temp-file fsync in ``_write_json`` stays strict — durability of the
+    bytes is the contract; the directory entry is best-effort metadata.
+    """
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
 
 
 def _git_revision() -> str | None:
@@ -97,24 +126,35 @@ def _termination_category(error: str | None, success: bool, *, outcome_kind=None
         return "provider_transport_error"
     text = (error or "").lower()
     # F1: budget prefix first, before any feedback term in a trailing
-    # "; last rejected decision: ..." tail. Strip an optional leading
-    # "<type>: " prefix (the live runner prepends "RuntimeError: ").
+    # "; last rejected decision: ..." tail. Strip leading "<type>: "
+    # prefixes (the live runner prepends "RuntimeError: "; #129: repeat
+    # so a doubly-prefixed budget string still reaches this check).
     stripped = text
-    prefix, separator, remainder = text.partition(": ")
-    if separator and prefix and " " not in prefix and all(char.isalnum() or char == "_" for char in prefix):
-        stripped = remainder
+    while True:
+        prefix, separator, remainder = stripped.partition(": ")
+        if separator and prefix and " " not in prefix \
+                and all(char.isalnum() or char == "_" for char in prefix):
+            stripped = remainder
+        else:
+            break
     if stripped.startswith("model did not complete within") or "max_turns" in text:
         return "action_budget_exhausted"
     # F2: strip the budget parenthetical, then verb/transport terms. The
     # parenthetical embeds "per-attempt timeout ..." for every exhausted
-    # request, so any remaining "timeout"/"timed out" is a real one.
+    # request, so strip it before matching. Ordering (#129): the
+    # "timed out" verb phrase (the intent producer's timeout verb) wins
+    # first; transport tokens next, so a mixed custom string such as an
+    # HTTP 400 message with "gateway timeout exceeded" body text, or a
+    # gaierror detail mentioning "timeout", classifies as transport; a
+    # bare "timeout" word counts as inference_timeout only when no
+    # transport signal is present.
     without_parenthetical = text
     start = text.find("(per-attempt timeout")
     if start >= 0:
         end = text.find(")", start)
         if end >= 0:
             without_parenthetical = text[:start] + text[end + 1:]
-    if "timed out" in without_parenthetical or "timeout" in without_parenthetical:
+    if "timed out" in without_parenthetical:
         return "inference_timeout"
     transport_tokens = (
         "http ", "urlopen", "connection", "gaierror", "name or service not known",
@@ -123,6 +163,8 @@ def _termination_category(error: str | None, success: bool, *, outcome_kind=None
     )
     if any(token in without_parenthetical for token in transport_tokens):
         return "provider_transport_error"
+    if "timeout" in without_parenthetical:
+        return "inference_timeout"
     # F3: existing feedback branches, unchanged, on the original text.
     if "invalid action" in text or "json" in text:
         return "invalid_model_action"
@@ -131,6 +173,30 @@ def _termination_category(error: str | None, success: bool, *, outcome_kind=None
     if "move failed" in text or "grasp" in text or "simulator" in text:
         return "simulator_action_failure"
     return "episode_error"
+
+
+def _read_outcome_kind(exc: BaseException) -> tuple[str | None, BaseException | None]:
+    """Structured ``outcome_kind`` on ``exc`` plus any property failure.
+
+    Guarded (#169/#128): a raising ``outcome_kind`` property must not mask
+    the terminal exception or drop the episode being recorded. An ordinary
+    ``Exception`` from the property degrades to the string fallback
+    (#169). A ``BaseException`` failure (``KeyboardInterrupt`` /
+    ``SystemExit`` / custom subclass) is returned as ``pending`` rather
+    than swallowed: callers classify via the string fallback, record the
+    episode, then re-raise — the original terminal exception on the
+    ``BaseException`` path, or ``pending`` on the ``Exception`` path — so
+    an interrupt is never converted into a tolerated episode failure.
+    """
+    try:
+        raw_outcome_kind = getattr(exc, "outcome_kind", None)
+    except Exception:
+        return None, None
+    except BaseException as property_exc:
+        return None, property_exc
+    if not isinstance(raw_outcome_kind, str):
+        return None, None
+    return raw_outcome_kind, None
 
 
 def _observation_summary(observation: Any) -> dict[str, Any]:
@@ -229,6 +295,9 @@ class EpisodeArtifacts:
         before ``_append_event`` sanitizes the payload (labels included). The
         reasoning payload itself is not replaced by a reference (single copy
         in this artifact layout); only its classification is added.
+        ``reasoning_present`` mirrors chat/session exactly (#139): the trace
+        ``reasoning_present`` flag OR the message-derived label; the
+        ``response_reasoning_present`` spelling is not consulted.
         """
         self.model_requests += 1
         self.request_retries += max(0, int(event.get("retry_count", max(0, int(event.get("attempts", 1)) - 1))))
@@ -242,7 +311,7 @@ class EpisodeArtifacts:
         payload = dict(event)
         response_message = event.get("response_message")
         payload["reasoning_present"] = bool(
-            event.get("reasoning_present") or event.get("response_reasoning_present")
+            event.get("reasoning_present")
         ) or reasoning_present(response_message)
         payload["reasoning_format"] = reasoning_format(response_message)
         payload["reasoning_readable"] = reasoning_readable(response_message)
@@ -355,10 +424,16 @@ def _summary_payload(run_id, models, scenarios, seeds, results, *, complete, int
 
 
 def _write_summary(run_dir: Path, payload) -> None:
-    """Write ``summary.json`` atomically via a temp file + rename."""
+    """Write ``summary.json`` atomically and durably (#170.1).
+
+    The temp file is flushed and fsynced before the same-directory
+    rename, and the directory is fsynced after it, so the renamed
+    summary survives a power loss as well as a process crash.
+    """
     tmp_path = run_dir / "summary.json.tmp"
-    _write_json(tmp_path, payload)
+    _write_json(tmp_path, payload, fsync=True)
     tmp_path.replace(run_dir / "summary.json")
+    _fsync_directory(run_dir)
 
 
 def run_live_matrix(
@@ -534,6 +609,7 @@ def run_live_matrix(
                     error: str | None = None
                     exception_outcome_kind = None
                     finished = False
+                    recorded = False
                     try:
                         returned = episode_runner(
                             model_id=model_ids.get(model, model),
@@ -562,41 +638,94 @@ def run_live_matrix(
                                          wall_seconds=time.perf_counter() - episode_started)
                         finished = True
                     except Exception as exc:
-                        raw_outcome_kind = getattr(exc, "outcome_kind", None)
-                        exception_outcome_kind = raw_outcome_kind if isinstance(raw_outcome_kind, str) else None
+                        exception_outcome_kind, pending = _read_outcome_kind(exc)
                         error_outcome = {"outcome_kind": exception_outcome_kind} if exception_outcome_kind else {}
                         success = False
                         error = redact_text(f"{type(exc).__name__}: {exc}")
-                        artifacts.finish(success=False, outcome=error_outcome, error=error,
-                                         wall_seconds=time.perf_counter() - episode_started)
-                        finished = True
-                        if not continue_after_error:
+                        if pending is not None or not continue_after_error:
+                            # #201: append before finish (mirroring the
+                            # interrupt path) so a finish failure cannot
+                            # mask a #128 pending interrupt or drop the
+                            # episode record.
                             results.append(_episode_result(
                                 model=model, scenario=scenario, seed=seed, modality=modality,
                                 episode_dir=episode_dir, success=success, error=error,
                                 episode_started=episode_started, artifacts=artifacts, outcome=outcome,
                                 exception_outcome_kind=exception_outcome_kind))
-                            raise
-                    except BaseException as exc:
-                        success = False
-                        error = redact_text(f"{type(exc).__name__}: {exc}")
-                        if not finished:
+                            recorded = True
                             try:
-                                artifacts.finish(success=False, outcome={"aborted": True}, error=error,
+                                artifacts.finish(success=False, outcome=error_outcome, error=error,
                                                  wall_seconds=time.perf_counter() - episode_started)
                             except Exception:
-                                pass  # never mask the interrupt with a recording failure
+                                if pending is None:
+                                    raise  # no interrupt to protect: surface the finish failure
+                                # finish failed, but the pending interrupt
+                                # wins below — never mask it, never drop
+                                # the (already appended) episode.
+                            finished = True
+                            if pending is not None:
+                                # #128: the outcome_kind property raised a
+                                # BaseException (e.g. KeyboardInterrupt);
+                                # the episode is recorded above, so
+                                # re-raise it instead of swallowing it.
+                                raise pending
+                            raise
+                        # #205: the continue_after_error=True (default)
+                        # branch gets the same append-before-finish
+                        # ordering as #201 above. The episode is recorded
+                        # first, so a finish failure cannot drop it or
+                        # abort the matrix; it is swallowed here (the
+                        # runner error is already the recorded error)
+                        # and the remaining episodes still run. A
+                        # BaseException from finish is not swallowed: it
+                        # propagates with the episode already recorded.
                         results.append(_episode_result(
                             model=model, scenario=scenario, seed=seed, modality=modality,
                             episode_dir=episode_dir, success=success, error=error,
                             episode_started=episode_started, artifacts=artifacts, outcome=outcome,
                             exception_outcome_kind=exception_outcome_kind))
+                        recorded = True
+                        try:
+                            artifacts.finish(success=False, outcome=error_outcome, error=error,
+                                             wall_seconds=time.perf_counter() - episode_started)
+                        except Exception:
+                            pass  # episode already recorded; never abort the matrix for it
+                        finished = True
+                    except BaseException as exc:
+                        # #169: structured precedence applies to interrupts
+                        # too, not only the Exception path above. #128: a
+                        # property-raised BaseException is discarded in
+                        # favour of the original interrupt, which the bare
+                        # ``raise`` below re-raises after recording.
+                        exception_outcome_kind, _property_exc = _read_outcome_kind(exc)
+                        success = False
+                        error = redact_text(f"{type(exc).__name__}: {exc}")
+                        # #170.3: append before finish -- the Exception
+                        # guard below cannot catch a second interrupt
+                        # landing inside finish, and it must not drop
+                        # the in-flight episode from the summary.
+                        results.append(_episode_result(
+                            model=model, scenario=scenario, seed=seed, modality=modality,
+                            episode_dir=episode_dir, success=success, error=error,
+                            episode_started=episode_started, artifacts=artifacts, outcome=outcome,
+                            exception_outcome_kind=exception_outcome_kind))
+                        recorded = True
+                        if not finished:
+                            aborted_outcome: dict[str, Any] = {"aborted": True}
+                            if exception_outcome_kind:
+                                aborted_outcome["outcome_kind"] = exception_outcome_kind
+                            try:
+                                artifacts.finish(success=False, outcome=aborted_outcome, error=error,
+                                                 wall_seconds=time.perf_counter() - episode_started)
+                            except Exception:
+                                pass  # never mask the interrupt with a recording failure
                         raise
-                    results.append(_episode_result(
-                        model=model, scenario=scenario, seed=seed, modality=modality,
-                        episode_dir=episode_dir, success=success, error=error,
-                        episode_started=episode_started, artifacts=artifacts, outcome=outcome,
-                        exception_outcome_kind=exception_outcome_kind))
+                    if not recorded:
+                        results.append(_episode_result(
+                            model=model, scenario=scenario, seed=seed, modality=modality,
+                            episode_dir=episode_dir, success=success, error=error,
+                            episode_started=episode_started, artifacts=artifacts, outcome=outcome,
+                            exception_outcome_kind=exception_outcome_kind))
                     _, payload = _summary_payload(
                         run_id, model_list, scenario_list, seed_list, results,
                         complete=False, interrupted_by=None)
@@ -674,6 +803,22 @@ def main() -> None:
     if args.max_models < 1:
         parser.error("--max-models must be positive")
 
+    def _duplicate_values(values: Iterable[str]) -> list[str]:
+        seen: set[str] = set()
+        duplicates: list[str] = []
+        for value in values:
+            if value in seen and value not in duplicates:
+                duplicates.append(value)
+            seen.add(value)
+        return duplicates
+
+    # #147: repeated --model values are a parser error, not a matrix
+    # ValueError traceback after the estimate has printed.
+    if args.model:
+        duplicate_models = _duplicate_values(args.model)
+        if duplicate_models:
+            parser.error(f"duplicate --model values: {', '.join(duplicate_models)}")
+
     # Preflight: the catalog fetch doubles as the endpoint reachability probe
     # (DNS/TCP/TLS/HTTP + parseable JSON on the provider host, no extra call).
     # It does not prove the authenticated inference path accepts calls.
@@ -730,6 +875,12 @@ def main() -> None:
     if not candidates:
         parser.error(f"the live Go catalog returned no active free image-capable chat models; use --include-muse to run {MODEL}")
 
+    # #147: duplicate catalog ids flow into default enrollment the same way
+    # repeated --model values do; reject both before estimate/matrix.
+    duplicate_candidate_ids = _duplicate_values(item.model_id for item in candidates)
+    if duplicate_candidate_ids:
+        parser.error(f"duplicate model ids in enrollment: {', '.join(duplicate_candidate_ids)}")
+
     labels: list[str] = []
     model_ids: dict[str, str] = {}
     modalities: dict[str, str] = {}
@@ -750,6 +901,10 @@ def main() -> None:
             modalities[model_id] = IMAGE_INPUT_MODALITY
             structured[model_id] = candidate.structured_output
             prices[model_id] = (candidate.input_price, candidate.output_price)
+
+    duplicate_labels = _duplicate_values(labels)
+    if duplicate_labels:
+        parser.error(f"duplicate model labels in enrollment: {', '.join(duplicate_labels)}")
 
     scenarios = tuple(args.scenario or scenario_names())
     seeds = tuple(range(args.seed_start, args.seed_start + args.repeats))

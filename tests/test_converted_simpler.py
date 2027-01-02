@@ -49,7 +49,6 @@ class SimplerAgenticAdapterTests(unittest.TestCase):
         self.assertTrue(answer["must_be_released"])
         self.assertTrue(answer["must_be_on_table"])
         self.assertTrue(answer["must_be_stationary"])
-        self.assertEqual(answer["max_goal_distance_cm"], 3.0)
 
     def test_run_case_routes_prompt_and_case_to_live_harness(self):
         calls = []

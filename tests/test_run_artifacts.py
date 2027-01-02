@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 from contextlib import contextmanager, redirect_stdout
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -26,6 +26,7 @@ from roboarm.run_logging import (
     RunLogger,
     create_run_logger,
     default_run_dir,
+    json_default,
     sanitize,
 )
 from roboarm.run_logging.diagnostics import DIAGNOSTICS_SCHEMA_VERSION
@@ -423,6 +424,365 @@ class RunArtifactsTests(unittest.TestCase):
                     once_dict = sanitize({"raw_response": text})
                     self.assertEqual(sanitize(once_dict), once_dict)
 
+    def test_sanitize_issue127_grouped_residuals(self):
+        # Issue #127 (PR #119 grouped residuals): Digest multi-parameter
+        # values, compound credential path segments, unquoted `&`/
+        # bracketed value tails, short mixed-alnum colon values, and
+        # exponent numeric token counts. Sub-items the issue marks as
+        # spec-accepted bounds (solutions/32 §2/§7) are pinned as
+        # preserved below: short pure-alpha unquoted-colon values
+        # (`token: abc` -- indistinguishable from the `token: expected`
+        # narrative carve-out), space-delimiter tails, and the inherited
+        # substring-vocabulary false positives (`authorship=` etc.,
+        # same semantics as the structured path).
+        planted = "planted-value-12345"
+        redacted_forms = [
+            ("password: hunter2", "password: [REDACTED]"),
+            ("password=abc&tailfake123", "password=[REDACTED]"),
+            ("password=abc&ok=1", "password=[REDACTED]&ok=1"),
+            ("token=[bracketfake123]", "token=[REDACTED]"),
+            ('Authorization: Digest username="u", '
+             'response="digestfake123", nonce="n123"',
+             "Authorization: Digest [REDACTED]"),
+            ("authorization: digest response=fake12345",
+             "authorization: digest [REDACTED]"),
+            (f"https://h.test/x-token/{planted}/next",
+             "https://h.test/x-token/[REDACTED]/next"),
+            (f"https://h.test/tokens/{planted}/next",
+             "https://h.test/tokens/[REDACTED]/next"),
+            (f"https://h.test/reset-password/{planted}/done",
+             "https://h.test/reset-password/[REDACTED]/done"),
+            (f"https://h.test/access-token/{planted}",
+             "https://h.test/access-token/[REDACTED]"),
+        ]
+        preserved = [
+            "token: abc",
+            "secret: xyz",
+            "token: abcdefgh",
+            "token: expected a move action",
+            "session: 3 blocks moved",
+            "total_tokens=1e5",
+            "total_tokens=1.5e-3",
+            "?total_tokens=1e5&ok=1",
+            '{"total_tokens": 1e5}',
+            "https://h.test/design/pathfake123",
+            "https://h.test/signal/pathfake123",
+            "https://h.test/tokenizer/pathfake123",
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in redacted_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+            # Space-delimiter tail stays cut (accepted bound): the word
+            # after the space is narrative-separator text, not consumed.
+            self.assertEqual(
+                sanitize("password=abc12345678 word"),
+                "password=[REDACTED] word")
+            # Inherited substring false positives keep the structured
+            # path's semantics in free text (accepted bound, #127 item 5).
+            for key in ("authorship", "tokenizer", "secretary"):
+                with self.subTest(key=key):
+                    cleaned = sanitize(f"{key}={planted}")
+                    self.assertNotIn(planted, cleaned)
+                    self.assertIn("[REDACTED]", cleaned)
+
+    def test_sanitize_issue181_grouped_residuals(self):
+        # Issue #181 (PR #180 grouped residuals): literal-`@` email-shaped
+        # userinfo, digit-heavy >32-char schemes, and scheme-word payload
+        # tails on padded-authorization and ordinary secret keys. The
+        # scheme word is preserved (mirroring the exact-key Authorization
+        # rule) and its payload consumed; narrative colon forms without a
+        # scheme word stay preserved.
+        planted = "planted-value-12345"
+        padded52 = "authorization" + "a" * 52 + "=Basic " + planted
+        digit_scheme = "a" + "1" * 32 + f"://user:{planted}@h.test/p"
+        redacted_forms = [
+            (f"https://user@corp.example.com:{planted}@h.test/p",
+             "https://user@corp.example.com:[REDACTED]@h.test/p"),
+            (digit_scheme, "a" + "1" * 32 + "://user:[REDACTED]@h.test/p"),
+            (padded52, "authorization" + "a" * 52 + "=Basic [REDACTED]"),
+            ("authorizationaaaaaaa=Basic " + planted,
+             "authorizationaaaaaaa=Basic [REDACTED]"),
+            (f"token=Basic {planted}", "token=Basic [REDACTED]"),
+            (f'token=Basic "{planted}"', "token=Basic [REDACTED]"),
+            (f"token=Basic {planted}&tailfake123",
+             "token=Basic [REDACTED]"),
+            (f"token: Basic {planted}", "token: Basic [REDACTED]"),
+            (f"authorizationaaa: Custom {planted}",
+             "authorizationaaa: Custom [REDACTED]"),
+            ('token=Digest username="u", response="' + planted + '"',
+             "token=Digest [REDACTED]"),
+            # Rescue-path (>64-char key) scheme tails, & continuations.
+            ("authorization" + "a" * 60
+             + '=Digest username="u", response="' + planted + '"',
+             "authorization" + "a" * 60 + "=Digest [REDACTED]"),
+            ("authorization" + "a" * 52 + f"=Basic {planted}&tailfake123",
+             "authorization" + "a" * 52 + "=Basic [REDACTED]"),
+            ("token" + "a" * 60 + "=abc&tailfake123",
+             "token" + "a" * 60 + "=[REDACTED]"),
+        ]
+        preserved = [
+            "https://user@h.test/",
+            "https://user@h.test:8080/path",
+            "token: expected a move action",
+            "session: 3 blocks moved",
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in redacted_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+
+    def test_sanitize_issue203_custom_scheme_words(self):
+        # Issue #203: unknown/custom scheme words (MAC/OAuth/ApiKey/
+        # Custom) after NON-authorization secret keys redacted only
+        # the scheme word and stranded the payload. They are now
+        # consumed like known schemes: unconditionally on the strong
+        # `=` anchor and after authorization-prefixed keys (any
+        # separator), and on unquoted colons when the payload is
+        # credential-shaped. The scheme word is preserved and outputs
+        # stay idempotent. Accepted narrative cost, pinned: on `=`,
+        # `token=Hello world` redacts `world` (the `=` anchor already
+        # redacted `Hello` before #203); colon narrative survives.
+        planted = "planted-value-12345"
+        redacted_forms = [
+            (f"api_key=ApiKey {planted}", "api_key=ApiKey [REDACTED]"),
+            (f"api_key=MAC {planted}", "api_key=MAC [REDACTED]"),
+            (f"api_key=OAuth {planted}", "api_key=OAuth [REDACTED]"),
+            (f"token=Custom {planted}", "token=Custom [REDACTED]"),
+            (f"password=Custom {planted}&tailfake123",
+             "password=Custom [REDACTED]"),
+            (f"api_key: Custom {planted}", "api_key: Custom [REDACTED]"),
+            (f'token: Custom "{planted}"', "token: Custom [REDACTED]"),
+            ("token=Hello world", "token=Hello [REDACTED]"),
+            # >64-char rescue mirrors the primary scanner.
+            ("token" + "a" * 60 + f"=Custom {planted}",
+             "token" + "a" * 60 + "=Custom [REDACTED]"),
+            ("api_key" + "a" * 60 + f": Custom {planted}",
+             "api_key" + "a" * 60 + ": Custom [REDACTED]"),
+        ]
+        preserved = [
+            "token: expected a move action",
+            "token: Hello world",
+            "token: Custom scheme explained",
+            "session: 3 blocks moved",
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in redacted_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+
+    def test_sanitize_issue204_grouped_residuals(self):
+        # Issue #204 (PR #202 grouped residuals), dispositioned per
+        # sub-item. FIXED here: (1) literal `@` inside the password --
+        # the password scan now settles on the last `@` in the host
+        # segment (it cannot cross `/`, so path/query `@`s and ports
+        # stay safe); (3) Digest semicolon separators and
+        # single-quoted/bracketed parameter values, in both the
+        # exact-key and assignment-tail scanners; (5) `&` scheme-tail
+        # continuations after colon separators (primary and >64-char
+        # rescue alike; `&ok=1` boundaries stay intact); (6) escaped
+        # quotes inside a quoted scheme payload. PINNED accepted
+        # bounds: (2) digit-starting schemes are not valid RFC 3986
+        # schemes (ALPHA first) at any length, and (4) scheme-tail
+        # comma/semicolon tails are list/cookie separators, cut
+        # exactly like the plain-value delimiter bound (#127).
+        planted = "planted-value-12345"
+        digit_start_scheme = "1a" + "1" * 40 + f"://user:{planted}@h.test/p"
+        redacted_forms = [
+            (f"https://user:pa@{planted}@h.test/p",
+             "https://user:[REDACTED]@h.test/p"),
+            ("a" + "1" * 32 + f"://user:pa@{planted}@h.test/p",
+             "a" + "1" * 32 + "://user:[REDACTED]@h.test/p"),
+            ('Authorization: Digest username="u"; response="fake12345"',
+             "Authorization: Digest [REDACTED]"),
+            ("Authorization: Digest username='u', response='fake12345'",
+             "Authorization: Digest [REDACTED]"),
+            ("Authorization: Digest response=[fake12345]",
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest username="u"; response="{planted}"',
+             "token=Digest [REDACTED]"),
+            (f"token=Digest username='u'; response=[{planted}]",
+             "token=Digest [REDACTED]"),
+            ("authorization" + "a" * 60 + f": Basic {planted}&tailfake123",
+             "authorization" + "a" * 60 + ": Basic [REDACTED]"),
+            (f"token: Basic {planted}&tailfake123",
+             "token: Basic [REDACTED]"),
+            (f'token=Basic "ab\\"{planted}"', "token=Basic [REDACTED]"),
+            (f"token=Basic {planted}&ok=1", "token=Basic [REDACTED]&ok=1"),
+            (f"token=Basic {planted}, other",
+             "token=Basic [REDACTED], other"),
+            ("https://user:pass@h.test/p@x",
+             "https://user:[REDACTED]@h.test/p@x"),
+        ]
+        preserved = [
+            "https://user@h.test/",
+            "https://user@h.test:8080/path",
+        ]
+        # Accepted bounds (#204 items 2 and 4), pinned exactly.
+        accepted_bounds = [
+            (digit_start_scheme, digit_start_scheme),
+            (f"token=Basic {planted},tail", "token=Basic [REDACTED],tail"),
+            (f"token=Basic {planted};tail", "token=Basic [REDACTED];tail"),
+            (f"Authorization: Basic {planted},tail",
+             "Authorization: Basic [REDACTED],tail"),
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in redacted_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+            for text, expected in accepted_bounds:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            # The greedy last-`@` password scan must stay linear on
+            # long no-`@` runs and repeated password-`@` URLs.
+            timing_cases = [
+                "https://user:" + "p" * 100000,
+                ("https://user:pa@" + planted + "@h.test/p ") * 2000,
+            ]
+            for text in timing_cases:
+                with self.subTest(length=len(text)):
+                    start = time.perf_counter()
+                    cleaned = sanitize(text)
+                    self.assertLess(time.perf_counter() - start, 1.0)
+                    self.assertNotIn(planted, cleaned)
+
+    def test_sanitize_issue209_210_211_review_regressions(self):
+        # PR #206 review follow-ups. #209: alphanumeric/hyphen/underscore
+        # custom scheme words (OAuth2/MAC-HMAC/...) stranded payloads
+        # after secret keys -- the `.isalpha()` gate now admits
+        # scheme-shaped words (short, non-alpha at index >= 3, no long
+        # digit run; digit-leading/long values keep the plain-value
+        # path), and an already-redacted colon payload is a fixed point
+        # (a shaped scheme word like `OAuth2` must not re-redact on
+        # pass 2).
+        # #210: `&segment`/`&param=value` continuations after quoted
+        # Digest parameters stranded on the primary and exact-key
+        # scanners (non-idempotent on the assignment form); all three
+        # scanners now consume them, keeping `&ok=1` boundaries.
+        # #211: colon-bearing passwords regressed to verbatim when `:`
+        # left the password class; admitted again (stops at `/`/`?`/`#`,
+        # ports and path/query `@`s stay preserved).
+        planted = "planted-value-12345"
+        long_token_key = "token" + "a" * 60
+        long_auth_key = "authorization" + "a" * 60
+        redacted_forms = [
+            (f"api_key=OAuth2 {planted}", "api_key=OAuth2 [REDACTED]"),
+            (f"api_key=MAC-HMAC {planted}", "api_key=MAC-HMAC [REDACTED]"),
+            (f"api_key=Custom2x {planted}", "api_key=Custom2x [REDACTED]"),
+            (f"token=MAC_OAuth {planted}", "token=MAC_OAuth [REDACTED]"),
+            (f"api_key: MAC-HMAC {planted}", "api_key: MAC-HMAC [REDACTED]"),
+            (f"{long_token_key}=OAuth2 {planted}",
+             f"{long_token_key}=OAuth2 [REDACTED]"),
+            (f"{long_token_key}: MAC-HMAC {planted}",
+             f"{long_token_key}: MAC-HMAC [REDACTED]"),
+            (f"{long_auth_key}=OAuth2 {planted}",
+             f"{long_auth_key}=OAuth2 [REDACTED]"),
+            ("api_key: OAuth2 [REDACTED]", "api_key: OAuth2 [REDACTED]"),
+            (f'token=Digest username="u"&{planted}',
+             "token=Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&{planted}',
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest username="u"&nonce={planted}',
+             "token=Digest [REDACTED]"),
+            (f'token=Digest username="u"&nonce="{planted}"',
+             "token=Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&nonce={planted}',
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest username="u"&"{planted}"',
+             "token=Digest [REDACTED]"),
+            (f"{long_token_key}=Digest username=\"u\"&{planted}",
+             f"{long_token_key}=Digest [REDACTED]"),
+            (f'token=Digest username="u"&{planted}&ok=1',
+             "token=Digest [REDACTED]&ok=1"),
+            (f"https://user:pa:ss@{planted}@h.test/p",
+             "https://user:[REDACTED]@h.test/p"),
+        ]
+        preserved = [
+            "token: expected a move action",
+            "token: Custom scheme explained",
+            "https://user@h.test/",
+            "https://user@h.test:8080/path",
+            "https://user:pass@h.test/p@x?next=a@b",
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in redacted_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    if "user:pass" in text:
+                        self.assertNotIn("pass", sanitize(text))
+                        continue
+                    self.assertEqual(sanitize(text), text)
+            # Colon-heavy password scans stay linear.
+            for text in (
+                "https://user:" + "p:" * 50000,
+                ("https://user:p:a@" + planted + "@h.test/p ") * 1000,
+            ):
+                with self.subTest(length=len(text)):
+                    start = time.perf_counter()
+                    cleaned = sanitize(text)
+                    self.assertLess(time.perf_counter() - start, 1.0)
+                    self.assertNotIn(planted, cleaned)
+
+    def test_sanitize_issue181_probes_are_linear(self):
+        # Issue #181 timing: literal-`@` usernames, digit-heavy schemes,
+        # and scheme-word tails must not reintroduce quadratic scans
+        # (the #124/#133 bounds). Each case is far past the old limits
+        # yet must finish well under a second; sizes are large enough
+        # that a quadratic regression would blow the bound by orders of
+        # magnitude.
+        planted = "planted-value-12345"
+        digit_scheme = "a" + "1" * 40 + f"://user:{planted}@h.test/p "
+        cases = [
+            "https://" + "u@" * 100000,  # literal-@ run, no colon: preserved
+            "a" + "1" * 200000,  # digit-heavy run without `://`: preserved
+            digit_scheme * 2000,  # >32-char schemes with userinfo
+            f"token=Basic {planted} " * 5000,  # scheme-word tails
+            "https://" + "u" * 200000,  # no-colon username run: preserved
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            cleaned_cases = []
+            for index, text in enumerate(cases):
+                with self.subTest(case=index, length=len(text)):
+                    start = time.perf_counter()
+                    cleaned = sanitize(text)
+                    elapsed = time.perf_counter() - start
+                    self.assertLess(elapsed, 1.0)
+                    self.assertNotIn(planted, cleaned)
+                    cleaned_cases.append(cleaned)
+            self.assertEqual(cleaned_cases[0], cases[0])
+            self.assertEqual(cleaned_cases[1], cases[1])
+            self.assertEqual(cleaned_cases[4], cases[4])
+
     def test_sanitize_long_unspaced_token_is_linear(self):
         # Issue #124 regression: a 32KB unspaced token took ~12s with the
         # unbounded key quantifier. Bounded keys keep the scan linear;
@@ -449,6 +809,96 @@ class RunArtifactsTests(unittest.TestCase):
             # Repeated preserved assignments must not rescan quadratically.
             self.assertEqual(sanitize("https://a.b/" * 2000), "https://a.b/" * 2000)
             self.assertEqual(sanitize("author=1" * 5000), "author=1" * 5000)
+
+    def test_sanitize_redacts_overlong_url_userinfo_and_keys(self):
+        # Issue #133 (PR #119 round 2): the #124 perf bounds must not fail
+        # open. Over-64-char URL usernames (including email-shaped) and
+        # token-prefixed >64-char credential keys redact whole values,
+        # while narrative/empty/numeric long forms stay preserved.
+        planted = "planted-value-12345"
+        long_token_key = "token" + "a" * 60  # 65 chars, secret substring first
+        long_password_key = "password" + "b" * 70
+        user65 = "u" * 65
+        email_user = "u" * 64 + "%40corp.example.com"
+        forms = [
+            (f"https://{user65}:{planted}@h.test/p", planted),
+            (f"https://{email_user}:{planted}@h.test/p", planted),
+            (f"{long_token_key}={planted}", planted),
+            (f"{long_token_key}: {planted}", planted),
+            (f"{long_token_key}=" + "v" * 100, "v" * 100),
+            (f'"{long_password_key}": "{planted}"', planted),
+            (f"'{long_password_key}': '{planted}'", planted),
+            (r'{\"password' + "b" * 70 + r'\":\"' + planted + r'\"}', planted),
+            (f"{long_token_key} = {planted}", planted),
+            (f"{long_token_key} : {planted}", planted),
+            ("9" + f"{long_token_key}={planted}", planted),
+            ("a" * 100 + f"token={planted}", planted),  # suffix form pinned
+        ]
+        preserved = [
+            long_token_key + " is required",  # long secret key, no separator
+            long_token_key + "=",  # long secret key, empty unquoted value
+            "https://" + "u" * 100 + "@h.test/",  # long username, no password
+            "https://" + "u" * 100 + ":8080/path",  # long host:port, no @
+            long_token_key + ": expected a move action",  # colon narrative
+            long_token_key + ": abc",
+            "x" * 70 + "_tokens=" + "1" * 100,  # long token-count numeric
+            "a" * 70 + "=1",  # long benign key
+            f'"{long_token_key}": ""',  # empty quoted value
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, secret_value in forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertNotIn(secret_value, cleaned)
+                    self.assertIn("[REDACTED]", cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+
+    def test_sanitize_overlong_probes_are_linear(self):
+        # Issue #133 timing: dropping the username bound and rescuing long
+        # keys must not reintroduce quadratic scans. Each case is far past
+        # the old 64-char bounds yet must finish well under a second.
+        planted = "planted-value-12345"
+        long_token_key = "token" + "a" * 60
+        cases = [
+            "https://" + "u" * 100000,  # no-colon username run, preserved
+            "https://user:" + "p" * 100000,  # no-@ password run, preserved
+            (f"{long_token_key}={planted} ") * 1000,
+            "a" * 100000 + f" token={planted}",
+            ("https://" + "u" * 64 + "%40corp.example.com:"
+             + planted + "@h.test/p ") * 500,
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            cleaned_cases = []
+            for index, text in enumerate(cases):
+                with self.subTest(case=index, length=len(text)):
+                    start = time.perf_counter()
+                    cleaned = sanitize(text)
+                    elapsed = time.perf_counter() - start
+                    self.assertLess(elapsed, 1.0)
+                    self.assertNotIn(planted, cleaned)
+                    cleaned_cases.append(cleaned)
+            self.assertEqual(cleaned_cases[0], cases[0])
+            self.assertEqual(cleaned_cases[1], cases[1])
+            self.assertEqual(
+                cleaned_cases[2],
+                (f"{long_token_key}=[REDACTED] ") * 1000)
+
+    def test_sanitize_derives_key_env_name_from_settings(self):
+        # Issue #117: env-name-derived scrubbing follows
+        # settings.API_KEY_ENV at use time, even when the renamed value's
+        # env name contains no credential hint substring.
+        planted = "hintless-provider-value-777"
+        with patch.object(settings, "API_KEY_ENV", "MY_PROVIDER_KEY"), \
+                patch.dict(os.environ, {"MY_PROVIDER_KEY": planted}, clear=True):
+            self.assertEqual(
+                sanitize(f"leaked {planted} end"), "leaked [REDACTED] end")
+            dumped = json.dumps(
+                sanitize({"raw_response": f"leaked {planted} end"}))
+            self.assertNotIn(planted, dumped)
+            self.assertIn("[REDACTED]", dumped)
 
     def test_sanitize_preserves_usage_detail_breakdowns(self):
         # Issue #33 (T1): triage probe dict — breakdowns now preserved
@@ -584,6 +1034,391 @@ class RunArtifactsTests(unittest.TestCase):
         with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
             once = sanitize({"usage": usage_in})
             self.assertEqual(sanitize(once), once)
+
+    def test_sanitize_non_finite_floats_become_strict_json_markers(self):
+        # Issue #153: non-finite floats preserved as floats made the
+        # recorder emit non-strict JSON (NaN/Infinity tokens). Both the
+        # usage-detail recursion and the pre-existing generic numeric
+        # keep now map them to the intent._strict_json_safe markers.
+        cases = [
+            (
+                {"prompt_tokens_details": {
+                    "x": float("nan"), "y": float("inf"), "z": float("-inf"),
+                    "ok": 1.5, "missing": None,
+                    "samples": [float("nan"), float("-inf"), 3],
+                    "nested": {"deep": float("inf")},
+                    "np_scalar": np.float64(float("inf")),
+                    "np_array": np.array([float("-inf"), 1.0]),
+                }},
+                {"prompt_tokens_details": {
+                    "x": "NaN", "y": "Infinity", "z": "-Infinity",
+                    "ok": 1.5, "missing": None,
+                    "samples": ["NaN", "-Infinity", 3],
+                    "nested": {"deep": "Infinity"},
+                    "np_scalar": "Infinity",
+                    "np_array": ["-Infinity", 1.0],
+                }},
+            ),
+            # Top-level token-count keep (#89 None preservation intact).
+            (
+                {"prompt_tokens": float("nan"), "total_tokens": float("inf"),
+                 "completion_tokens": None, "max_tokens": float("-inf"),
+                 "finite": 2.5},
+                {"prompt_tokens": "NaN", "total_tokens": "Infinity",
+                 "completion_tokens": None, "max_tokens": "-Infinity",
+                 "finite": 2.5},
+            ),
+            # Generic nested/list keeps get the same guard.
+            (
+                {"usage": {"score": float("-inf"), "flag": True,
+                           "nested": [float("nan"), 2]}},
+                {"usage": {"score": "-Infinity", "flag": True,
+                           "nested": ["NaN", 2]}},
+            ),
+            (float("nan"), "NaN"),
+            (float("-inf"), "-Infinity"),
+        ]
+        def reject_constant(value):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for given, expected in cases:
+                with self.subTest(given=repr(given)):
+                    cleaned = sanitize(given)
+                    self.assertEqual(cleaned, expected)
+                    dumped = json.dumps(cleaned, allow_nan=False)
+                    self.assertEqual(json.loads(dumped, parse_constant=reject_constant),
+                                     expected)
+                    # Markers are fixed points, incl. under *_tokens keys.
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
+    def test_json_default_branches_map_non_finite_floats(self):
+        # Issue #192: json_default's ndarray/as_dict/dataclass branches
+        # returned raw non-finite floats, so a direct strict dump
+        # (allow_nan=False, default=json_default) failed and recorder-
+        # style dumps emitted NaN/Infinity tokens. Every branch now
+        # applies the #153 marker mapping. (A bare np.float64 still
+        # bypasses json_default -- the encoder natively encodes float
+        # subclasses -- so it is not asserted here; sanitize() is the
+        # path that converts those.)
+        def reject_constant(value):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        @dataclass
+        class Inner:
+            score: float = float("-inf")
+
+        @dataclass
+        class Outer:
+            value: float = float("nan")
+            samples: object = None
+            array: object = None
+            inner: object = None
+            count: object = None
+
+        class AsDictValue:
+            def as_dict(self):
+                return {
+                    "x": float("inf"), "arr": np.array([float("nan"), 1.0]),
+                    "deep": {"y": float("-inf")}, "scalar": np.float32(float("nan")),
+                    "count": np.int64(7), "inner": Inner(), "ok": 2.5,
+                }
+
+        outer = Outer(
+            samples=[float("inf"), 2], array=np.array([[float("nan")], [3.0]]),
+            inner=Inner(), count=np.int64(4))
+        cases = [
+            (np.array([float("nan"), float("inf"), float("-inf"), 1.5]),
+             ["NaN", "Infinity", "-Infinity", 1.5]),
+            (outer,
+             {"value": "NaN", "samples": ["Infinity", 2], "array": [["NaN"], [3.0]],
+              "inner": {"score": "-Infinity"}, "count": 4}),
+            (AsDictValue(),
+             {"x": "Infinity", "arr": ["NaN", 1.0], "deep": {"y": "-Infinity"},
+              "scalar": "NaN", "count": 7, "inner": {"score": "-Infinity"},
+              "ok": 2.5}),
+            (np.float32(float("nan")), "NaN"),
+            (np.array([1.0, 2.0]), [1.0, 2.0]),
+        ]
+        for given, expected in cases:
+            with self.subTest(given=repr(given)[:60]):
+                mapped = json_default(given)
+                self.assertEqual(mapped, expected)
+                dumped = json.dumps({"v": given}, allow_nan=False,
+                                    default=json_default)
+                self.assertEqual(
+                    json.loads(dumped, parse_constant=reject_constant),
+                    {"v": expected})
+
+    def test_sanitize_numpy_scalar_token_counts_are_kept(self):
+        # Issue #193 item 3: np.int64/np.float32 token counts redacted
+        # under *_tokens keys (isinstance gate saw only int/float)
+        # while detail/generic positions unwrapped them. They now keep
+        # the carve-out: finite values kept (unwrapped), non-finite
+        # marker-mapped, idempotently.
+        nan = float("nan")
+        cases = [
+            ({"prompt_tokens": np.int64(5)}, {"prompt_tokens": 5}),
+            ({"total_tokens": np.float32(2.5)}, {"total_tokens": 2.5}),
+            ({"completion_tokens": np.float32(nan)},
+             {"completion_tokens": "NaN"}),
+            ({"max_tokens": np.float64(float("inf"))},
+             {"max_tokens": "Infinity"}),
+            ({"token_count": np.int32(7)}, {"token_count": 7}),
+            ({"tokens": np.float32(float("-inf"))}, {"tokens": "-Infinity"}),
+            # Bool-shaped numpy scalars are never counts.
+            ({"prompt_tokens": np.bool_(True)}, {"prompt_tokens": "[REDACTED]"}),
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for given, expected in cases:
+                with self.subTest(given=repr(given)):
+                    cleaned = sanitize(given)
+                    self.assertEqual(cleaned, expected)
+                    json.dumps(cleaned, allow_nan=False)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
+    def test_non_finite_usage_details_strict_artifacts_and_cost_totals(self):
+        # Issue #153 end-to-end: events/chat artifacts strict-parse and
+        # carry markers, while cost totals (rolled up from the raw trace
+        # in log_model_call, before sanitize) are unchanged.
+        def reject_constant(value):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        usage_in = {
+            "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150,
+            "prompt_tokens_details": {"cached_tokens": float("nan"), "audio_tokens": 0},
+            "completion_tokens_details": {"reasoning_tokens": float("inf")},
+            "opencode": {"allowance": 0.25,
+                         "tokens": {"input": float("-inf"),
+                                    "cache": {"read": 80}}},
+        }
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue",
+                                       model_id="muse-ember-1.1")
+            logger.log_observation(1, _observation_payload(make_observation(1)))
+            logger.log_model_call(1, {
+                "model": "muse-ember-1.1", "frame_id": 1, "attempts": 1,
+                "retry_count": 0, "raw_response": "{}", "parsed_actions": [],
+                "error": None, "usage": usage_in,
+                "response_message": {"role": "assistant", "content": "{}"},
+                "sensor_summary": {"recent_turns": []}})
+            logger.finish(success=True, outcome_kind="verified_success",
+                          wall_seconds=0.1)
+
+            summary_text = (directory / "summary.json").read_text()
+            summary = json.loads(summary_text, parse_constant=reject_constant)
+            self.assertEqual(summary["cost"]["prompt_tokens"], 100)
+            self.assertEqual(summary["cost"]["completion_tokens"], 50)
+            self.assertEqual(summary["cost"]["total_tokens"], 150)
+            self.assertEqual(summary["cost"]["allowance"], 0.25)
+
+            events = [json.loads(line, parse_constant=reject_constant)
+                      for line in (directory / "events.jsonl").read_text().splitlines()
+                      if line]
+            model_events = [e for e in events if e["kind"] == "model_request"]
+            self.assertEqual(len(model_events), 1)
+            usage_out = model_events[0]["usage"]
+            self.assertEqual(usage_out["prompt_tokens_details"],
+                             {"cached_tokens": "NaN", "audio_tokens": 0})
+            self.assertEqual(usage_out["completion_tokens_details"],
+                             {"reasoning_tokens": "Infinity"})
+            self.assertEqual(usage_out["opencode"]["tokens"]["input"], "-Infinity")
+            self.assertEqual(usage_out["opencode"]["tokens"]["cache"], {"read": 80})
+
+            chat = json.loads((directory / model_events[0]["chat_file"]).read_text(),
+                              parse_constant=reject_constant)
+            self.assertEqual(chat["usage"]["prompt_tokens_details"]["cached_tokens"],
+                             "NaN")
+
+    def test_run_logger_skips_non_finite_attempts_and_cost_values(self):
+        # Issue #193 items 1-2: attempts=±inf raised OverflowError out
+        # of log_model_call (event never appended), and one NaN/inf
+        # usage value poisoned every later cost accumulator. Infinite
+        # attempt counts now degrade to 0 like NaN, and non-finite
+        # usage/backoff/allowance/latency values are skipped like
+        # redacted/missing sub-fields, so later finite calls still sum.
+        from roboarm.run_logging.session import _safe_int
+
+        self.assertEqual(_safe_int(float("inf")), 0)
+        self.assertEqual(_safe_int(float("-inf")), 0)
+        self.assertEqual(_safe_int(float("nan")), 0)
+        self.assertEqual(_safe_int(None), 0)
+        self.assertEqual(_safe_int(2.9), 2)
+
+        def reject_constant(value):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        base_trace = {
+            "model": "muse-ember-1.1", "frame_id": 1, "raw_response": "{}",
+            "parsed_actions": [], "error": None,
+            "response_message": {"role": "assistant", "content": "{}"},
+            "sensor_summary": {"recent_turns": []}}
+        poisoned = {
+            **base_trace, "attempts": float("inf"), "retry_count": float("inf"),
+            "latency_seconds": float("nan"), "backoff_s_after": float("inf"),
+            "usage": {
+                "prompt_tokens": float("nan"), "completion_tokens": float("inf"),
+                "total_tokens": float("-inf"), "opencode": {"allowance": float("inf")}}}
+        finite = {
+            **base_trace, "attempts": 2, "retry_count": 1,
+            "latency_seconds": 0.5,
+            "attempt_records": [
+                {"outcome": "ok", "backoff_s_after": 0.25},
+                {"outcome": "http_error", "backoff_s_after": 0.25}],
+            "usage": {
+                "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150,
+                "opencode": {"allowance": 0.25}}}
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue",
+                                       model_id="muse-ember-1.1")
+            logger.log_observation(1, _observation_payload(make_observation(1)))
+            logger.log_model_call(1, poisoned)
+            logger.log_model_call(1, finite)
+            summary = logger.finish(success=True, outcome_kind="verified_success",
+                                    wall_seconds=0.1)
+            self.assertEqual(summary["counts"]["model_requests"], 2)
+            self.assertEqual(summary["counts"]["request_attempts"], 2)
+            self.assertEqual(summary["counts"]["request_retries"], 1)
+            self.assertEqual(summary["timings"]["total_model_latency_s"], 0.5)
+            cost = summary["cost"]
+            self.assertEqual(cost["prompt_tokens"], 100)
+            self.assertEqual(cost["completion_tokens"], 50)
+            self.assertEqual(cost["total_tokens"], 150)
+            self.assertEqual(cost["allowance"], 0.25)
+            self.assertEqual(cost["attempts_total"], 2)
+            self.assertEqual(cost["backoff_total_s"], 0.5)
+            self.assertEqual(cost["backoff_source"], "attempt_records")
+            # Both model_request events were appended (no raise), and
+            # every artifact strict-parses.
+            parsed_summary = json.loads(
+                (directory / "summary.json").read_text(),
+                parse_constant=reject_constant)
+            self.assertEqual(parsed_summary["cost"]["prompt_tokens"], 100)
+            events = [json.loads(line, parse_constant=reject_constant)
+                      for line in (directory / "events.jsonl").read_text().splitlines()
+                      if line]
+            self.assertEqual(
+                len([e for e in events if e["kind"] == "model_request"]), 2)
+
+    def test_sanitize_cyclic_structures_collapse_to_redacted(self):
+        # Issue #154(a): ancestor cycles collapse to "[REDACTED]" in both
+        # plain and usage-detail recursion instead of raising
+        # RecursionError; the marker is a fixed point (idempotent).
+        redacted = "[REDACTED]"
+        cyclic_dict = {"n": 1}
+        cyclic_dict["self"] = cyclic_dict
+        cyclic_list = []
+        cyclic_list.append(cyclic_list)
+        cyclic_tuple = ([],)
+        cyclic_tuple[0].append(cyclic_tuple)
+        cyclic_detail = {"cached_tokens": 1}
+        cyclic_detail["loop"] = cyclic_detail
+        # A detail subtree looping back to its plain ancestor also
+        # collapses (the ancestor set crosses the detail transition).
+        outer = {"n": 2}
+        outer["prompt_tokens_details"] = {"loop": outer}
+        shared = {"x": 1}
+        cases = [
+            (cyclic_dict, {"n": 1, "self": redacted}),
+            ({"items": cyclic_list}, {"items": [redacted]}),
+            (cyclic_tuple, [[redacted]]),
+            ({"prompt_tokens_details": cyclic_detail},
+             {"prompt_tokens_details": {"cached_tokens": 1, "loop": redacted}}),
+            (outer, {"n": 2, "prompt_tokens_details": {"loop": redacted}}),
+            # Shared (DAG) sibling substructures are not ancestors and
+            # sanitize normally at each occurrence.
+            ({"a": shared, "b": shared}, {"a": {"x": 1}, "b": {"x": 1}}),
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for given, expected in cases:
+                with self.subTest(given=repr(expected)):
+                    cleaned = sanitize(given)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
+        @dataclass
+        class Node:
+            name: str = "root"
+            child: object = None
+            api_key: str = "planted-plain-secret-value"
+
+        node = Node()
+        node.child = node
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            # Self-referential dataclass collapses at the cycle; the
+            # secret-named field keeps its wholesale gate via the
+            # mapping branch.
+            self.assertEqual(
+                sanitize(node),
+                {"name": "root", "child": redacted, "api_key": redacted})
+
+    def test_sanitize_deep_nesting_truncates_without_recursion_error(self):
+        # Issue #154(a): nesting beyond the depth cap collapses the tail
+        # to "[REDACTED]" instead of raising RecursionError, in both plain
+        # and usage-detail recursion; ordinary deep structures are kept.
+        redacted = "[REDACTED]"
+
+        def nested(depth, key="a"):
+            value = 1
+            for _ in range(depth):
+                value = {key: value}
+            return value
+
+        def walk(node, key):
+            depth = 0
+            while isinstance(node, dict):
+                node = node[key]
+                depth += 1
+            return depth, node
+
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            depth, leaf = walk(sanitize(nested(100)), "a")
+            self.assertEqual((depth, leaf), (100, 1))
+            depth, leaf = walk(sanitize(nested(600)), "a")
+            self.assertEqual(leaf, redacted)
+            self.assertGreater(depth, 100)
+            self.assertLessEqual(depth, 501)
+            detail_in = {"prompt_tokens_details": nested(600, "cached_tokens")}
+            depth, leaf = walk(sanitize(detail_in)["prompt_tokens_details"], "cached_tokens")
+            self.assertEqual(leaf, redacted)
+            self.assertGreater(depth, 100)
+            json.dumps(sanitize(nested(600)))
+
+    def test_sanitize_usage_detail_root_breadth_is_name_keyed(self):
+        # Issue #154(b) (accepted-by-design breadth, pinned): any
+        # *_tokens_details prefix and any bare ``tokens`` mapping at any
+        # depth is a counts-only root, and COUNT-named keys inside a
+        # detail subtree escape the secret gate -- while the same dicts
+        # at top level stay wholesale-[REDACTED]. No string leaks below
+        # a root: only non-secret names, None, and non-bool numbers.
+        redacted = "[REDACTED]"
+        planted = "planted-secret-string-value"
+        cases = [
+            ({"auth_tokens_details": {"cached_tokens": 80, "note": planted, "api_key": planted}},
+             {"auth_tokens_details": {"cached_tokens": 80, "note": redacted, "api_key": redacted}}),
+            ({"secret_tokens_details": {"cached_tokens": 1, "k": planted}},
+             {"secret_tokens_details": {"cached_tokens": 1, "k": redacted}}),
+            ({"choices": [{"usage": {"tokens": {"input": 10, "note": planted}}}]},
+             {"choices": [{"usage": {"tokens": {"input": 10, "note": redacted}}}]}),
+            ({"prompt_tokens_details": {
+                "auth_tokens": {"cached_tokens": 5, "note": planted},
+                "password_tokens": 42,
+                "reasoning_tokens": {"total": 3}}},
+             {"prompt_tokens_details": {
+                "auth_tokens": {"cached_tokens": 5, "note": redacted},
+                "password_tokens": 42,
+                "reasoning_tokens": {"total": 3}}}),
+            ({"password_tokens": {"a": 1}}, {"password_tokens": redacted}),
+        ]
+        with patch.dict("os.environ", {"OPENAI_API_KEY": SECRET}, clear=True):
+            for given, expected in cases:
+                with self.subTest(given=repr(given)[:80]):
+                    cleaned = sanitize(given)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+                    self.assertNotIn(planted, json.dumps(cleaned))
 
     def test_sanitize_free_text_secrets_never_reach_any_artifact(self):
         # Issue #32 end-to-end sweep: secrets planted in free-text trace
@@ -908,6 +1743,26 @@ class RunArtifactsTests(unittest.TestCase):
             policy = json.loads(manifest_text)["settings"]["model_request_policy"]
             self.assertEqual(policy, {"available": False, "error_type": "ValueError"})
             self.assertNotIn("soon-not-a-number", manifest_text)
+
+    def test_manifest_policy_snapshot_non_dict_sources_never_raises(self):
+        # #149: a non-mapping model_request_policy_sources() return must
+        # normalize to all-default sources, not raise AttributeError
+        # out of create_run_logger.
+        for bogus in (None, "bogus", 42):
+            with self.subTest(sources=bogus), tempfile.TemporaryDirectory() as tempdir:
+                directory = Path(tempdir) / "run"
+                with patch.object(settings, "model_request_policy_sources",
+                                  return_value=bogus):
+                    logger = create_run_logger(
+                        directory, task="pick blue", model_id="muse-ember-1.1")
+                logger.finish(success=True, outcome_kind="verified_success",
+                              wall_seconds=0.1)
+                manifest = json.loads((directory / "manifest.json").read_text())
+                policy = manifest["settings"]["model_request_policy"]
+                self.assertTrue(policy["available"])
+                for field in ("timeout_seconds", "max_attempts",
+                              "backoff_base_seconds", "backoff_max_seconds"):
+                    self.assertEqual(policy[f"{field}_source"], "default", field)
 
     def test_manifest_settings_derive_from_settings_module_at_use_time(self):
         with tempfile.TemporaryDirectory() as tempdir, \
@@ -1425,6 +2280,40 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertIn("turn=1 planned_actions=1",
                           (directory / "console.log").read_text())
 
+    def test_console_tee_restored_when_start_print_fails(self):
+        # #148: the moved run_artifacts= print sits after tee install;
+        # a broken-pipe caller stdout there must not leak the _Tee.
+        class BrokenStdout:
+            encoding = "utf-8"
+
+            def write(self, text):
+                raise BrokenPipeError("broken pipe")
+
+            def flush(self):
+                raise BrokenPipeError("broken pipe")
+
+            def isatty(self):
+                return False
+
+        broken = BrokenStdout()
+        real_stdout = sys.stdout
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            with fake_episode([DONE]):
+                try:
+                    # No redirect_stdout wrapper: it would mask a leaked tee.
+                    sys.stdout = broken
+                    with self.assertRaises(BrokenPipeError):
+                        harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
+                    self.assertIs(sys.stdout, broken)  # restored, not a _Tee
+                finally:
+                    sys.stdout = real_stdout
+            self.assertIn(f"run_artifacts={directory}",
+                          (directory / "console.log").read_text())
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["outcome"], "terminal_error")
+            self.assertEqual(summary["error_type"], "BrokenPipeError")
+
     def test_tee_file_stream_failure_does_not_break_stdout(self):
         class BadStream:
             def write(self, text):
@@ -1475,6 +2364,26 @@ class RunArtifactsTests(unittest.TestCase):
                 self.assertNotIn(key, summary["timings"])
             self.assertNotIn("console_file", summary)
             self.assertNotIn("Diagnostic captures", (directory / "summary.md").read_text())
+
+    def test_non_list_diagnostic_captures_s_is_dropped(self):
+        # #150: a malformed (non-list) value is omitted, not passed
+        # verbatim into summary timings; sibling timings are kept.
+        for bogus in ("bogus-string", 3.5, {"count": 1}):
+            with self.subTest(captures=bogus), tempfile.TemporaryDirectory() as tempdir:
+                directory = Path(tempdir) / "run"
+                logger = create_run_logger(
+                    directory, task="pick blue", model_id="muse-ember-1.1")
+                logger.finish(success=True, outcome_kind="verified_success",
+                              wall_seconds=0.1,
+                              timings={"diagnostic_captures_s": bogus,
+                                       "perception_s": 0.1})
+                summary = json.loads((directory / "summary.json").read_text())
+                for key in ("diagnostic_captures_s", "diagnostic_captures_count",
+                            "diagnostic_captures_max_s"):
+                    self.assertNotIn(key, summary["timings"])
+                self.assertEqual(summary["timings"]["perception_s"], 0.1)
+                self.assertNotIn("Diagnostic captures",
+                                 (directory / "summary.md").read_text())
 
     def test_console_open_failure_warns_and_episode_continues(self):
         class StubLogger(NullRunLogger):
@@ -2152,14 +3061,25 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertTrue(result.success)
             self.assertTrue(fake.sim.closed)
             self.assertIn("warning: post-action image capture failed: record boom", out.getvalue())
-            kinds = [e["kind"] for e in load_events(directory)]
+            events = load_events(directory)
+            kinds = [e["kind"] for e in events]
             self.assertIn("action_result", kinds)
             self.assertIn("episode_end", kinds)
             self.assertNotIn("action_image", kinds)  # mock replaced the method: no event appended
+            # #166: the failure is persisted, not stdout-only.
+            failures = [e for e in events if e["kind"] == "post_action_image_failed"]
+            self.assertEqual(len(failures), 1)
+            self.assertEqual(failures[0]["turn"], 1)
+            self.assertEqual(failures[0]["batch_index"], 1)
+            self.assertEqual(failures[0]["error_type"], "RuntimeError")
+            self.assertIn("record boom", failures[0]["error"])
             self.assertEqual(list((directory / "images").glob("*post_action*")), [])
             summary = json.loads((directory / "summary.json").read_text())
             self.assertEqual(summary["outcome"], "verified_success")  # successful close still reported
             self.assertEqual(summary["counts"]["post_action_images"], 0)
+            self.assertEqual(summary["counts"]["post_action_image_failures"], 1)
+            self.assertIn("Post-action image failures",
+                          (directory / "summary.md").read_text())
 
     def test_raising_post_action_capture_does_not_crash_episode(self):
         plans = [(Action("gripper", state="closed"),), DONE]
@@ -2181,16 +3101,46 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertTrue(result.success)
             self.assertTrue(fake.sim.closed)
             self.assertIn("warning: post-action image capture failed: capture boom", out.getvalue())
-            kinds = [e["kind"] for e in load_events(directory)]
+            events = load_events(directory)
+            kinds = [e["kind"] for e in events]
             self.assertIn("action_result", kinds)
             self.assertIn("episode_end", kinds)
             self.assertNotIn("action_image", kinds)
+            # #166: capture-side failures persist the same way.
+            failures = [e for e in events if e["kind"] == "post_action_image_failed"]
+            self.assertEqual(len(failures), 1)
+            self.assertEqual(failures[0]["error_type"], "RuntimeError")
+            self.assertIn("capture boom", failures[0]["error"])
             self.assertEqual(list((directory / "images").glob("*post_action*")), [])
             summary = json.loads((directory / "summary.json").read_text())
             self.assertEqual(summary["outcome"], "verified_success")
             self.assertEqual(summary["counts"]["post_action_images"], 0)
+            self.assertEqual(summary["counts"]["post_action_image_failures"], 1)
             # Turn-1 pre-action, failed post-action attempt, turn-2 pre-action.
             self.assertEqual(len(calls), 3)
+
+    def test_record_post_action_image_failure_persists_event_and_count(self):
+        # #166 direct logger pin: event + summary count, null no-op,
+        # and a finished logger records/counts nothing further.
+        self.assertEqual(
+            NULL_LOGGER.record_post_action_image_failure(1, 1, RuntimeError("x")), {})
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue", model_id="muse-ember-1.1")
+            refs = logger.record_post_action_image_failure(2, 3, RuntimeError("boom"))
+            self.assertEqual(refs["error_type"], "RuntimeError")
+            self.assertEqual(refs["error"], "boom")
+            logger.finish(success=True, outcome_kind="verified_success", wall_seconds=0.1)
+            self.assertEqual(
+                logger.record_post_action_image_failure(2, 3, RuntimeError("late")), {})
+            events = load_events(directory)
+            failures = [e for e in events if e["kind"] == "post_action_image_failed"]
+            self.assertEqual(len(failures), 1)
+            self.assertEqual(failures[0]["turn"], 2)
+            self.assertEqual(failures[0]["batch_index"], 3)
+            summary = json.loads((directory / "summary.json").read_text())
+            self.assertEqual(summary["counts"]["post_action_image_failures"], 1)
+            self.assertEqual(summary["counts"]["post_action_images"], 0)
 
     def test_reasoning_blob_deduped_in_events_with_hash_ref_matching_chat(self):
         blob = "x" * 60000 + f" {SECRET}"

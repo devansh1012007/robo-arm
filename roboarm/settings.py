@@ -7,7 +7,7 @@ from pathlib import Path
 MODEL = "muse-ember-1.1"
 MODEL_NAME = "Muse Ember 1.1"
 BASE_URL = "https://opencode.ai/inference/go/openai/v1"
-CATALOG_URL = "https://opencode.ai/inference/go/v1/models"
+CATALOG_URL = "https://opencode.ai/inference/go/v1/models"  # public catalog, no auth (benchmarks/model_catalog.py)
 API_KEY_ENV = "OPENAI_API_KEY"
 # VLA evaluation requires image input. The selected default is image-capable.
 MODEL_INPUT_MODALITIES = frozenset({"text", "image"})

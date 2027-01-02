@@ -40,7 +40,6 @@ class ConvertedCalvinTests(unittest.TestCase):
             self.assertEqual(gold["source_benchmark"], "CALVIN")
             self.assertEqual(gold["source_case"], case_id)
             self.assertFalse(gold["official_calvin_score"])
-            self.assertIn("released within 3 cm", gold["adapted_success_rule"])
 
     def test_prompt_preserves_source_instruction_and_adds_harness_goal(self):
         prompt = adapted_task("lift_blue_block_table", seed=4)

@@ -1,4 +1,5 @@
 """Tests for the shared converted-CLI image-model validation helper."""
+from http.client import HTTPException
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import URLError
@@ -52,6 +53,17 @@ class ValidateImageModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot be verified") as ctx:
             validate_image_model("free-image", discover=discover)
         self.assertIn("catalog unavailable", str(ctx.exception))
+        self.assertIs(ctx.exception.__cause__, error)
+
+    def test_http_exception_discovery_failure_is_unverifiable_with_cause(self):
+        # #145: bare HTTPException (not OSError/ValueError) must degrade
+        # to the unverifiable ValueError with the original as cause.
+        error = HTTPException("malformed status line")
+        discover = Mock(side_effect=error)
+        with self.assertRaisesRegex(ValueError, "cannot be verified") as ctx:
+            validate_image_model("free-image", discover=discover)
+        self.assertIn("catalog unavailable", str(ctx.exception))
+        self.assertIn("HTTPException", str(ctx.exception))
         self.assertIs(ctx.exception.__cause__, error)
 
     def test_default_discovery_is_looked_up_at_call_time(self):
