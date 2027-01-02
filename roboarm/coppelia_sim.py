@@ -86,7 +86,7 @@ RESET_SETTLE_S = 0.25       # TableSim._reset_arm steps 60 x 1/240 s: one home-s
 RESET_SETTLE_MAX_S = 0.75   # the home pose is settled in blocks for at most this long
 RESET_JOINT_TOLERANCE_RAD = 0.02   # home is reached when every arm joint is this close to HOME_JOINTS
 MOVE_BLOCK_S = 0.75         # TableSim move settle block: 180 steps
-LIFT_FIRST_MIN_RISE_M = 0.01   # a move while holding that raises the EE by more than this lifts in place first
+LIFT_FIRST_MIN_RISE_M = 0.01   # a move while holding that raises the EE by at least this lifts in place first
 GRIPPER_SETTLE_S = 0.5      # TableSim gripper settle: 120 steps
 IK_METHOD = "method_damped_least_squares"
 IK_DAMPING = 0.1
@@ -1468,10 +1468,13 @@ class CoppeliaTableSim:
         per transport.  Descents and moves with an empty gripper are not split, so PyBullet's
         action semantics (one target, one acceptance gate) are unchanged: the lift target is
         judged by the same gate, and a failed lift fails the move with the same detail strings."""
-        if self.held is None or target[2] - self._ee_pose()[0][2] < LIFT_FIRST_MIN_RISE_M:
+        if self.held is None:
             return None
         position, _quaternion = self._ee_pose()
+        if target[2] - position[2] < LIFT_FIRST_MIN_RISE_M:
+            return None
         return (position[0], position[1], target[2])
+
     def _move_to(self, target, orientation) -> ActionResult:
         """The four-round IK move of ``TableSim.execute`` (tip guard, settle blocks, dual gate,
         stall rule, terminal rejects) toward one world-frame ``target``; the detail strings are

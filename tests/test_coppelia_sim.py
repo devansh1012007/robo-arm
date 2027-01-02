@@ -1794,6 +1794,10 @@ class IKSeedingTests(unittest.TestCase):
             self.assertAlmostEqual(candidate.travel_rad, 0.3)
             self.assertAlmostEqual(candidate.joints[0], current[0] + 0.1)
             self.assertFalse(candidate.holding)   # nothing is held in this scene
+            sim.held = sim.objects[0]
+            held_candidate = sim._ik_candidate(sim._ee_pose()[0], sim._orientation, current)
+            self.assertTrue(held_candidate.holding)
+            sim.held = None
             client.fail_always["simIK.getObjectPose"] = Exception("gone")
             self.assertIsNone(sim._ik_candidate(sim._ee_pose()[0], sim._orientation, current))
         finally:
@@ -2027,6 +2031,23 @@ class GraspTests(unittest.TestCase):
         self.assertEqual(result, ActionResult(False, "move failed: end-effector position error 9.9 cm exceeds 2.0 cm"))
         self.assertEqual(len(calls), 1)
         self.assertIs(self.sim.held, self.sim.objects[0])
+
+    def test_small_rise_below_threshold_is_not_split(self):
+        self._grasp_blue()
+        targets = self._recorded_moves()
+        result = self.sim.execute(Action("move", 40, 16, 6.0))   # 0.4 cm rise < 1.0 cm threshold
+        self.assertTrue(result.accepted, result.detail)
+        self.assertEqual(len(targets), 1)
+
+    def test_real_lift_failure_via_ik_bias_aborts_before_lateral_move(self):
+        self._grasp_blue()
+        grasp_xy = self.sim._ee_pose()[0][:2]
+        self.client.knobs["ik_position_bias_m"] = (0.05, 0.0, 0.0)
+        result = self.sim.execute(Action("move", 54, 8, 15))
+        self.assertFalse(result.accepted)
+        self.assertIn("exceeds 2.0 cm", result.detail)
+        # Arm never executed the lateral stage toward (54, 8)
+        self.assertLess(abs(self.sim._ee_pose()[0][0] - grasp_xy[0]), 0.10)
 
 
 class ScriptedEpisodeTests(unittest.TestCase):
