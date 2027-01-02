@@ -639,6 +639,52 @@ class GroundingDinoProvider(DetectorProvider):
         return tuple(regions)
 
 
+class Sam2Provider(DetectorProvider):
+    """SAM 2.1 automatic RGB masks (no text prompting); NO simulator GT.
+
+    Proposals come from pixels alone via ``roboarm.perception_sam2``; the
+    label is the extended-palette colour attribute, never an identity gate.
+    Lazy by construction: no torch/sam2 import until the first ``detect``
+    (the segmenter itself lazy-loads and names ``requirements-sam2.txt``).
+    Geometry still comes from metric depth in the session estimator, so
+    replacing coded-handle masks changes only where masks originate.
+    """
+
+    name = "sam2"
+
+    def __init__(self, checkpoint=None, *, model_size="small", device="cpu",
+                 min_area_px=100, segmenter=None):
+        self.checkpoint = checkpoint
+        self.model_size = model_size
+        self.device = device
+        self.min_area_px = min_area_px
+        self._segmenter = segmenter
+
+    def _get_segmenter(self):
+        if self._segmenter is None:
+            from .perception_sam2 import Sam2Segmenter
+
+            self._segmenter = Sam2Segmenter(
+                self.checkpoint, model_size=self.model_size, device=self.device,
+                min_area_px=self.min_area_px)
+        return self._segmenter
+
+    def detect(self, frame, query, view_name="primary") -> tuple[Region, ...]:
+        rgb = np.asarray(frame.rgb)
+        segmenter = self._get_segmenter()
+        regions = []
+        for proposal in segmenter.segment(rgb):
+            mask = np.asarray(proposal.mask).astype(bool)
+            if int(mask.sum()) < _MIN_SEGMENTED_PX:
+                continue
+            color = _color_attr(rgb, mask)
+            label = f"{color} object" if color else "object"
+            regions.append(Region(label, float(proposal.score), mask,
+                                  color_attr=color, detector=self.name,
+                                  mask_quality="mask"))
+        return tuple(regions)
+
+
 _PROMPT_COLORS = ("red", "blue", "green", "yellow", "purple", "orange", "pink",
                   "brown", "grey", "gray", "black", "white", "teal", "magenta", "cyan")
 
@@ -676,6 +722,8 @@ def provider_for_mode(mode: str, *, recorded_path=None, fake_regions=None) -> De
         return RecordedProvider(recorded_path)
     if mode == "groundingdino_box":
         return GroundingDinoProvider()
+    if mode == "sam2":
+        return Sam2Provider()
     if mode in PERCEPTION_MODES:
         return StubDetectorProvider(mode)
     raise ValueError(f"unknown perception mode {mode!r}; expected one of {PERCEPTION_MODES}")

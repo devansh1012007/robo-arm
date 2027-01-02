@@ -128,7 +128,7 @@ COPPELIA_CLIENT_PACKAGE = "coppeliasim-zmqremoteapi-client"
 # unchanged unless ROBOARM_PERCEPTION_MODE (or an explicit argument) says so.
 PERCEPTION_MODE_ENV = "ROBOARM_PERCEPTION_MODE"
 PERCEPTION_MODE_DEFAULT = "oracle"
-PERCEPTION_MODES = ("oracle", "fake", "recorded", "sam3", "groundingdino_box", "owl_yolo")
+PERCEPTION_MODES = ("oracle", "fake", "recorded", "sam2", "sam3", "groundingdino_box", "owl_yolo")
 # Geometry-derived grasp eligibility thresholds (§7.1, #232/#233).
 PERCEPTION_BOTTOM_MAX_CM = 3.5
 PERCEPTION_MIN_THICKNESS_CM = 2.0

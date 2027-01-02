@@ -50,8 +50,11 @@ gate).  ``"coded_handle"`` is for renderers whose mask carries backend
 instance handles instead (Coppelia coded-handle passes): identity is the
 mask id, the colour name comes from ``CameraInfo.instance_colors``, the
 RGB gate is not applied, and ids missing from the map (robot, table,
-floor) are skipped.  Any other scheme raises ``ValueError``.  The
-estimate semantics above are the same under both schemes; only the
+floor) are skipped.  ``"sam2"`` is like ``"pybullet_body_link"`` except
+the masks are RGB proposals from SAM 2.1 (``roboarm.perception_sam2``)
+instead of renderer instance ids.  Any other scheme raises
+``ValueError``.  The estimate semantics above are the same under all
+schemes; only the
 gate that decides whether an instance is a scene object differs.
 """
 import math
@@ -128,7 +131,11 @@ def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> d
     instances = seg & ((1 << 24) - 1)
     estimates: dict[int, ObjectEstimate] = {}
     scheme = info.segmentation_scheme
-    if scheme == "pybullet_body_link":
+    if scheme in ("pybullet_body_link", "sam2"):
+        # "sam2" masks come from an RGB segmentation model (see
+        # roboarm.perception_sam2.apply_sam2): instance ids are proposal
+        # indices, so identity comes from the same rendered-colour gate as
+        # the PyBullet scheme, never from simulator state.
         color_rgb = {name: rgb_value for name, (_, rgb_value) in COLORS.items()}
     elif scheme == "coded_handle":
         # A coded-handle pass paints every object in its handle code rather

@@ -54,5 +54,11 @@ artifacts/
 benchmarks/upstream/
 native-eval*.json
 
+# Warehouse dual-arm spike: tracked scripts live in spikes/; every generated
+# frame/GIF/log stays local under artifacts/deploy/ (already ignored above,
+# listed explicitly so the boundary is obvious).
+artifacts/deploy/spike/
+artifacts/deploy/gui-frames/
+
 # Local wheelhouse cache for offline/Docker builds
 wheelhouse/
