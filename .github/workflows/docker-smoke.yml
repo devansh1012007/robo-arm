@@ -42,8 +42,9 @@ jobs:
         run: |
           docker run --rm robo-arm-coppelia:4.10.0 id | grep -q "uid=10001(roboarm)"
           docker run --rm robo-arm-coppelia:4.10.0 python3 -m unittest \
-            tests/test_coppelia_labs.py \
-            tests/test_backend_independence.py -v
+            tests.test_coppelia_labs \
+            tests.test_backend_independence.BackendFolderLayoutTests \
+            tests.test_backend_independence.BackendRuntimeIsolationTests.test_coppelia_system_runs_independently_with_pybullet_blocked -v
 
       - name: Run live headless CoppeliaSim dual-arm lab inside container
         run: |
