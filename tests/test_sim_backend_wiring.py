@@ -706,3 +706,20 @@ class LazyImportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EvaluateMatrixLiveVersionTests(unittest.TestCase):
+    def test_evaluate_matrix_captures_live_coppelia_simulator_version(self):
+        def fake_coppelia_factory(scene, *, gui=False):
+            sim = scripted_fake_sim(scene, engine="mujoco")
+            sim.backend = "coppeliasim"
+            sim.simulator_version = "4.10.0 rev0"
+            return sim
+
+        with scripted_perception():
+            report = benchmark_evaluation.evaluate_matrix(
+                ("two_object_sort",), (0,), sim_factory=fake_coppelia_factory, sim_backend="coppeliasim",
+            )
+        self.assertEqual(report.environment["sim_backend"], "coppeliasim")
+        self.assertEqual(report.environment["simulator_version"], "4.10.0 rev0")
+        self.assertEqual(report.environment["physics_engine"], "mujoco")

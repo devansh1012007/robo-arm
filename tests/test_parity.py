@@ -1713,3 +1713,22 @@ class PyBulletFixtureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecordingSimVersionSnapshotTests(unittest.TestCase):
+    def test_version_survives_wrapped_sim_clearing_it_on_close(self):
+        class ClearingSim(FakeSim):
+            def __init__(self, scene):
+                super().__init__(scene, backend="coppeliasim")
+                self.physics_engine = "mujoco"
+                self.simulator_version = "4.10.0 rev0"
+
+            def close(self):
+                super().close()
+                self.simulator_version = None
+
+        raw = ClearingSim(make_scenario("two_object_sort", seed=0))
+        proxy = parity.RecordingSim(raw)
+        proxy.close()
+        self.assertIsNone(raw.simulator_version)
+        self.assertEqual(proxy.version, "4.10.0 rev0")

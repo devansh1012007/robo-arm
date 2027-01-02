@@ -1794,6 +1794,10 @@ class IKSeedingTests(unittest.TestCase):
             self.assertAlmostEqual(candidate.travel_rad, 0.3)
             self.assertAlmostEqual(candidate.joints[0], current[0] + 0.1)
             self.assertFalse(candidate.holding)   # nothing is held in this scene
+            sim.held = sim.objects[0]
+            held_candidate = sim._ik_candidate(sim._ee_pose()[0], sim._orientation, current)
+            self.assertTrue(held_candidate.holding)
+            sim.held = None
             client.fail_always["simIK.getObjectPose"] = Exception("gone")
             self.assertIsNone(sim._ik_candidate(sim._ee_pose()[0], sim._orientation, current))
         finally:
@@ -2028,6 +2032,23 @@ class GraspTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIs(self.sim.held, self.sim.objects[0])
 
+    def test_small_rise_below_threshold_is_not_split(self):
+        self._grasp_blue()
+        targets = self._recorded_moves()
+        result = self.sim.execute(Action("move", 40, 16, 6.0))   # 0.4 cm rise < 1.0 cm threshold
+        self.assertTrue(result.accepted, result.detail)
+        self.assertEqual(len(targets), 1)
+
+    def test_real_lift_failure_via_ik_bias_aborts_before_lateral_move(self):
+        self._grasp_blue()
+        grasp_xy = self.sim._ee_pose()[0][:2]
+        self.client.knobs["ik_position_bias_m"] = (0.05, 0.0, 0.0)
+        result = self.sim.execute(Action("move", 54, 8, 15))
+        self.assertFalse(result.accepted)
+        self.assertIn("exceeds 2.0 cm", result.detail)
+        # Arm never executed the lateral stage toward (54, 8)
+        self.assertLess(abs(self.sim._ee_pose()[0][0] - grasp_xy[0]), 0.10)
+
 
 class ScriptedEpisodeTests(unittest.TestCase):
     """The real ``evaluate_scenario`` on the fake: frames come from ``capture()`` and the
@@ -2215,6 +2236,56 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--host", result.stdout)
 
+class VersionAndLifecycleHardeningTests(unittest.TestCase):
+    def test_simulator_version_survives_reset_and_close(self):
+        sim, _client = _build()
+        self.assertEqual(sim.simulator_version, "4.10.0 rev0")
+        sim.reset()
+        self.assertEqual(sim.simulator_version, "4.10.0 rev0")
+        sim.close()
+        self.assertEqual(sim.simulator_version, "4.10.0 rev0")
+
+    def test_session_close_terms_context_and_clears_state_when_socket_close_fails(self):
+        closed_events = []
+
+        class BrokenSocket:
+            def close(self):
+                closed_events.append("socket")
+                raise RuntimeError("socket close failed")
+
+        class GoodContext:
+            def term(self):
+                closed_events.append("context")
+
+        session = cs._CoppeliaSession(client=SimpleNamespace(socket=BrokenSocket(), context=GoodContext()))
+        session._owns_client = True
+        session.sim = object()
+        session.simIK = object()
+        with self.assertRaisesRegex(RuntimeError, "socket close failed"):
+            session.close()
+        self.assertEqual(closed_events, ["socket", "context"])
+        self.assertFalse(session._owns_client)
+        self.assertIsNone(session.sim)
+        self.assertIsNone(session.simIK)
+
+    def test_release_grasp_clears_held_when_remove_objects_fails(self):
+        sim, client = _build()
+        try:
+            sim.held = sim.objects[0]
+            sim._grasp_constraint = sim._attach(sim.objects[0])
+            client.fail_on["sim.removeObjects"] = RuntimeError("remove failed")
+            with self.assertRaisesRegex(RuntimeError, "remove failed"):
+                sim._release_grasp()
+            self.assertIsNone(sim.held)
+            self.assertIsNone(sim._attached_body_id)
+            self.assertIsNotNone(sim._grasp_constraint)
+        finally:
+            sim.close()
+
+    def test_coppelia_smoke_uses_settings_host_default(self):
+        from roboarm.settings import COPPELIA_HOST_DEFAULT, COPPELIA_PORT_DEFAULT
+        self.assertEqual(coppelia_smoke.HOST_DEFAULT, COPPELIA_HOST_DEFAULT)
+        self.assertEqual(coppelia_smoke.PORT_DEFAULT, COPPELIA_PORT_DEFAULT)
 
 if __name__ == "__main__":
     unittest.main()
