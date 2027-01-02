@@ -86,9 +86,11 @@ def evaluate_matrix(scenarios: Iterable[str], seeds: Iterable[int], *,
     :func:`evaluate_scenario` call; both ``None`` (the default) keeps the
     default PyBullet simulator. ``environment`` records the resolved
     backend's static version metadata before any episode runs (an unknown
-    backend is rejected first): for ``coppeliasim`` that is the configured
-    engine and the remote API client version, with ``simulator_version``
-    ``None`` because the backend does not report the application version.
+    backend is rejected first): for ``coppeliasim`` that starts with the
+    configured engine, remote API client version, and ``simulator_version``
+    ``None``, and is augmented with the first non-empty live
+    ``simulator_version`` and ``physics_engine`` observed during episode
+    construction.
     """
     scenario_list = _as_nonempty_tuple(scenarios, "scenarios")
     seed_list = _as_nonempty_tuple(seeds, "seeds")

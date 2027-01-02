@@ -2236,11 +2236,6 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--host", result.stdout)
 
-
-if __name__ == "__main__":
-    unittest.main()
-
-
 class VersionAndLifecycleHardeningTests(unittest.TestCase):
     def test_simulator_version_survives_reset_and_close(self):
         sim, _client = _build()
@@ -2266,7 +2261,7 @@ class VersionAndLifecycleHardeningTests(unittest.TestCase):
         session._owns_client = True
         session.sim = object()
         session.simIK = object()
-        with self.assertRaisesRegex(RuntimeError, "socket.close"):
+        with self.assertRaisesRegex(RuntimeError, "socket close failed"):
             session.close()
         self.assertEqual(closed_events, ["socket", "context"])
         self.assertFalse(session._owns_client)
@@ -2291,3 +2286,6 @@ class VersionAndLifecycleHardeningTests(unittest.TestCase):
         from roboarm.settings import COPPELIA_HOST_DEFAULT, COPPELIA_PORT_DEFAULT
         self.assertEqual(coppelia_smoke.HOST_DEFAULT, COPPELIA_HOST_DEFAULT)
         self.assertEqual(coppelia_smoke.PORT_DEFAULT, COPPELIA_PORT_DEFAULT)
+
+if __name__ == "__main__":
+    unittest.main()

@@ -451,21 +451,27 @@ class _CoppeliaSession:
     def close(self) -> None:
         """Release the namespaces; a client the backend created is shut down, an injected one is left alone."""
         self._open = False
-        errors: list[str] = []
+        failures: list[tuple[str, Exception]] = []
         if self._owns_client and self.client is not None:
             try:
                 self.client.socket.close()
             except Exception as exc:
-                errors.append(f"socket.close: {type(exc).__name__}: {exc}")
+                failures.append(("socket.close", exc))
             try:
                 self.client.context.term()
             except Exception as exc:
-                errors.append(f"context.term: {type(exc).__name__}: {exc}")
+                failures.append(("context.term", exc))
             self._owns_client = False
         self.sim = self.simIK = None
-        if errors:
-            raise RuntimeError(f"closing the ZMQ remote API client for {self.host}:{self.port} failed: "
-                               + "; ".join(errors))
+        if failures:
+            if len(failures) == 1:
+                _, exc = failures[0]
+                detail = f"{type(exc).__name__}: {exc}"
+            else:
+                detail = "; ".join(f"{step}: {type(exc).__name__}: {exc}" for step, exc in failures)
+            raise RuntimeError(
+                f"closing the ZMQ remote API client for {self.host}:{self.port} failed: {detail}"
+            ) from failures[-1][1]
 
     # -- simulation lifecycle ---------------------------------------------------------
     @_remote
