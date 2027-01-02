@@ -20,6 +20,7 @@ from roboarm.intent import (
     choose_actions,
 )
 from roboarm.perception import _estimates_from_frame
+from roboarm import settings
 from roboarm.settings import load_local_env
 from roboarm.types import Action, ActionResult, CameraFrame, CameraInfo, ObjectEstimate, Observation
 
@@ -211,6 +212,19 @@ class HarnessHardeningTests(unittest.TestCase):
 
 
 class IntentHardeningTests(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        # Shield every test from ambient ROBOARM_MODEL_* values (shell env or CWD .env).
+        policy_vars = (
+            settings.MODEL_REQUEST_TIMEOUT_ENV,
+            settings.MODEL_REQUEST_MAX_ATTEMPTS_ENV,
+            settings.MODEL_REQUEST_BACKOFF_BASE_ENV,
+            settings.MODEL_REQUEST_BACKOFF_MAX_ENV,
+        )
+        patcher = patch.dict(os.environ, {name: "" for name in policy_vars})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_extract_choice_message_supports_text_block_lists(self):
         body = {
             "choices": [{

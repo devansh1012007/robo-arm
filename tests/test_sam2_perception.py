@@ -82,7 +82,6 @@ class Sam2PerceptionTests(unittest.TestCase):
 
         segmenter = Sam2Segmenter(checkpoint="/nonexistent/sam.pt")
         segmenter._generator = object()  # label_image must not need the stack
-        original = Sam2Segmenter.segment
 
         def fake_segment(self, rgb):
             return _Overlap().segment(rgb)
@@ -126,6 +125,64 @@ class Sam2PerceptionTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ROBOARM_SAM2_CHECKPOINT", None)
             self.assertTrue(str(find_checkpoint()).endswith("sam2.1_hiera_small.pt"))
+
+    def test_unknown_model_size_raises(self):
+        with self.assertRaises(ValueError):
+            find_checkpoint(model_size="nonexistent")
+        with self.assertRaises(ValueError):
+            Sam2Segmenter(model_size="base")
+
+    def test_segment_rejects_non_uint8_and_bad_shape_before_load(self):
+        seg = Sam2Segmenter("/nonexistent/sam2.pt")
+        with self.assertRaisesRegex(ValueError, "uint8"):
+            seg.segment(np.zeros((16, 16, 3), dtype=np.float32))
+        with self.assertRaisesRegex(ValueError, "HxWx3"):
+            seg.segment(np.zeros((16, 16), dtype=np.uint8))
+
+    def test_coerce_mask_guards_ndim_zero_dim_and_recomputes_resized_area(self):
+        from roboarm.perception_sam2 import _coerce_mask
+
+        with self.assertRaises(ValueError):
+            _coerce_mask(SamMask(np.ones((4, 4, 1), dtype=bool), 0.9, 16), (4, 4))
+        with self.assertRaises(ValueError):
+            _coerce_mask(SamMask(np.ones((0, 4), dtype=bool), 0.9, 0), (4, 4))
+        resized = _coerce_mask(SamMask(np.ones((4, 4), dtype=bool), 0.9, 16), (8, 8))
+        self.assertEqual(resized.mask.shape, (8, 8))
+        self.assertEqual(resized.area, 64)
+
+    def test_unsorted_overlapping_masks_still_paint_highest_score_first(self):
+        m_low = np.zeros((40, 40), dtype=bool)
+        m_low[2:18, 2:18] = True
+        m_high = np.zeros((40, 40), dtype=bool)
+        m_high[5:15, 5:15] = True
+
+        class UnsortedFake:
+            def segment(self, rgb):
+                return (SamMask(m_low, 0.4, int(m_low.sum())), SamMask(m_high, 0.95, int(m_high.sum())))
+
+        frame = _frame()
+        out = apply_sam2(frame, segmenter=UnsortedFake())
+        # Highest-score mask gets id 1 in the overlap region.
+        self.assertEqual(int(out.segmentation_ids[10, 10]), 1)
+        self.assertEqual(int(out.segmentation_ids[3, 3]), 2)
+
+    def test_sam2_provider_rejects_mismatched_mask_shape_and_filters_tiny_masks(self):
+        frame = _frame()
+        bad_mask = np.ones((4, 4), dtype=bool)
+        class _StubSeg:
+            def __init__(self, masks):
+                self._masks = masks
+            def segment(self, rgb):
+                return self._masks
+
+        bad_provider = Sam2Provider(segmenter=_StubSeg([SamMask(bad_mask, 0.9, 16)]))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            bad_provider.detect(frame, query=None)
+
+        tiny = np.zeros((40, 40), dtype=bool)
+        tiny[0:2, 0:2] = True
+        tiny_provider = Sam2Provider(segmenter=_StubSeg([SamMask(tiny, 0.9, 4)]))
+        self.assertEqual(tiny_provider.detect(frame, query=None), ())
 
 
 if __name__ == "__main__":

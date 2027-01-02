@@ -49,22 +49,32 @@ class Wave3EvaluationTests(unittest.TestCase):
             backend = "fake-sim"
             physics_engine = "fake-engine"
             simulator_version = "9.9"
-            objects = (SimpleNamespace(object_id="blue-cube", body_id=1),)
-            held = None
 
-            def capture(self):
-                raise RuntimeError("stop after capture")
+        fake_ep = SimpleNamespace(
+            scenario="two_object_sort",
+            seed=0,
+            success=True,
+            failure_reason=None,
+            error_cm=0.2,
+            actions_executed=1,
+            duration_s=0.05,
+        )
 
-            def close(self):
-                pass
+        def fake_evaluate_scenario(scenario_name, *, sim_factory=None, **kwargs):
+            # Invoke the wrapped sim_factory so evaluate_matrix observes live metadata.
+            sim_factory(SimpleNamespace(name=scenario_name), gui=False)
+            return fake_ep
 
-        with patch.dict(os.environ, {"ROBOARM_SIM_BACKEND": "coppeliasim"}, clear=False):
-            with self.assertRaisesRegex(RuntimeError, "stop after capture"):
-                bench_eval.evaluate_matrix(
-                    ("two_object_sort",),
-                    (0,),
-                    sim_factory=lambda _s, gui=False: StubSim(),
-                )
+        with patch.dict(os.environ, {"ROBOARM_SIM_BACKEND": "coppeliasim"}, clear=False),              patch.object(bench_eval, "evaluate_scenario", side_effect=fake_evaluate_scenario):
+            report = bench_eval.evaluate_matrix(
+                ("two_object_sort",),
+                (0,),
+                sim_factory=lambda _s, gui=False: StubSim(),
+            )
+        self.assertEqual(report.environment["sim_backend"], "fake-sim")
+        self.assertNotEqual(report.environment["sim_backend"], "coppeliasim")
+        self.assertEqual(report.environment["physics_engine"], "fake-engine")
+        self.assertEqual(report.environment["simulator_version"], "9.9")
 
     def test_live_evaluation_rejects_bool_seeds(self):
         with tempfile.TemporaryDirectory() as tmp:

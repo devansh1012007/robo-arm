@@ -58,34 +58,59 @@ class SamMask:
         return (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
 
 
+def _model_config(model_size: str) -> tuple[str, str]:
+    if model_size not in MODEL_CONFIGS:
+        raise ValueError(
+            f"unknown SAM 2.1 model_size {model_size!r}; "
+            f"expected one of: {', '.join(sorted(MODEL_CONFIGS))}"
+        )
+    return MODEL_CONFIGS[model_size]
+
+
+def _validate_rgb(rgb) -> np.ndarray:
+    image = np.asarray(rgb)
+    if image.ndim != 3 or image.shape[2] not in (3, 4) or image.shape[0] == 0 or image.shape[1] == 0:
+        raise ValueError(f"rgb frame must be non-empty HxWx3 (or HxWx4), got shape {image.shape}")
+    if image.dtype != np.uint8:
+        raise ValueError(f"rgb frame must have dtype uint8, got {image.dtype}")
+    return image
+
+
 def find_checkpoint(explicit=None, *, model_size="small") -> Path:
     """Resolve the SAM 2.1 checkpoint path (explicit > env > repo cache)."""
+    filename, _ = _model_config(model_size)
     if explicit:
         return Path(explicit).expanduser()
     env_value = os.environ.get(CHECKPOINT_ENV, "").strip()
     if env_value:
         return Path(env_value).expanduser()
-    filename = MODEL_CONFIGS.get(model_size, MODEL_CONFIGS["small"])[0]
     return _DEFAULT_CACHE_DIR / filename
 
 
 def _coerce_mask(item, shape) -> SamMask:
     """Normalise a SAM generator dict (or SamMask-like object) to SamMask."""
+    if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0:
+        raise ValueError(f"target mask shape must be positive (H, W), got {shape!r}")
     if isinstance(item, dict):
         mask = np.asarray(item["segmentation"]).astype(bool)
         score = float(item.get("predicted_iou", item.get("score", 1.0)))
-        area = int(item.get("area", int(mask.sum())))
+        area = item.get("area")
     else:
         mask = np.asarray(item.mask).astype(bool)
         score = float(getattr(item, "score", 1.0))
-        area = int(getattr(item, "area", int(mask.sum())))
+        area = getattr(item, "area", None)
+    if mask.ndim != 2 or mask.shape[0] == 0 or mask.shape[1] == 0:
+        raise ValueError(f"SAM mask must be a non-empty 2D array, got shape {mask.shape}")
+    resized = False
     if mask.shape != shape:
         # Nearest-neighbour resize via index sampling (generator already
         # returns frame-sized masks; this only guards mismatched inputs).
-        rows = (np.arange(shape[0]) * mask.shape[0] / shape[0]).astype(int)
-        cols = (np.arange(shape[1]) * mask.shape[1] / shape[1]).astype(int)
+        rows = (np.arange(shape[0]) * mask.shape[0] // shape[0]).astype(int)
+        cols = (np.arange(shape[1]) * mask.shape[1] // shape[1]).astype(int)
         mask = mask[np.ix_(rows, cols)]
-    return SamMask(mask=mask, score=score, area=area)
+        resized = True
+    computed_area = int(mask.sum()) if (resized or area is None) else int(area)
+    return SamMask(mask=mask, score=score, area=computed_area)
 
 
 class Sam2Segmenter:
@@ -122,7 +147,7 @@ class Sam2Segmenter:
                 "SAM 2.1 segmentation needs the optional stack: "
                 "pip install -r requirements-sam2.txt "
                 f"(missing: {exc.name})") from exc
-        config = MODEL_CONFIGS.get(self.model_size, MODEL_CONFIGS["small"])[1]
+        _, config = _model_config(self.model_size)
         model = build_sam2(config, str(self.checkpoint), device=self.device)
         # sam2 1.1: the automatic generator takes the SAM2Base model itself
         # (it builds its SAM2ImagePredictor internally), not a predictor.
@@ -135,12 +160,10 @@ class Sam2Segmenter:
         )
 
     def segment(self, rgb) -> tuple[SamMask, ...]:
-        """Automatic RGB mask proposals for one HxWx3 uint8 frame."""
+        """Automatic RGB mask proposals for one HxWx3 (or HxWx4) uint8 frame."""
+        image = _validate_rgb(rgb)
         self._load()
-        image = np.asarray(rgb)
-        if image.ndim != 3 or image.shape[2] < 3:
-            raise ValueError(f"rgb frame must be HxWx3, got shape {image.shape}")
-        raw = self._generator.generate(np.ascontiguousarray(image[:, :, :3].astype(np.uint8)))
+        raw = self._generator.generate(np.ascontiguousarray(image[:, :, :3]))
         masks = [_coerce_mask(item, image.shape[:2]) for item in raw]
         kept = [m for m in masks if m.area >= self.min_area_px and m.mask.any()]
         kept.sort(key=lambda m: m.score, reverse=True)
@@ -152,9 +175,13 @@ class Sam2Segmenter:
         Painted highest-score first on unpainted pixels only, so overlaps
         belong to the most confident mask. Ids are 1..N proposal indices.
         """
-        image = np.asarray(rgb)
+        image = _validate_rgb(rgb)
+        masks = tuple(sorted(
+            (_coerce_mask(m, image.shape[:2]) for m in self.segment(image)),
+            key=lambda m: m.score,
+            reverse=True,
+        ))
         labels = np.full(image.shape[:2], -1, dtype=np.int32)
-        masks = self.segment(image)
         for index, proposal in enumerate(masks, start=1):
             region = proposal.mask & (labels < 0)
             labels[region] = index
@@ -190,10 +217,15 @@ def apply_sam2(frame, segmenter=None, *, checkpoint=None, model_size="small",
 
 def _label_image_for(segmenter, rgb):
     """Label image from any segmenter exposing segment() (or label_image())."""
+    image = _validate_rgb(rgb)
     if hasattr(segmenter, "label_image"):
-        return segmenter.label_image(rgb)
-    labels = np.full(rgb.shape[:2], -1, dtype=np.int32)
-    masks = tuple(_coerce_mask(m, rgb.shape[:2]) for m in segmenter.segment(rgb))
+        return segmenter.label_image(image)
+    masks = tuple(sorted(
+        (_coerce_mask(m, image.shape[:2]) for m in segmenter.segment(image)),
+        key=lambda m: m.score,
+        reverse=True,
+    ))
+    labels = np.full(image.shape[:2], -1, dtype=np.int32)
     for index, proposal in enumerate(masks, start=1):
         labels[proposal.mask & (labels < 0)] = index
     return labels, masks

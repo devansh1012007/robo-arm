@@ -98,8 +98,8 @@ def main(sim=None, *, host: str | None = None, port: int | None = None, engine: 
 
 def _parse_args(argv=None):
     parser = argparse.ArgumentParser(description="CoppeliaSim backend smoke check (needs a running CoppeliaSim 4.10).")
-    parser.add_argument("--host", default=None, help="ZMQ remote API host (default: ROBOARM_COPPELIA_HOST or %(const)s)")
-    parser.add_argument("--port", type=int, default=None, help="ZMQ remote API port (default: ROBOARM_COPPELIA_PORT)")
+    parser.add_argument("--host", default=None, help=f"ZMQ remote API host (default: ROBOARM_COPPELIA_HOST or {HOST_DEFAULT})")
+    parser.add_argument("--port", type=int, default=None, help=f"ZMQ remote API port (default: ROBOARM_COPPELIA_PORT or {PORT_DEFAULT})")
     parser.add_argument("--engine", choices=ENGINES, default=None, help="physics engine (default: ROBOARM_COPPELIA_ENGINE or mujoco)")
     return parser.parse_args(argv)
 

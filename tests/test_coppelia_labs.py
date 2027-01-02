@@ -225,17 +225,33 @@ class DualArmLabSpecTests(unittest.TestCase):
 
 
 class DockerConfigTests(unittest.TestCase):
-    def test_single_stage_dockerfile_uses_coppeliasim_and_no_pybullet(self) -> None:
+    def test_single_stage_dockerfile_is_pinned_non_root_and_no_pybullet(self) -> None:
         dockerfile_path = REPO_ROOT / "docker" / "Dockerfile"
         self.assertTrue(dockerfile_path.is_file())
         self.assertFalse((REPO_ROOT / "Dockerfile").exists())
         dockerfile = dockerfile_path.read_text(encoding="utf-8")
         from_lines = [line for line in dockerfile.splitlines() if line.strip().startswith("FROM ")]
         self.assertEqual(len(from_lines), 1, f"expected single-stage Dockerfile, got: {from_lines}")
-        self.assertIn("COPPELIASIM_BASE_IMAGE", from_lines[0])
+        self.assertNotIn(":latest", dockerfile)
+        self.assertIn("@sha256:", dockerfile)
+        self.assertIn("CoppeliaSim_Edu_V4_10_0_rev0_Ubuntu22_04.tar.xz", dockerfile)
+        self.assertIn("sha256sum -c -", dockerfile)
+        self.assertIn("USER roboarm", dockerfile)
+        self.assertNotIn("compgen", dockerfile)
+        self.assertIn("install_wheelhouse.sh", dockerfile)
         self.assertIn("requirements-coppelia.txt", dockerfile)
         self.assertNotIn("requirements-pybullet.txt", dockerfile)
         self.assertIn("EXPOSE 23000", dockerfile)
+
+    def test_dockerignore_excludes_secrets_and_artifacts(self) -> None:
+        dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn("**/.env", dockerignore)
+        self.assertIn("**/.env.*", dockerignore)
+        self.assertIn("!.env.example", dockerignore)
+        self.assertIn("**/__pycache__", dockerignore)
+        self.assertIn("**/*.pt", dockerignore)
+        self.assertIn("artifacts", dockerignore)
+        self.assertIn("benchmarks/upstream", dockerignore)
 
     def test_docker_compose_lives_in_docker_dir_and_targets_docker_dockerfile(self) -> None:
         compose_path = REPO_ROOT / "docker" / "docker-compose.yml"
@@ -244,6 +260,9 @@ class DockerConfigTests(unittest.TestCase):
         compose = compose_path.read_text(encoding="utf-8")
         self.assertIn("context: ..", compose)
         self.assertIn("dockerfile: docker/Dockerfile", compose)
+        self.assertNotIn(":latest", compose)
+        self.assertIn("@sha256:", compose)
+        self.assertIn("../artifacts:/app/artifacts", compose)
 
     def test_entrypoint_syntax_is_valid(self) -> None:
         entrypoint = REPO_ROOT / "docker" / "entrypoint.sh"

@@ -25,14 +25,15 @@ import numpy as np
 from coppeliasim_zmqremoteapi_client import RemoteAPIClient
 
 HOST, PORT = "127.0.0.1", 23000
-CS_DIR = os.environ.get(
-    "COPPELIASIM_DIR", "/home/devansh/CoppeliaSim_Edu_V4_10_0_rev0_Ubuntu22_04")
-PANDA_PATH = CS_DIR + "/models/robots/non-mobile/FrankaEmikaPanda.ttm"
+CS_DIR = (
+    os.environ.get("COPPELIASIM_DIR")
+    or os.environ.get("ROBOARM_COPPELIASIM_ROOT")
+    or str(Path.home() / "CoppeliaSim_Edu_V4_10_0_rev0_Ubuntu22_04")
+)
+PANDA_PATH = os.path.join(CS_DIR, "models/robots/non-mobile/FrankaEmikaPanda.ttm")
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
-CAPTURE_PY = (str(SCRIPT_DIR / "capture_gui.py")
-              if (SCRIPT_DIR / "capture_gui.py").exists()
-              else "/tmp/opencode/roboarm-deploy/capture_gui.py")
+CAPTURE_PY = str(SCRIPT_DIR / "capture_gui.py")
 OUT_DIR = str(REPO_ROOT / "artifacts" / "deploy" / "spike")
 FRAMES_DIR = OUT_DIR + "/frames"
 
@@ -471,10 +472,9 @@ class Spike:
         path = os.path.join(FRAMES_DIR, name)
         env = dict(os.environ)
         env.setdefault("DISPLAY", ":0")
-        env.setdefault("XAUTHORITY", "/run/user/1000/.mutter-Xwaylandauth.AKWZ03")
-        env.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
+        window_filter = os.environ.get("SPIKE_WINDOW_TITLE", "aws_robomaker")
         try:
-            out = subprocess.run([sys.executable, CAPTURE_PY, "--contains", "aws_robomaker",
+            out = subprocess.run([sys.executable, CAPTURE_PY, "--contains", window_filter,
                                   "--out", path], env=env, capture_output=True, text=True, timeout=40)
             last = (out.stdout.strip().splitlines() or [""])[-1]
             log("CAPTURE", name, last[:220])

@@ -41,39 +41,61 @@ class TestWave3Sanitize(unittest.TestCase):
 
     def test_credential_assignment_fast_skip_edge_cases(self):
         planted = "planted-value-12345"
-        # Escaped quote + whitespace before separator + secret key right at 64-char limit.
-        spaced = '   "api_key"    :    "' + planted + '"'
-        self.assertEqual(sanitize(spaced), '   "api_key"    :    "[REDACTED]"')
-        # Long prefix before a key padded with spaces before ':'.
-        padded = "x" * 5000 + "   token" + (" " * 40) + f"= {planted}"
-        self.assertEqual(
-            sanitize(padded),
-            "x" * 5000 + "   token" + (" " * 40) + "= [REDACTED]",
-        )
-        # Escaped JSON key/value pair.
-        escaped = r'\"secret\":\"' + planted + r'\"'
-        self.assertEqual(sanitize(escaped), r'\"secret\":\"[REDACTED]\"')
-        # Exact 64-char key starting with secret substring.
-        key64 = "token" + "z" * 59
-        self.assertEqual(len(key64), 64)
-        self.assertEqual(sanitize(f"{key64}={planted}"), f"{key64}=[REDACTED]")
-        # Nested assignment inside a benign key's quoted value.
-        nested = f'{{"note": "api_key={planted}"}}'
-        self.assertEqual(sanitize(nested), '{"note": "api_key=[REDACTED]"}')
-        # URL without userinfo or with userinfo.
-        self.assertEqual(sanitize("no-scheme-here"), "no-scheme-here")
-        self.assertEqual(
-            sanitize(f"https://user:{planted}@example.com/path"),
-            "https://user:[REDACTED]@example.com/path",
-        )
+        with patch.dict("os.environ", {}, clear=True):
+            # Escaped quote + whitespace before separator + secret key right at 64-char limit.
+            spaced = '   "api_key"    :    "' + planted + '"'
+            self.assertEqual(sanitize(spaced), '   "api_key"    :    "[REDACTED]"')
+            # Long prefix before a key padded with spaces before ':'.
+            padded = "x" * 5000 + "   token" + (" " * 40) + f"= {planted}"
+            self.assertEqual(
+                sanitize(padded),
+                "x" * 5000 + "   token" + (" " * 40) + "= [REDACTED]",
+            )
+            # Escaped JSON key/value pair.
+            escaped = r'\"secret\":\"' + planted + r'\"'
+            self.assertEqual(sanitize(escaped), r'\"secret\":\"[REDACTED]\"')
+            # Exact 64-char key starting with secret substring.
+            key64 = "token" + "z" * 59
+            self.assertEqual(len(key64), 64)
+            self.assertEqual(sanitize(f"{key64}={planted}"), f"{key64}=[REDACTED]")
+            # Nested assignment inside a benign key's quoted value.
+            nested = f'{{"note": "api_key={planted}"}}'
+            self.assertEqual(sanitize(nested), '{"note": "api_key=[REDACTED]"}')
+            # URL without userinfo or with userinfo.
+            self.assertEqual(sanitize("no-scheme-here"), "no-scheme-here")
+            self.assertEqual(
+                sanitize(f"https://user:{planted}@example.com/path"),
+                "https://user:[REDACTED]@example.com/path",
+            )
+
+    def test_xdg_session_class_does_not_redact_url_username(self):
+        planted = "planted-value-12345"
+        env = {
+            "XDG_SESSION_CLASS": "user",
+            "XDG_SESSION_TYPE": "wayland",
+            "GDMSESSION": "ubuntu",
+            "DESKTOP_SESSION": "ubuntu",
+            "XDG_API_KEY": "xdg-real-secret-999",
+            "QT_SECRET_TOKEN": "qt-real-secret-888",
+        }
+        with patch.dict("os.environ", env, clear=True):
+            self.assertEqual(
+                sanitize(f"https://user:{planted}@example.com/ubuntu"),
+                "https://user:[REDACTED]@example.com/ubuntu",
+            )
+            self.assertEqual(
+                sanitize("leaked xdg-real-secret-999 and qt-real-secret-888"),
+                "leaked [REDACTED] and [REDACTED]",
+            )
 
     def test_sanitize_base_exception_redacts_message_instead_of_dict(self):
         class CustomError(RuntimeError):
             pass
 
-        err = CustomError("request failed with api_key=supersecret12345")
-        err.extra_detail = "some-attr"
-        result = sanitize(err)
+        with patch.dict("os.environ", {}, clear=True):
+            err = CustomError("request failed with api_key=supersecret12345")
+            err.extra_detail = "some-attr"
+            result = sanitize(err)
         self.assertIsInstance(result, str)
         self.assertIn("request failed with api_key=[REDACTED]", result)
         self.assertNotIn("supersecret12345", result)
@@ -88,7 +110,8 @@ class TestWave3Sanitize(unittest.TestCase):
             "access key": "secret-3",
             "normal field": "keep-me",
         }
-        cleaned = sanitize(payload)
+        with patch.dict("os.environ", {}, clear=True):
+            cleaned = sanitize(payload)
         self.assertEqual(cleaned["api key"], "[REDACTED]")
         self.assertEqual(cleaned["private key"], "[REDACTED]")
         self.assertEqual(cleaned["access key"], "[REDACTED]")

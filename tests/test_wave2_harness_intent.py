@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from roboarm import cli, harness, intent
+from roboarm import cli, harness, intent, settings
 from roboarm.run_logging.session import RunLogger
 from roboarm.types import Action, CameraFrame, CameraInfo, ObjectEstimate, Observation
 from roboarm.verification import PlacementVerification
@@ -70,6 +70,19 @@ class _MinimalSim:
 
 
 class Wave2IntentTests(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        # Shield every test from ambient ROBOARM_MODEL_* values (shell env or CWD .env).
+        policy_vars = (
+            settings.MODEL_REQUEST_TIMEOUT_ENV,
+            settings.MODEL_REQUEST_MAX_ATTEMPTS_ENV,
+            settings.MODEL_REQUEST_BACKOFF_BASE_ENV,
+            settings.MODEL_REQUEST_BACKOFF_MAX_ENV,
+        )
+        patcher = patch.dict("os.environ", {name: "" for name in policy_vars})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent.urllib.request, "urlopen")
     def test_duplicate_keys_in_outer_envelope_rejected_and_traced(self, urlopen):

@@ -3,8 +3,9 @@
 ## Purpose and non-claims
 
 This document records how RoboArm's two simulator backends compare. PyBullet
-(`roboarm/sim.py`) is the default; CoppeliaSim is an additive, optional backend
-selected with `--sim-backend coppeliasim` (`roboarm/coppelia_sim.py`). The
+(`roboarm/backends/pybullet/sim.py`, shim `roboarm/sim.py`) is the default;
+CoppeliaSim is an additive, optional backend selected with `--sim-backend
+coppeliasim` (`roboarm/backends/coppelia/sim.py`, shim `roboarm/coppelia_sim.py`). The
 comparison is an **engineering
 parity check**, not a leaderboard:
 
@@ -129,13 +130,13 @@ identical on every backend in the comparability track and live in code:
 
 | Threshold | Value | Source |
 | --- | --- | --- |
-| Move acceptance | position error <= 2 cm and orientation error <= 10 degrees | `TableSim.move_tolerance_m`, `move_orientation_tolerance_deg` (`roboarm/sim.py`); the same values in `roboarm/coppelia_sim.py` |
-| Move effort | up to 4 IK rounds, each with up to 3 settle blocks of 180 steps; a round stalls below 0.1 cm improvement. Per commanded move on every backend; CoppeliaSim executes a lateral move that raises a held object as two such moves (see "Known differences"), so that action's worst case is 24 blocks / 18 s against 12 blocks / 9 s | `roboarm/sim.py`, `roboarm/coppelia_sim.py` |
+| Move acceptance | position error <= 2 cm and orientation error <= 10 degrees | `TableSim.move_tolerance_m`, `move_orientation_tolerance_deg` (`roboarm/backends/pybullet/sim.py`, shim `roboarm/sim.py`); the same values in `roboarm/backends/coppelia/sim.py` |
+| Move effort | up to 4 IK rounds, each with up to 3 settle blocks of 180 steps; a round stalls below 0.1 cm improvement. Per commanded move on every backend; CoppeliaSim executes a lateral move that raises a held object as two such moves (see "Known differences"), so that action's worst case is 24 blocks / 18 s against 12 blocks / 9 s | `roboarm/backends/pybullet/sim.py`, `roboarm/backends/coppelia/sim.py` |
 | Fingertip clearance | at least 0.2 cm above the table | `TableSim.min_tip_clearance_cm` |
 | Stationarity | at most 0.03 m/s linear and 0.5 rad/s angular after a 120-step settle | `roboarm/verification.py` |
 | Placement XY distance | 3 cm (`strict`, harness) or 5 cm (`catalog`, scripted baseline) | `STRICT_PLACEMENT_TOLERANCE_CM`, `CATALOG_PLACEMENT_TOLERANCE_CM` |
 | Placement height | object bottom within 1.5 cm of the table surface | `height_tolerance_cm` in `roboarm/verification.py` |
-| Time step | 1/240 s | `roboarm/sim.py`; `roboarm/coppelia_sim.py` sets `floatparam_simulation_time_step` to the same value |
+| Time step | 1/240 s | `roboarm/backends/pybullet/sim.py`; `roboarm/backends/coppelia/sim.py` sets `floatparam_simulation_time_step` to the same value |
 
 **Characterization tolerances** belong to the parity test. They describe how
 far two backends may drift before the difference is worth investigating; they

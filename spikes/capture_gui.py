@@ -58,8 +58,10 @@ def grab(display, win, w, h):
     bpp = len(data) // max(1, w * h)
     if bpp == 3:
         return Image.frombytes("RGB", (w, h), data, "raw", "BGR")
-    img = Image.frombytes("RGBA", (w, h), data, "raw", "BGRA")
-    return img.convert("RGB")
+    if bpp == 4:
+        img = Image.frombytes("RGBA", (w, h), data, "raw", "BGRA")
+        return img.convert("RGB")
+    raise ValueError(f"unsupported X11 bytes-per-pixel={bpp} for {w}x{h} image")
 
 
 def main():
@@ -69,14 +71,19 @@ def main():
     args = ap.parse_args()
 
     disp = Xlib.display.Display(os.environ.get("DISPLAY", ":0"))
-    win, name, geom = find_window(disp, args.contains)
-    if win is None:
-        win = disp.screen().root
-        geom = win.get_geometry()
-        name = "<root>"
-    w, h = geom.width, geom.height
-    img = grab(disp, win, w, h)
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    try:
+        win, name, geom = find_window(disp, args.contains)
+        if win is None:
+            win = disp.screen().root
+            geom = win.get_geometry()
+            name = "<root>"
+        w, h = geom.width, geom.height
+        img = grab(disp, win, w, h)
+    finally:
+        disp.close()
+    parent = os.path.dirname(os.path.abspath(args.out))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     img.save(args.out, "PNG")
     small = img.resize((max(1, w // 16), max(1, h // 16)))
     px = list(small.getdata())

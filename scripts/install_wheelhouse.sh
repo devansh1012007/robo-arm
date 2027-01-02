@@ -111,6 +111,9 @@ case "${BACKEND}" in
     REQ_FILES=("${REPO_ROOT}/requirements-perception.txt")
     ;;
   all)
+    # Intentionally includes optional requirements-perception.txt (torch/transformers/pillow)
+    # so air-gapped and Docker offline builds can mirror the full dependency set in one
+    # command. Use --backend coppelia or --backend pybullet for lightweight core installs.
     REQ_FILES=(
       "${REPO_ROOT}/requirements-pybullet.txt"
       "${REPO_ROOT}/requirements-coppelia.txt"

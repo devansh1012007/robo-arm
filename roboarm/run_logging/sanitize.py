@@ -286,6 +286,36 @@ _CREDENTIAL_PATH_RE = re.compile(
 )
 
 
+# Exact allowlist of non-secret desktop/session metadata environment variables
+# whose names happen to contain hints like SESSION (e.g. XDG_SESSION_CLASS=user
+# on stock systemd desktops). Using an exact set rather than blanket prefixes
+# ensures real secrets such as XDG_API_KEY or QT_SECRET_TOKEN are still redacted.
+_NON_SECRET_ENV_NAMES = frozenset({
+    "XDG_SESSION_CLASS",
+    "XDG_SESSION_TYPE",
+    "XDG_SESSION_DESKTOP",
+    "XDG_SESSION_ID",
+    "XDG_SESSION_PATH",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SEAT",
+    "XDG_SEAT_PATH",
+    "XDG_VTNR",
+    "DESKTOP_SESSION",
+    "GDMSESSION",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DBUS_SESSION_BUS_PID",
+    "KDE_SESSION_UID",
+    "SESSION_MANAGER",
+    "SESSION_TYPE",
+    "XSESSION_ICON",
+    "CINNAMON_SESSION_ID",
+    "MATE_DESKTOP_SESSION_ID",
+    "GNOME_DESKTOP_SESSION_ID",
+    "TERM_SESSION_ID",
+    "SHELL_SESSION_ID",
+})
+
+
 def _secret_values() -> list[str]:
     # Derived at use time (issue #117), mirroring session.py: a renamed
     # settings.API_KEY_ENV with no credential hint substring (e.g.
@@ -293,10 +323,15 @@ def _secret_values() -> list[str]:
     secret_env_names = {settings.API_KEY_ENV, *_EXTRA_SECRET_ENV_NAMES}
     values: set[str] = set()
     for name, value in os.environ.items():
+        if not value or len(value) < 4:
+            continue
+        if name in secret_env_names:
+            values.add(value)
+            continue
         upper = name.upper()
-        if value and len(value) >= 4 and (
-            name in secret_env_names or any(hint in upper for hint in _SECRET_ENV_HINTS)
-        ):
+        if upper in _NON_SECRET_ENV_NAMES:
+            continue
+        if any(hint in upper for hint in _SECRET_ENV_HINTS):
             values.add(value)
     return sorted(values, key=len, reverse=True)
 

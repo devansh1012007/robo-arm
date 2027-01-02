@@ -675,6 +675,10 @@ class Sam2Provider(DetectorProvider):
         regions = []
         for proposal in segmenter.segment(rgb):
             mask = np.asarray(proposal.mask).astype(bool)
+            if mask.ndim != 2 or mask.shape != rgb.shape[:2]:
+                raise ValueError(
+                    f"SAM 2.1 mask shape {mask.shape} does not match RGB frame {rgb.shape[:2]}"
+                )
             if int(mask.sum()) < _MIN_SEGMENTED_PX:
                 continue
             color = _color_attr(rgb, mask)
