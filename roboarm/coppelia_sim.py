@@ -17,15 +17,51 @@ conversion happens anywhere.
 * The remote client package is imported lazily inside :meth:`_CoppeliaSession.connect`,
   so ``import roboarm.coppelia_sim`` succeeds without it (CI installs neither the
   package nor the application).  The PyBullet backend remains the default.
+
+Three measured properties of the native ``FrankaEmikaPanda.ttm`` (4.10.0 rev0) shape the
+robot placement, the IK and the reported end-effector frame:
+
+* **Root placement.**  The model's root is the centre of its base pedestal, 4.13 cm
+  behind and 7.0 cm above joint 1's origin (joint 2 sits at root + (0.0413, 0, 0.263)
+  where pybullet_data's ``panda.urdf`` has it at base + (0, 0, 0.333)).  The model is
+  therefore placed at :data:`ROBOT_ROOT_M`, which puts joint 2 where the URDF puts it:
+  the pedestal stands on the table and forward kinematics at :data:`HOME_JOINTS` gives
+  PyBullet's EE position (0.402, -0.400, 1.056) to within 0.1 cm.
+* **IK seeding.**  The model carries the real Panda joint intervals (tighter than the
+  URDF's), and a damped-least-squares solve seeded from the home pose converges to a
+  branch with joints 2 and 7 pinned at their limits, 3-16 cm short of the target, for
+  most of the catalog's targets.  Every IK round therefore solves from several seeds
+  (:data:`IK_SEEDS`, the current joints, the home pose and the previous accepted
+  solution) and keeps the candidate that converged and stays clear of the joint limits,
+  moving the arm least from its current joints while the gripper is empty and taking the
+  widest limit margin while an object is held (see :class:`IKCandidate`).
+* **EE frame.**  The EE dummy has the hand frame's orientation.  :meth:`CoppeliaTableSim.read_state`
+  reports ``ee_quaternion_xyzw`` in PyBullet's EE-link frame convention -- the EE dummy's
+  orientation composed with a 180 degree rotation about the approach axis
+  (:data:`EE_PYBULLET_FRAME_QUATERNION`) -- at every pose reached through the IK, so a reached
+  move target reads the same orientation (1, 0, 0, 0) as the PyBullet backend's
+  ``panda_grasptarget``.  The composition only fixes the axis directions of the dummy's frame;
+  it does not make joint-space values comparable: the native model's joint zero conventions
+  differ from the URDF's, so ``HOME_JOINTS`` puts its wrist about 45 degrees off PyBullet's and
+  the home-pose quaternion is about 135 degrees from the PyBullet backend's (measured on
+  4.10.0 rev0).  ``joint_positions_rad`` and the home-pose orientation are therefore
+  backend-specific; only a reached pose's ``ee_quaternion_xyzw`` is.  Control, the move gate
+  and the fingertip guard keep using the EE dummy's own orientation.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import functools
+import glob
 import math
 import os
+from pathlib import Path
+import shutil
+import signal
 import socket
+import subprocess
 import time
+import warnings
 
 import numpy as np
 
@@ -47,27 +83,58 @@ DEFAULT_PORT = COPPELIA_PORT_DEFAULT
 PORT_CHECK_TIMEOUT_S = 2.0          # TCP probe; the 2.0.4 REQ socket would otherwise block forever
 RECEIVE_TIMEOUT_MS = 30_000         # ms; client.socket.RCVTIMEO for clients the backend creates
 STOP_TIMEOUT_S = 10.0               # wait for sim.simulation_stopped after stopSimulation()
+AUTO_LAUNCH_TIMEOUT_S = 30.0        # wait for an auto-launched CoppeliaSim ZMQ port to open
+AUTO_LAUNCH_POLL_INTERVAL_S = 0.25  # poll interval while waiting for auto-launch
+AUTO_LAUNCH_TERM_TIMEOUT_S = 5.0    # wait for SIGTERM before escalating to SIGKILL
 CLIENT_PACKAGE = "coppeliasim_zmqremoteapi_client"
 INSTALL_HINT = ("Install requirements-coppelia.txt (coppeliasim-zmqremoteapi-client==2.0.4) "
                 "and start CoppeliaSim Edu 4.10.0 rev0 with its ZMQ remote API to use the CoppeliaSim backend")
 
 ENGINES = {"mujoco": 4, "bullet": 0}   # lower-case canonical names -> raw sim.intparam_dynamic_engine values (4.10.0 rev0)
 TIME_STEP_S = 1 / 240
-HOME_JOINTS = (0.0, -0.5, 0.0, -2.3, 0.0, 1.8, 0.8)   # TableSim._reset_arm initial pose
+HOME_JOINTS = (0.0, -0.5, 0.0, -2.3, 0.0, 1.8, 0.8)   # TableSim._reset_arm initial pose; the same joint
+                                                       # vector as PyBullet's, NOT the same wrist orientation
+                                                       # (the native model's joint zeros differ from the URDF's)
 ARM_MAX_FORCE_N = 120.0
 FINGER_MAX_FORCE_N = 40.0
 GRIPPER_OPEN_M = 0.04
 GRIPPER_CLOSED_M = 0.0
-RESET_SETTLE_S = 0.25       # TableSim._reset_arm steps 60 x 1/240 s
+RESET_SETTLE_S = 0.25       # TableSim._reset_arm steps 60 x 1/240 s: one home-settle block
+RESET_SETTLE_MAX_S = 0.75   # the home pose is settled in blocks for at most this long
+RESET_JOINT_TOLERANCE_RAD = 0.02   # home is reached when every arm joint is this close to HOME_JOINTS
 MOVE_BLOCK_S = 0.75         # TableSim move settle block: 180 steps
+LIFT_FIRST_MIN_RISE_M = 0.01   # a move while holding that raises the EE by at least this lifts in place first ...
+LIFT_FIRST_MIN_LATERAL_M = 0.005   # ... unless the target is (nearly) straight above the EE: that move already is the lift
 GRIPPER_SETTLE_S = 0.5      # TableSim gripper settle: 120 steps
 IK_METHOD = "method_damped_least_squares"
 IK_DAMPING = 0.1
 IK_MAX_ITERATIONS = 200
+# Every IK round solves from the current joints, the previous accepted solution, HOME_JOINTS and
+# these fixed seeds, then keeps the best candidate (IKCandidate.rank).  The seeds differ in the
+# wrist: seeded with joint 7 above zero (HOME_JOINTS has 0.8) the damped least squares walks
+# joint 7 up to its limit and stops 3-16 cm short of most catalog targets, whereas a wrist at
+# zero or unwound to -1.5 rad converges exactly (measured on 4.10.0 rev0 over the catalog).
+IK_SEEDS = (
+    (0.0, 1.0, 0.0, -2.3, 0.0, 1.8, 0.0),     # shoulder forward, wrist at zero: the widest limit margins
+    (0.0, -0.5, 0.0, -2.3, 0.0, 1.8, -1.5),   # wrist unwound: converges where the others saturate
+)
+IK_SOLVE_TOLERANCE_M = 0.01              # a candidate converged when its IK-world FK error is within this ...
+IK_SOLVE_TOLERANCE_DEG = 5.0             # ... and its FK orientation error within this
+IK_MIN_LIMIT_MARGIN_RAD = math.radians(2.0)   # and stays clear of the limits when every joint is this far inside
 
 PANDA_MODEL_ENV = "ROBOARM_COPPELIA_PANDA_MODEL"
 PANDA_MODEL_RELATIVE_PATH = os.path.join("models", "robots", "non-mobile", "FrankaEmikaPanda.ttm")
-ROBOT_BASE_M = (0.0, -0.40, TABLE_Z_M)   # TableSim mounts the arm at the near table edge
+ROBOT_BASE_M = (0.0, -0.40, TABLE_Z_M)   # TableSim mounts the arm at the near table edge (URDF base frame)
+# The native model's root is the centre of its base pedestal: joint 2 sits at root + (0.0413, 0, 0.263)
+# where the URDF has it at base + (0, 0, 0.333) (measured on 4.10.0 rev0).  Placing the root at this
+# offset puts joint 2 where pybullet_data's panda.urdf puts it, so the pedestal stands on the table
+# and FK at HOME_JOINTS gives PyBullet's EE position (0.402, -0.400, 1.056) to within 0.1 cm.
+PANDA_ROOT_IN_URDF_BASE_M = (-0.0413, 0.0, 0.070)
+ROBOT_ROOT_M = tuple(base + offset for base, offset in zip(ROBOT_BASE_M, PANDA_ROOT_IN_URDF_BASE_M))
+
+# PyBullet's EE-link convention for ``read_state()``: the EE dummy's orientation composed (right
+# multiplied) with a 180 degree rotation about the local approach axis, x -> -x, y -> -y, z -> z.
+EE_PYBULLET_FRAME_QUATERNION = (0.0, 0.0, 1.0, 0.0)
 
 TABLE_SIZES_M = (0.60, 0.60, 0.05)      # full extents; top face at 0.625 m = TABLE_Z_M
 TABLE_CENTRE_M = (0.45, 0.0, 0.600)
@@ -317,6 +384,34 @@ def port_open(host: str, port: int, timeout: float = PORT_CHECK_TIMEOUT_S) -> bo
         return probe.connect_ex((host, int(port))) == 0
 
 
+def _resolve_coppelia_binary(coppelia_bin: str = "") -> str:
+    """Locate the CoppeliaSim executable from an explicit path, PATH, or standard install dirs."""
+    explicit = coppelia_bin.strip()
+    if explicit:
+        expanded = Path(explicit).expanduser()
+        if expanded.is_file() and os.access(expanded, os.X_OK):
+            return str(expanded)
+        found = shutil.which(explicit)
+        if found:
+            return found
+        raise RuntimeError(
+            f"ROBOARM_COPPELIA_BIN points to {explicit!r}, which does not exist or is not executable"
+        )
+    for name in ("coppeliaSim.sh", "coppeliaSim"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for pattern in ("/opt/CoppeliaSim*/coppeliaSim.sh", "/Applications/coppeliaSim.app/Contents/MacOS/coppeliaSim"):
+        matches = sorted(glob.glob(pattern))
+        for match in matches:
+            if Path(match).is_file():
+                return match
+    raise RuntimeError(
+        "ROBOARM_COPPELIA_AUTO_LAUNCH is enabled, but no CoppeliaSim executable was found; "
+        "set ROBOARM_COPPELIA_BIN or add coppeliaSim.sh to PATH"
+    )
+
+
 def _remote(method):
     """Turn any failure of a remote call into a ``RuntimeError`` that keeps the server text."""
     @functools.wraps(method)
@@ -344,13 +439,87 @@ class _CoppeliaSession:
     timeout, and any other server error keeps the server's text inside a ``RuntimeError``.
     """
 
-    def __init__(self, client=None, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT):
+    def __init__(self, client=None, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, *,
+                 auto_launch: bool = False, coppelia_bin: str = ""):
         self.host, self.port = host, int(port)
         self.client = client
+        self.auto_launch = bool(auto_launch)
+        self.coppelia_bin = str(coppelia_bin)
+        self._proc = None
         self.sim = None
         self.simIK = None
         self._owns_client = False
         self._open = False
+
+    def _launch_headless(self) -> None:
+        """Spawn a headless CoppeliaSim process in its own session and wait for its ZMQ port."""
+        if self.host.strip().lower() not in ("127.0.0.1", "localhost", "::1"):
+            raise RuntimeError(
+                f"ROBOARM_COPPELIA_AUTO_LAUNCH only supports loopback hosts, got {self.host!r}"
+            )
+        binary = _resolve_coppelia_binary(self.coppelia_bin)
+        cmd = [binary, "-h"]
+        if self.port != DEFAULT_PORT:
+            cmd.append(f"-GzmqRemoteApi.rpcPort={self.port}")
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"could not auto-launch CoppeliaSim via {binary!r}: {type(exc).__name__}: {exc}"
+            ) from exc
+        try:
+            deadline = time.monotonic() + AUTO_LAUNCH_TIMEOUT_S
+            while time.monotonic() < deadline:
+                if port_open(self.host, self.port, timeout=AUTO_LAUNCH_POLL_INTERVAL_S):
+                    return
+                code = self._proc.poll()
+                if code is not None:
+                    self._proc = None
+                    raise RuntimeError(
+                        f"auto-launched CoppeliaSim ({binary!r}) exited with code {code} "
+                        f"before {self.host}:{self.port} opened"
+                    )
+                time.sleep(AUTO_LAUNCH_POLL_INTERVAL_S)
+        except BaseException:
+            self._terminate_proc()
+            raise
+        self._terminate_proc()
+        raise RuntimeError(
+            f"auto-launched CoppeliaSim ({binary!r}) did not open {self.host}:{self.port} "
+            f"within {AUTO_LAUNCH_TIMEOUT_S:g} s"
+        )
+
+    def _terminate_proc(self) -> None:
+        """Terminate ONLY the CoppeliaSim process spawned by this session, if any."""
+        proc = self._proc
+        if proc is None:
+            return
+        self._proc = None
+        if proc.poll() is not None:
+            return
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except ProcessLookupError:
+            return
+        try:
+            proc.wait(timeout=AUTO_LAUNCH_TERM_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            try:
+                if hasattr(os, "killpg"):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except ProcessLookupError:
+                return
+            proc.wait(timeout=AUTO_LAUNCH_TERM_TIMEOUT_S)
 
     def connect(self) -> None:
         """Create (if needed) the client and fetch the ``sim`` and ``simIK`` namespaces."""
@@ -360,19 +529,28 @@ class _CoppeliaSession:
             except ImportError as exc:
                 raise RuntimeError(INSTALL_HINT) from exc
             if not port_open(self.host, self.port):
-                raise RuntimeError(
-                    f"CoppeliaSim's ZMQ remote API is not reachable at {self.host}:{self.port} "
-                    f"(no TCP listener within {PORT_CHECK_TIMEOUT_S:g} s); start CoppeliaSim Edu 4.10.0 rev0 "
-                    "with the ZMQ remote API add-on first")
+                if self.auto_launch:
+                    self._launch_headless()
+                else:
+                    raise RuntimeError(
+                        f"CoppeliaSim's ZMQ remote API is not reachable at {self.host}:{self.port} "
+                        f"(no TCP listener within {PORT_CHECK_TIMEOUT_S:g} s); start CoppeliaSim Edu 4.10.0 rev0 "
+                        "with the ZMQ remote API add-on first")
             try:
                 self.client = RemoteAPIClient(self.host, self.port)
             except Exception as exc:
+                self._terminate_proc()
                 raise RuntimeError(f"could not create the ZMQ remote API client for {self.host}:{self.port}: "
                                    f"{type(exc).__name__}: {exc}") from exc
             self.client.socket.RCVTIMEO = RECEIVE_TIMEOUT_MS
             self._owns_client = True
-        self.sim = self._require("sim")
-        self.simIK = self._require("simIK")
+        try:
+            self.sim = self._require("sim")
+            self.simIK = self._require("simIK")
+        except Exception:
+            if self._proc is not None:
+                self._terminate_proc()
+            raise
         self._open = True
 
     def _require(self, name):
@@ -400,17 +578,35 @@ class _CoppeliaSession:
         return True
 
     def close(self) -> None:
-        """Release the namespaces; a client the backend created is shut down, an injected one is left alone."""
+        """Release the namespaces; a client or process the backend created is shut down, injected ones are left alone."""
         self._open = False
-        if self._owns_client and self.client is not None:
+        failures: list[tuple[str, Exception]] = []
+        try:
+            if self._owns_client and self.client is not None:
+                try:
+                    self.client.socket.close()
+                except Exception as exc:
+                    failures.append(("socket.close", exc))
+                try:
+                    self.client.context.term()
+                except Exception as exc:
+                    failures.append(("context.term", exc))
+                self._owns_client = False
+            self.sim = self.simIK = None
+        finally:
             try:
-                self.client.socket.close()
-                self.client.context.term()
+                self._terminate_proc()
             except Exception as exc:
-                raise RuntimeError(f"closing the ZMQ remote API client for {self.host}:{self.port} failed: "
-                                   f"{type(exc).__name__}: {exc}") from exc
-            self._owns_client = False
-        self.sim = self.simIK = None
+                failures.append(("terminate_proc", exc))
+        if failures:
+            if len(failures) == 1:
+                _, exc = failures[0]
+                detail = f"{type(exc).__name__}: {exc}"
+            else:
+                detail = "; ".join(f"{step}: {type(exc).__name__}: {exc}" for step, exc in failures)
+            raise RuntimeError(
+                f"closing the ZMQ remote API client for {self.host}:{self.port} failed: {detail}"
+            ) from failures[-1][1]
 
     # -- simulation lifecycle ---------------------------------------------------------
     @_remote
@@ -535,6 +731,15 @@ class _CoppeliaSession:
     @_remote
     def joint_velocity(self, handle: int) -> float:
         return float(self.sim.getJointVelocity(int(handle)))
+
+    @_remote
+    def joint_interval(self, handle: int) -> tuple[float, float]:
+        """``(lower, upper)`` position limits of a non-cyclic joint (``sim.getJointInterval``
+        returns ``[lower, range]``); a cyclic joint reports ``(-inf, inf)``."""
+        cyclic, interval = self.sim.getJointInterval(int(handle))
+        if cyclic:
+            return (-math.inf, math.inf)
+        return (float(interval[0]), float(interval[0]) + float(interval[1]))
 
     @_remote
     def load_model(self, path: str) -> int:
@@ -857,6 +1062,51 @@ class _Camera:
     frame_id: int = 0
 
 
+@dataclass(frozen=True)
+class IKCandidate:
+    """One IK solution with its quality: the forward kinematics of the solution (in the IK
+    world) against the target, its distance from the joint limits and from the arm's current
+    joints.
+
+    :attr:`rank` orders the candidates of one round, lower is better.  A converged candidate
+    (FK error within ``IK_SOLVE_TOLERANCE_M`` and ``IK_SOLVE_TOLERANCE_DEG``) comes before any
+    that did not converge; among converged candidates one that stays clear of the limits (every
+    joint at least ``IK_MIN_LIMIT_MARGIN_RAD`` inside its interval) comes before a saturated
+    one.  Then, with an empty gripper, the candidate that moves the arm least from its current
+    joints wins -- consecutive moves stay on one IK branch, so the open fingers descend onto
+    the target instead of sweeping through it.  While an object is held (``holding``) the
+    widest limit margin wins instead: the held body is rigidly attached and on MuJoCo the
+    fingers' squeeze leaves the pads sunk into it, so a lift whose joint path starts by
+    dragging it along the table stalls the arm, whereas the wide-margin branch lifts cleanly
+    (measured over the catalog).  The remaining keys are the FK error and the travel.  A
+    candidate that did not converge is ranked by its FK position error alone, which is what
+    the move gate judges.
+    """
+
+    joints: tuple[float, ...]
+    position_error_m: float
+    orientation_error_deg: float
+    limit_margin_rad: float
+    travel_rad: float
+    holding: bool = False
+
+    @property
+    def converged(self) -> bool:
+        return (self.position_error_m <= IK_SOLVE_TOLERANCE_M
+                and self.orientation_error_deg <= IK_SOLVE_TOLERANCE_DEG)
+
+    @property
+    def clear_of_limits(self) -> bool:
+        return self.limit_margin_rad >= IK_MIN_LIMIT_MARGIN_RAD
+
+    @property
+    def rank(self) -> tuple[int, int, float, float, float]:
+        if not self.converged:
+            return (1, 0, self.position_error_m, self.travel_rad, -self.limit_margin_rad)
+        continuity = (-self.limit_margin_rad, self.travel_rad) if self.holding else (self.travel_rad, -self.limit_margin_rad)
+        return (0, 0 if self.clear_of_limits else 1, *continuity, self.position_error_m)
+
+
 # ----------------------------------------------------------------------------------------
 # The backend
 # ----------------------------------------------------------------------------------------
@@ -878,7 +1128,19 @@ class CoppeliaTableSim:
     * ``read_state()``/``get_body_pose``/``get_body_velocity``/``grasp_constraint_active``
       mirror ``TableSim`` (``step_count`` counts the steps taken through ``_step`` -- the
       single stepping path used by ``_advance``, the ``p`` shim and the placement oracle --
-      and ``sim_time_s`` is the application clock since the arm reset);
+      and ``sim_time_s`` is the application clock since the arm reset); ``ee_quaternion_xyzw``
+      follows PyBullet's EE-link frame convention at every pose reached through the IK, but
+      not at the home pose, and ``joint_positions_rad`` is the native model's (see the module
+      docstring), while the move gate and the fingertip guard judge the EE dummy's own
+      orientation;
+    * every IK round solves from several seeds and keeps the best candidate by
+      :attr:`IKCandidate.rank` -- a converged candidate clear of the joint limits, then the
+      least joint travel with an empty gripper or the widest limit margin while holding, the
+      FK error last -- because a solve seeded only from the current joints saturates at the
+      limits for most catalog targets;
+    * ``home_settle_converged`` records whether the arm reset reached ``HOME_JOINTS`` within
+      ``RESET_JOINT_TOLERANCE_RAD`` before the ``RESET_SETTLE_MAX_S`` cap; when it did not,
+      the build still proceeds and a ``RuntimeWarning`` names the residual joint error;
     * ``reset()`` rebuilds the scene; ``close()`` removes exactly the handles this instance
       created (the gripper rig's included), leaves the rest of the application's scene alone,
       and can be repeated after a failed cleanup.
@@ -899,14 +1161,15 @@ class CoppeliaTableSim:
     step_count = 0             # physics steps taken through _step since the build/reset (reset steps excluded)
 
     def __init__(self, objects=None, *, gui: bool = False, client=None, host: str = DEFAULT_HOST,
-                 port: int = DEFAULT_PORT, engine: str = "mujoco", panda_model: str | None = None):
+                 port: int = DEFAULT_PORT, engine: str = "mujoco", panda_model: str | None = None,
+                 auto_launch: bool = False, coppelia_bin: str = ""):
         self.physics_engine = str(engine).lower()   # "mujoco" | "bullet" (canonical lower case)
         engine_code(engine)  # validate before touching the application
         self.gui = gui
         self._scene_spec = [tuple(entry) for entry in objects] if objects is not None else [
             ("blue-cube", "blue", 35, 16, 5), ("red-cube", "red", 42, 42, 8)]
         self._panda_model = panda_model
-        self._session = _CoppeliaSession(client, host, port)
+        self._session = _CoppeliaSession(client, host, port, auto_launch=auto_launch, coppelia_bin=coppelia_bin)
         self.p = _PyBulletShim(self._session, self._step)
         self.objects: list[SimObject] = []
         self.body_colors: dict[int, str] = {}
@@ -919,9 +1182,12 @@ class CoppeliaTableSim:
         self.simulator_version: str | None = None   # e.g. "4.10.0 rev0", read from the application
         self.step_count = 0
         self._clock_origin_s = 0.0         # app clock reading when the arm reset finished
+        self.home_settle_converged = False   # set by _reset_arm: every arm joint within RESET_JOINT_TOLERANCE_RAD of HOME_JOINTS
         self.robot = None
         self.ee_link = None
         self.arm_joints: list[int] = []
+        self._joint_limits: list[tuple[float, float]] = []   # (lower, upper) per arm joint
+        self._ik_solution: tuple[float, ...] | None = None    # joints of the last accepted move
         self.gripper_joints: list[int] = []
         self.pads: list[int] = []
         self.hand = None
@@ -1005,11 +1271,13 @@ class CoppeliaTableSim:
         if len(arm) != len(HOME_JOINTS):
             raise RuntimeError(f"expected {len(HOME_JOINTS)} revolute arm joints in the Panda model, found {len(arm)}")
         self.arm_joints = arm
+        self._joint_limits = [session.joint_interval(j) for j in arm]   # the IK candidates' limit margins
+        self._ik_solution = None
         flange = [h for h in session.tree_objects(self.robot, sim.object_forcesensor_type)
                   if session.alias(h).endswith("connection")]
         if len(flange) != 1:
             raise RuntimeError(f"expected one flange force sensor ending in 'connection', found {len(flange)}")
-        session.set_object_position(self.robot, ROBOT_BASE_M)
+        session.set_object_position(self.robot, ROBOT_ROOT_M)   # joint 2 where the URDF base puts it
         # The rig's objects are tracked from creation: until each is parented into the model tree
         # it sits at scene level, so a failure in between must still let the teardown remove it.
         hand = session.create_cuboid(HAND_SIZES_M, HAND_COLOR_RGB, static=False, respondable=False,
@@ -1082,17 +1350,39 @@ class CoppeliaTableSim:
             WORKSPACE_ORIGIN_M, segmentation_scheme="coded_handle",
             instance_colors=tuple((o.body_id, o.color) for o in self.objects))
 
-    def _reset_arm(self) -> None:
-        """Drive the arm to the home pose with open fingers and let it settle (0.25 s).
+    def _home_error_rad(self) -> float:
+        """Largest distance of any arm joint from ``HOME_JOINTS``."""
+        return max(abs(self._session.joint_position(j) - q) for j, q in zip(self.arm_joints, HOME_JOINTS))
 
-        Like ``TableSim._reset_arm``, the reset steps bypass the ``step_count`` clock, so a
-        fresh simulator reports 0 steps and ``sim_time_s`` 0.
+    def _reset_arm(self) -> None:
+        """Drive the arm to the home pose with open fingers and let it settle there.
+
+        ``TableSim._reset_arm`` writes the pose directly and steps 60 x 1/240 s; here the
+        position controller carries the arm from the model's default pose, so the reset
+        steps ``RESET_SETTLE_S`` blocks until every arm joint is within
+        ``RESET_JOINT_TOLERANCE_RAD`` of ``HOME_JOINTS`` and at most ``RESET_SETTLE_MAX_S``
+        (the model's position controller needed about 0.5 s in practice; 0.25 s left joint 4
+        0.23 rad short).  Hitting the cap does not fail the build: the outcome is recorded
+        in ``home_settle_converged`` and, when the arm did not settle, a ``RuntimeWarning``
+        names the residual error once per build.  Like ``TableSim._reset_arm``, the reset
+        steps bypass the ``step_count`` clock, so a fresh simulator reports 0 steps and
+        ``sim_time_s`` 0.
         """
         for joint, q in zip(self.arm_joints, HOME_JOINTS):
             self._session.set_joint_target(joint, q)
         for joint in self.gripper_joints:
             self._session.set_joint_target(joint, GRIPPER_OPEN_M)
-        self._advance(RESET_SETTLE_S, self._raw_steps)
+        settled_s = 0.0
+        while True:
+            self._advance(RESET_SETTLE_S, self._raw_steps)
+            settled_s += RESET_SETTLE_S
+            error = self._home_error_rad()
+            if error < RESET_JOINT_TOLERANCE_RAD or settled_s >= RESET_SETTLE_MAX_S - 1e-9:
+                break
+        self.home_settle_converged = error < RESET_JOINT_TOLERANCE_RAD
+        if not self.home_settle_converged:
+            warnings.warn(f"CoppeliaSim arm did not settle at the home pose within {RESET_SETTLE_MAX_S:g} s "
+                          f"(max joint error {error:.3g} rad)", RuntimeWarning)
         self.step_count = 0
         self._clock_origin_s = self._session.simulation_time()
 
@@ -1127,6 +1417,12 @@ class CoppeliaTableSim:
         ``sim_time_s`` is the application's simulation clock (``sim.getSimulationTime()``)
         measured from the end of the arm reset, and ``step_count`` the steps taken through
         ``_step`` since then.  Poses and velocities are world-frame, JSON-plain tuples.
+        ``ee_quaternion_xyzw`` is the EE dummy's orientation composed with a 180 degree
+        rotation about the approach axis, which expresses it in PyBullet's EE-link frame
+        convention at every pose reached through the IK: a reached move target reads
+        (1, 0, 0, 0) exactly like the PyBullet backend.  At the home pose it is not
+        comparable with the PyBullet backend's (the two models' joint zeros differ; see
+        the module docstring).
         """
         position, quaternion = self._session.object_pose(self.ee_link)
         held_id = self.held.body_id if self.held is not None else None
@@ -1144,7 +1440,7 @@ class CoppeliaTableSim:
             joint_positions_rad=tuple(self._session.joint_position(j) for j in self.arm_joints),
             finger_positions=tuple(self._session.joint_position(j) for j in self.gripper_joints),
             ee_position_m=tuple(float(v) for v in position),
-            ee_quaternion_xyzw=tuple(float(v) for v in quaternion),
+            ee_quaternion_xyzw=quaternion_multiply(quaternion, EE_PYBULLET_FRAME_QUATERNION),
             objects=tuple(objects),
             held_id=held_id,
         )
@@ -1173,6 +1469,16 @@ class CoppeliaTableSim:
                 raise
             raise ValueError(f"unknown body_id {body_id!r}") from exc
         return tuple(float(v) for v in linear), tuple(float(v) for v in angular)
+
+    def get_body_aabb(self, body_id: int) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        """World-frame axis-aligned bounding box ``(min_m, max_m)`` of a scene shape
+        (same contract as :meth:`get_body_pose`)."""
+        try:
+            return self.p.getAABB(int(body_id), -1)
+        except RuntimeError as exc:
+            if not self._session.open or "did not answer" in str(exc):
+                raise
+            raise ValueError(f"unknown body_id {body_id!r}") from exc
 
     @property
     def grasp_constraint_active(self) -> bool:
@@ -1213,14 +1519,60 @@ class CoppeliaTableSim:
     def _ee_pose(self):
         return self._session.object_pose(self.ee_link)
 
+    def _limit_margin(self, joints) -> float:
+        """Smallest distance of any arm joint in ``joints`` to an end of its interval
+        (negative when outside; a cyclic joint's interval is infinite)."""
+        return min(min(float(q) - lower, upper - float(q)) for q, (lower, upper) in zip(joints, self._joint_limits))
+
+    def _ik_seeds(self, current) -> list[list[float]]:
+        """The seeds of one IK round in tie-break order: the current joints, the previous
+        accepted solution, ``HOME_JOINTS`` and ``IK_SEEDS``; a seed equal to an earlier one
+        is skipped."""
+        seeds = [[float(v) for v in current]]
+        earlier = (self._ik_solution,) if self._ik_solution is not None else ()
+        for seed in earlier + (HOME_JOINTS,) + IK_SEEDS:
+            candidate = [float(v) for v in seed]
+            if candidate not in seeds:
+                seeds.append(candidate)
+        return seeds
+
+    def _ik_candidate(self, target, orientation, current) -> IKCandidate | None:
+        """Score the IK world's current joint vector against the target (forward kinematics
+        in the IK world) and its travel from ``current``.  ``None`` when the IK world cannot
+        be read: the fingertip guard, which needs the same read, then reports the failure as
+        a closed rejection."""
+        env, _group, ik_joints, ik_tip, _ik_target = self._ik
+        joints = tuple(self._session.ik_joint_positions(env, ik_joints))
+        try:
+            position, quaternion = self._session.ik_tip_pose(env, ik_tip)
+        except RuntimeError:
+            return None
+        travel = sum(abs(float(q) - float(c)) for q, c in zip(joints, current))
+        return IKCandidate(joints, math.dist(position, target), _orientation_error_deg(quaternion, orientation),
+                           self._limit_margin(joints), travel, holding=self.held is not None)
+
     def _solve_ik(self, target, orientation) -> list[float]:
-        """One damped-least-squares IK round seeded from the CURRENT joint state (the IK world
-        is synced from the scene first); returns the arm joint positions it found."""
+        """One IK round: solve from every seed (:meth:`_ik_seeds`, the IK world is synced
+        from the scene first) and return the best candidate's arm joint positions
+        (:attr:`IKCandidate.rank`).  When no candidate could be scored the first seed is
+        returned unsolved.  The scene is never written by IK; the IK world is left at the
+        returned solution."""
         env, group, ik_joints, _ik_tip, ik_target = self._ik
         self._session.ik_sync(env, group)
+        current = self._session.ik_joint_positions(env, ik_joints)
         self._session.ik_set_target_pose(env, ik_target, tuple(target) + tuple(orientation))
-        self._session.ik_handle_group(env, group)
-        return self._session.ik_joint_positions(env, ik_joints)
+        best: IKCandidate | None = None
+        first_seed: list[float] | None = None
+        for seed in self._ik_seeds(current):
+            first_seed = seed if first_seed is None else first_seed
+            self._session.ik_set_joint_positions(env, ik_joints, seed)
+            self._session.ik_handle_group(env, group)
+            candidate = self._ik_candidate(target, orientation, current)
+            if candidate is not None and (best is None or candidate.rank < best.rank):
+                best = candidate
+        joints = list(best.joints) if best is not None else list(first_seed)
+        self._session.ik_set_joint_positions(env, ik_joints, [float(q) for q in joints])
+        return joints
 
     def _predicted_min_tip_z_above_table_cm(self, joints) -> float:
         """Lowest pad corner (cm above the table) at the IK candidate pose.
@@ -1246,50 +1598,12 @@ class CoppeliaTableSim:
                                            f"{WORKSPACE_MAX_Z_CM:g} cm workspace")
             target = workspace_target_m(x, y, z, self.table_z)
             orientation = self._orientation
-            prev_round_err_m = None
-            error = math.inf
-            orientation_error = math.inf
-            for _round in range(self.move_max_rounds):
-                joints = self._solve_ik(target, orientation)
-                if len(joints) >= len(self.arm_joints):
-                    try:
-                        min_tip_cm = self._predicted_min_tip_z_above_table_cm(joints)
-                    except Exception as exc:  # fail closed: the guard is a safety invariant
-                        return ActionResult(False, f"move rejected: fingertip clearance check failed "
-                                                   f"({type(exc).__name__}: {exc})")
-                    if min_tip_cm < self.min_tip_clearance_cm:
-                        return ActionResult(False,
-                            f"move rejected before execution: predicted fingertip height {min_tip_cm:.2f} cm "
-                            f"above the table (minimum {self.min_tip_clearance_cm:.2f} cm); increase z_cm")
-                for joint, q in zip(self.arm_joints, joints[:len(self.arm_joints)]):
-                    self._session.set_joint_target(joint, q)
-                prev_block_err_m = None
-                for _block in range(self.move_settle_blocks):
-                    self._advance(MOVE_BLOCK_S)   # first block == the pre-rounds behaviour
-                    position, quaternion = self._ee_pose()
-                    error = math.dist(position, target)
-                    orientation_error = _orientation_error_deg(quaternion, orientation)
-                    # Both gates must pass; orientation is judged only when position passes.
-                    if _move_accepted(error, orientation_error, self.move_tolerance_m,
-                                      self.move_orientation_tolerance_deg):
-                        return ActionResult(True, f"Panda arm reached target (position error {error * 100:.1f} cm, "
-                                                  f"orientation error {orientation_error:.1f} deg)")
-                    if error <= self.move_tolerance_m:
-                        break  # position passes, orientation fails -> next re-IK round
-                    if prev_block_err_m is not None and (prev_block_err_m - error) * 100 < self.move_stall_cm:
-                        break  # settling stalled -> fresh IK round
-                    prev_block_err_m = error
-                if error <= self.move_tolerance_m:
-                    continue  # orientation-only failure: all rounds before terminal reject
-                if prev_round_err_m is not None and (prev_round_err_m - error) * 100 < self.move_stall_cm:
-                    break  # re-IK stopped helping -> reject below
-                prev_round_err_m = error
-            if error > self.move_tolerance_m:
-                return ActionResult(False, f"move failed: end-effector position error {error * 100:.1f} cm "
-                                           f"exceeds 2.0 cm")
-            return ActionResult(False, f"move failed: end-effector orientation error {orientation_error:.1f} deg "
-                                       f"exceeds {self.move_orientation_tolerance_deg:.1f} deg "
-                                       f"(position error {error * 100:.1f} cm)")
+            lift = self._lift_before_transport(target)
+            if lift is not None:
+                result = self._move_to(lift, orientation)
+                if not result.accepted:
+                    return result
+            return self._move_to(target, orientation)
         if action.kind == "gripper" and action.state in ("open", "closed"):
             if action.state == "closed" and (self.held is not None or self._grasp_constraint is not None):
                 held_id = self.held.object_id if self.held is not None else "an object"
@@ -1318,6 +1632,81 @@ class CoppeliaTableSim:
             return ActionResult(True, "parallel jaw gripper " + action.state)
         return ActionResult(False, "unknown or malformed action")
 
+    def _lift_before_transport(self, target) -> tuple[float, float, float] | None:
+        """While an object is held, a move that raises the end-effector and moves it sideways
+        is executed as an in-place lift to the target height first: ``(current EE x, current EE
+        y, target z)``, else ``None``.
+
+        The arm moves in joint space between IK solutions, and with the object rigidly attached
+        a lateral move from a grasp pose can start by dragging it along the table; on MuJoCo the
+        position controller then stalls and the move ends tens of centimetres short (measured on
+        4.10.0 rev0: ``edge_to_edge`` seeds 0 and 2, 40 cm, with every grasp and every later
+        move otherwise succeeding).  Lifting clear of the table first costs one extra settle
+        per transport.  Descents and moves with an empty gripper are not split, so PyBullet's
+        action semantics (one target, one acceptance gate) are unchanged: the lift target is
+        judged by the same gate, and a failed lift fails the move with the same detail strings.
+        A target (nearly) straight above the end-effector (lateral offset below
+        ``LIFT_FIRST_MIN_LATERAL_M``) is not split either: the commanded move already is the
+        lift, so the separate stage would only settle twice (1.50 s instead of 0.75 s)."""
+        if self.held is None:
+            return None
+        position, _quaternion = self._ee_pose()
+        if (target[2] - position[2] < LIFT_FIRST_MIN_RISE_M
+                or math.hypot(target[0] - position[0], target[1] - position[1]) < LIFT_FIRST_MIN_LATERAL_M):
+            return None
+        return (position[0], position[1], target[2])
+
+    def _move_to(self, target, orientation) -> ActionResult:
+        """The four-round IK move of ``TableSim.execute`` (tip guard, settle blocks, dual gate,
+        stall rule, terminal rejects) toward one world-frame ``target``; the detail strings are
+        ``TableSim``'s.  Called once per move, or twice when :meth:`_lift_before_transport`
+        splits a move while holding into an in-place lift and the lateral move."""
+        prev_round_err_m = None
+        error = math.inf
+        orientation_error = math.inf
+        for _round in range(self.move_max_rounds):
+            joints = self._solve_ik(target, orientation)
+            if len(joints) >= len(self.arm_joints):
+                try:
+                    min_tip_cm = self._predicted_min_tip_z_above_table_cm(joints)
+                except Exception as exc:  # fail closed: the guard is a safety invariant
+                    return ActionResult(False, f"move rejected: fingertip clearance check failed "
+                                               f"({type(exc).__name__}: {exc})")
+                if min_tip_cm < self.min_tip_clearance_cm:
+                    return ActionResult(False,
+                        f"move rejected before execution: predicted fingertip height {min_tip_cm:.2f} cm "
+                        f"above the table (minimum {self.min_tip_clearance_cm:.2f} cm); increase z_cm")
+            for joint, q in zip(self.arm_joints, joints[:len(self.arm_joints)]):
+                self._session.set_joint_target(joint, q)
+            prev_block_err_m = None
+            for _block in range(self.move_settle_blocks):
+                self._advance(MOVE_BLOCK_S)   # first block == the pre-rounds behaviour
+                position, quaternion = self._ee_pose()
+                error = math.dist(position, target)
+                orientation_error = _orientation_error_deg(quaternion, orientation)
+                # Both gates must pass; orientation is judged only when position passes.
+                if _move_accepted(error, orientation_error, self.move_tolerance_m,
+                                  self.move_orientation_tolerance_deg):
+                    self._ik_solution = tuple(float(q) for q in joints[:len(self.arm_joints)])   # a seed for later rounds
+                    return ActionResult(True, f"Panda arm reached target (position error {error * 100:.1f} cm, "
+                                              f"orientation error {orientation_error:.1f} deg)")
+                if error <= self.move_tolerance_m:
+                    break  # position passes, orientation fails -> next re-IK round
+                if prev_block_err_m is not None and (prev_block_err_m - error) * 100 < self.move_stall_cm:
+                    break  # settling stalled -> fresh IK round
+                prev_block_err_m = error
+            if error <= self.move_tolerance_m:
+                continue  # orientation-only failure: all rounds before terminal reject
+            if prev_round_err_m is not None and (prev_round_err_m - error) * 100 < self.move_stall_cm:
+                break  # re-IK stopped helping -> reject below
+            prev_round_err_m = error
+        if error > self.move_tolerance_m:
+            return ActionResult(False, f"move failed: end-effector position error {error * 100:.1f} cm "
+                                       f"exceeds 2.0 cm")
+        return ActionResult(False, f"move failed: end-effector orientation error {orientation_error:.1f} deg "
+                                   f"exceeds {self.move_orientation_tolerance_deg:.1f} deg "
+                                   f"(position error {error * 100:.1f} cm)")
+
     def _grasp_candidates(self) -> list[SimObject]:
         """Scene objects contacted by BOTH pads (a single pad touching is not a grasp)."""
         pads = set(self.pads)
@@ -1344,6 +1733,8 @@ class CoppeliaTableSim:
         if self._grasp_constraint is not None:
             if self._attached_body_id is not None:
                 self._session.set_object_parent(self._attached_body_id, self._session.sim.handle_world, True)
+                self._attached_body_id = None
+                self.held = None
             self._session.remove_objects([self._grasp_constraint])
             self._untrack(self._grasp_constraint)
             self._grasp_constraint = None
@@ -1420,8 +1811,8 @@ class CoppeliaTableSim:
         self.held = self._grasp_constraint = self._attached_body_id = None
         self.ee_link = self.hand = self.table = None
         self.arm_joints, self.gripper_joints, self.pads = [], [], []
+        self._joint_limits, self._ik_solution = [], None
         self.camera = self.wrist_camera = None
-        self.simulator_version = None
         if close_session and not errors:
             session.close()
         if errors:

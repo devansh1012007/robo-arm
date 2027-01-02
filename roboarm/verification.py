@@ -70,25 +70,42 @@ def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, 
     obj = next((item for item in sim.objects if item.object_id == object_id), None)
     if obj is None:
         raise ValueError(f"unknown object_id: {object_id}")
-    p = sim.p
+    p = getattr(sim, "p", None)
     step = getattr(sim, "_step", None)
     if step is not None:
-        # TableSim: step through its clock so the settle is counted in
+        # Step through the simulator's clock so the settle is counted in
         # read_state().step_count / sim_time_s; only the arm reset may bypass it.
         step(settle_steps)
-    else:  # stub sims without _step: step the backend directly
+    elif settle_steps > 0:  # legacy stub sims without _step: step the backend directly
         for _ in range(settle_steps):
             p.stepSimulation(physicsClientId=sim.client)
-    pos, _ = p.getBasePositionAndOrientation(obj.body_id, physicsClientId=sim.client)
-    linear, angular = p.getBaseVelocity(obj.body_id, physicsClientId=sim.client)
+    get_pose = getattr(sim, "get_body_pose", None)
+    if callable(get_pose):
+        pos, _ = get_pose(obj.body_id)
+    else:
+        pos, _ = p.getBasePositionAndOrientation(obj.body_id, physicsClientId=sim.client)
+    get_velocity = getattr(sim, "get_body_velocity", None)
+    if callable(get_velocity):
+        linear, angular = get_velocity(obj.body_id)
+    else:
+        linear, angular = p.getBaseVelocity(obj.body_id, physicsClientId=sim.client)
     actual_xy_cm = ((pos[0] - WORKSPACE_ORIGIN_M[0]) * 100, (pos[1] - WORKSPACE_ORIGIN_M[1]) * 100)
     distance_cm = math.hypot(actual_xy_cm[0] - target_xy_cm[0], actual_xy_cm[1] - target_xy_cm[1])
-    released = sim.held is None and sim._grasp_constraint is None
+    constraint_active = (
+        bool(sim.grasp_constraint_active)
+        if hasattr(sim, "grasp_constraint_active")
+        else sim._grasp_constraint is not None
+    )
+    released = sim.held is None and not constraint_active
     at_target = distance_cm <= resolved_tolerance_cm
+    get_aabb = getattr(sim, "get_body_aabb", None)
     try:
-        aabb_min, _aabb_max = p.getAABB(obj.body_id, -1, physicsClientId=sim.client)
+        if callable(get_aabb):
+            aabb_min, _aabb_max = get_aabb(obj.body_id)
+        else:
+            aabb_min, _aabb_max = p.getAABB(obj.body_id, -1, physicsClientId=sim.client)
         on_table = abs((aabb_min[2] - sim.table_z) * 100) <= height_tolerance_cm
-    except Exception:  # stub sims without getAABB: fall back to upright centre-z
+    except Exception:  # stub sims without AABB support: fall back to upright centre-z
         on_table = abs(pos[2] - (sim.table_z + obj.height_cm / 200)) * 100 <= height_tolerance_cm
     stationary = (math.sqrt(sum(v * v for v in linear)) <= max_linear_speed_m_s and
                   math.sqrt(sum(v * v for v in angular)) <= max_angular_speed_rad_s)

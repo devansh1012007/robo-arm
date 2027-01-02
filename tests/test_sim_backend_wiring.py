@@ -52,7 +52,7 @@ except metadata.PackageNotFoundError:
     _CLIENT_VERSION = None
 _PYBULLET_VERSION = metadata.version("pybullet")
 _REPOSITORY = Path(__file__).resolve().parents[1]
-_SIMULATOR_VARIABLES = (SIM_BACKEND_ENV, COPPELIA_HOST_ENV, COPPELIA_PORT_ENV, "ROBOARM_COPPELIA_ENGINE")
+_SIMULATOR_VARIABLES = (SIM_BACKEND_ENV, COPPELIA_HOST_ENV, COPPELIA_PORT_ENV, "ROBOARM_COPPELIA_ENGINE", "ROBOARM_COPPELIA_AUTO_LAUNCH", "ROBOARM_COPPELIA_BIN")
 
 
 @contextmanager
@@ -704,5 +704,48 @@ class LazyImportTests(unittest.TestCase):
         self.assertIn("lazy-import-ok", completed.stdout)
 
 
+class AutoLaunchWiringTests(unittest.TestCase):
+    def test_sim_factory_for_forwards_auto_launch_and_bin_when_configured(self):
+        captured = []
+        stub = ModuleType("roboarm.coppelia_sim")
+
+        class CoppeliaTableSim:
+            @classmethod
+            def from_scenario(cls, scene, *, gui=False, **kwargs):
+                captured.append(kwargs)
+                return SimpleNamespace(backend="coppeliasim", physics_engine=kwargs["engine"])
+
+        stub.CoppeliaTableSim = CoppeliaTableSim
+        cfg = CoppeliaSettings(host="127.0.0.1", port=23000, engine="mujoco",
+                               auto_launch=True, coppelia_bin="/opt/coppelia/coppeliaSim.sh")
+        with patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}):
+            factory = sim_factory_for("coppeliasim", settings=cfg)
+            factory(_SCENE)
+        self.assertEqual(captured, [{
+            "host": "127.0.0.1",
+            "port": 23000,
+            "engine": "mujoco",
+            "auto_launch": True,
+            "coppelia_bin": "/opt/coppelia/coppeliaSim.sh",
+        }])
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class EvaluateMatrixLiveVersionTests(unittest.TestCase):
+    def test_evaluate_matrix_captures_live_coppelia_simulator_version(self):
+        def fake_coppelia_factory(scene, *, gui=False):
+            sim = scripted_fake_sim(scene, engine="mujoco")
+            sim.backend = "coppeliasim"
+            sim.simulator_version = "4.10.0 rev0"
+            return sim
+
+        with scripted_perception():
+            report = benchmark_evaluation.evaluate_matrix(
+                ("two_object_sort",), (0,), sim_factory=fake_coppelia_factory, sim_backend="coppeliasim",
+            )
+        self.assertEqual(report.environment["sim_backend"], "coppeliasim")
+        self.assertEqual(report.environment["simulator_version"], "4.10.0 rev0")
+        self.assertEqual(report.environment["physics_engine"], "mujoco")

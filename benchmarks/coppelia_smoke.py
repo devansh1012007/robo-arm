@@ -12,10 +12,11 @@ import argparse
 import numpy as np
 
 from roboarm.perception import BACKGROUND_SEGMENTATION_ID, perceive
+from roboarm.settings import COPPELIA_ENGINES, COPPELIA_HOST_DEFAULT, COPPELIA_PORT_DEFAULT
 
-HOST_DEFAULT = "localhost"
-PORT_DEFAULT = 23000
-ENGINES = ("mujoco", "bullet")
+HOST_DEFAULT = COPPELIA_HOST_DEFAULT
+PORT_DEFAULT = COPPELIA_PORT_DEFAULT
+ENGINES = COPPELIA_ENGINES
 
 
 def main(sim=None, *, host: str = HOST_DEFAULT, port: int = PORT_DEFAULT, engine: str = "mujoco") -> dict:

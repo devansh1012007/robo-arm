@@ -12,6 +12,8 @@ from roboarm.settings import (
     MODEL_INPUT_MODALITIES,
     REQUIRE_IMAGE_INPUT,
     COPPELIA_ENGINE_DEFAULT,
+    COPPELIA_AUTO_LAUNCH_ENV,
+    COPPELIA_BIN_ENV,
     COPPELIA_ENGINE_ENV,
     COPPELIA_ENGINES,
     COPPELIA_HOST_ENV,
@@ -29,7 +31,7 @@ from roboarm.settings import (
 
 # Every variable the simulator-backend settings read; cleared per test so a
 # developer shell value can never leak into an assertion.
-_SIMULATOR_VARIABLES = (SIM_BACKEND_ENV, COPPELIA_HOST_ENV, COPPELIA_PORT_ENV, COPPELIA_ENGINE_ENV)
+_SIMULATOR_VARIABLES = (SIM_BACKEND_ENV, COPPELIA_HOST_ENV, COPPELIA_PORT_ENV, COPPELIA_ENGINE_ENV, COPPELIA_AUTO_LAUNCH_ENV, COPPELIA_BIN_ENV)
 
 
 class SettingsModalityTests(unittest.TestCase):
@@ -230,6 +232,27 @@ class SimulatorBackendSettingTests(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             CoppeliaSettings().engine = "bullet"
 
+    def test_auto_launch_and_bin_settings_resolve_and_validate(self):
+        for raw, expected in (("true", True), ("1", True), ("YES", True), ("on", True),
+                              ("false", False), ("0", False), ("no", False), ("OFF", False),
+                              ("", False), ("  ", False)):
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    self._resolve_in({COPPELIA_AUTO_LAUNCH_ENV: raw}, coppelia_settings).auto_launch,
+                    expected,
+                )
+        with self.assertRaisesRegex(ValueError, re.escape(f"{COPPELIA_AUTO_LAUNCH_ENV} must be a boolean")):
+            self._resolve_in({COPPELIA_AUTO_LAUNCH_ENV: "maybe"}, coppelia_settings)
+        resolved = self._resolve_in(
+            {COPPELIA_AUTO_LAUNCH_ENV: "true", COPPELIA_BIN_ENV: "/opt/coppelia/coppeliaSim.sh"},
+            coppelia_settings,
+        )
+        self.assertTrue(resolved.auto_launch)
+        self.assertEqual(resolved.coppelia_bin, "/opt/coppelia/coppeliaSim.sh")
+        with self.assertRaisesRegex(ValueError, "coppelia auto_launch must be a boolean"):
+            CoppeliaSettings(auto_launch="yes")
+        with self.assertRaisesRegex(ValueError, "coppelia bin must be a string"):
+            CoppeliaSettings(coppelia_bin=123)
 
 if __name__ == "__main__":
     unittest.main()
