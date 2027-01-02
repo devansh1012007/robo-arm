@@ -74,7 +74,7 @@ def coppelia_stub_module(record, *, sim_for, app_version="4.10.0-rev0"):
     is not ``None`` -- a ``simulator_version`` string. The real backend does
     not declare a version yet; ``app_version=None`` stands in for that.
     """
-    stub = ModuleType("roboarm.coppelia_sim")
+    stub = ModuleType("roboarm.backends.coppelia.sim")
 
     class CoppeliaTableSim:
         backend = "coppeliasim"
@@ -182,7 +182,7 @@ class SimFactoryTests(unittest.TestCase):
     def test_coppeliasim_branch_imports_lazily_and_passes_explicit_settings(self):
         record = []
         stub = coppelia_stub_module(record, sim_for=lambda scene, engine: harness_fake_sim())
-        with patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}):
+        with patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": stub}):
             # A Title-case spelling is normalised: the backend receives the
             # canonical lower-case name it reports back as ``physics_engine``.
             factory = sim_factory_for("coppeliasim", CoppeliaSettings(host="10.0.0.5", port=23001, engine="Bullet"))
@@ -196,21 +196,21 @@ class SimFactoryTests(unittest.TestCase):
         # The runbook's documented form (lower-case) and a mixed-case spelling
         # both reach the backend as the canonical name.
         env = {COPPELIA_HOST_ENV: "127.0.0.2", COPPELIA_PORT_ENV: "24000", "ROBOARM_COPPELIA_ENGINE": "Bullet"}
-        with simulator_env(**env), patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}):
+        with simulator_env(**env), patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": stub}):
             sim_factory_for("coppeliasim")(_SCENE)
         env["ROBOARM_COPPELIA_ENGINE"] = "mujoco"
-        with simulator_env(**env), patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}):
+        with simulator_env(**env), patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": stub}):
             sim_factory_for("coppeliasim")(_SCENE)
         self.assertEqual([entry["engine"] for entry in record], ["bullet", "mujoco"])
 
     def test_optional_backend_is_imported_only_when_selected(self):
         # ``None`` in sys.modules makes ``import roboarm.coppelia_sim`` raise
         # ImportError, whichever tree this runs on (with or without the module).
-        with patch.dict(sys.modules, {"roboarm.coppelia_sim": None}):
+        with patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": None}):
             sim_factory_for("pybullet")
             simulator_metadata("pybullet")
             self.assertNotIn("zmq", sys.modules)
-            with self.assertRaisesRegex(ImportError, "roboarm.coppelia_sim"):
+            with self.assertRaisesRegex(ImportError, "roboarm.backends.coppelia.sim"):
                 sim_factory_for("coppeliasim")
 
     def test_unknown_backend_is_rejected_before_anything_is_built(self):
@@ -304,7 +304,7 @@ class HarnessWiringTests(unittest.TestCase):
 
         stub.CoppeliaTableSim.from_scenario = spying
         with simulator_env(**{SIM_BACKEND_ENV: "coppeliasim", "ROBOARM_COPPELIA_ENGINE": "Bullet"}), \
-                patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}), \
+                patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": stub}), \
                 tempfile.TemporaryDirectory() as tempdir, done_episode(None) as episode:
             directory = Path(tempdir) / "run"
             result = harness.run_episode("pick blue", max_turns=1, artifact_dir=directory)
@@ -332,7 +332,7 @@ class HarnessWiringTests(unittest.TestCase):
 
         stub.CoppeliaTableSim.from_scenario = failing
         with simulator_env(**{SIM_BACKEND_ENV: "coppeliasim", "ROBOARM_COPPELIA_ENGINE": "MuJoCo"}), \
-                patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}), \
+                patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": stub}), \
                 patch.object(harness, "choose_actions") as model, \
                 tempfile.TemporaryDirectory() as tempdir:
             directory = Path(tempdir) / "run"
@@ -460,7 +460,7 @@ class ScriptedEvaluatorWiringTests(unittest.TestCase):
     def test_sim_backend_selects_the_optional_backend_for_scripted_runs(self):
         record = []
         stub = coppelia_stub_module(record, sim_for=scripted_fake_sim)
-        with simulator_env(**{COPPELIA_PORT_ENV: "24500"}), patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}), \
+        with simulator_env(**{COPPELIA_PORT_ENV: "24500"}), patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": stub}), \
                 scripted_perception():
             outcome = evaluate_scenario("two_object_sort", sim_backend="coppeliasim")
             outcomes = run_catalog(max_tasks=1, sim_backend="coppeliasim")
@@ -483,7 +483,7 @@ class ScriptedEvaluatorWiringTests(unittest.TestCase):
         record = []
         stub = coppelia_stub_module(record, sim_for=scripted_fake_sim)
         with simulator_env(**{SIM_BACKEND_ENV: "coppeliasim"}), \
-                patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}), scripted_perception():
+                patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": stub}), scripted_perception():
             report = evaluate_matrix(("two_object_sort",), (0,))
         self.assertEqual(len(record), 1)
         self.assertEqual(report.environment["sim_backend"], "coppeliasim")
@@ -693,7 +693,7 @@ class LazyImportTests(unittest.TestCase):
         script = (
             "import sys\n"
             "import roboarm.cli, roboarm.harness, benchmarks.evaluation, benchmarks.live_evaluation\n"
-            "assert 'roboarm.coppelia_sim' not in sys.modules, 'optional backend imported eagerly'\n"
+            "assert 'roboarm.backends.coppelia.sim' not in sys.modules, 'optional backend imported eagerly'\n"
             "assert not [m for m in sys.modules if m == 'zmq' or m.startswith('zmq.')], 'zmq imported eagerly'\n"
             "assert 'coppeliasim_zmqremoteapi_client' not in sys.modules\n"
             "print('lazy-import-ok')\n"
@@ -707,7 +707,7 @@ class LazyImportTests(unittest.TestCase):
 class AutoLaunchWiringTests(unittest.TestCase):
     def test_sim_factory_for_forwards_auto_launch_and_bin_when_configured(self):
         captured = []
-        stub = ModuleType("roboarm.coppelia_sim")
+        stub = ModuleType("roboarm.backends.coppelia.sim")
 
         class CoppeliaTableSim:
             @classmethod
@@ -718,7 +718,7 @@ class AutoLaunchWiringTests(unittest.TestCase):
         stub.CoppeliaTableSim = CoppeliaTableSim
         cfg = CoppeliaSettings(host="127.0.0.1", port=23000, engine="mujoco",
                                auto_launch=True, coppelia_bin="/opt/coppelia/coppeliaSim.sh")
-        with patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}):
+        with patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": stub}):
             factory = sim_factory_for("coppeliasim", settings=cfg)
             factory(_SCENE)
         self.assertEqual(captured, [{

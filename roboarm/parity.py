@@ -1101,6 +1101,11 @@ _TRACE_KEYS = ("origin", "recorded_at", "scenario", "seed", "variation_cm", "max
 def _trace_from_validated(data: dict[str, Any]) -> Trace:
     states = [_state_from_dict(item) for item in data["states"]]
     placement = data["placement"]
+    if placement is not None and "tolerance_cm" not in placement:
+        # Traces recorded before PlacementEvaluation grew tolerance_cm (#143)
+        # omit it; every parity recording path applies the catalog default.
+        placement = {**placement,
+                     "tolerance_cm": PlacementEvaluation.__dataclass_fields__["tolerance_cm"].default}
     return Trace(
         schema_version=data["schema_version"], origin=data["origin"], recorded_at=data["recorded_at"],
         scenario=data["scenario"], seed=int(data["seed"]), variation_cm=float(data["variation_cm"]),

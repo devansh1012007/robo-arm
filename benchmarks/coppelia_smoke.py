@@ -29,7 +29,7 @@ def main(sim=None, *, host: str = HOST_DEFAULT, port: int = PORT_DEFAULT, engine
     """
     owns_sim = sim is None
     if sim is None:
-        from roboarm.coppelia_sim import CoppeliaTableSim   # lazy: no zmq import for --help
+        from roboarm.backends.coppelia import CoppeliaTableSim   # lazy: no zmq import for --help
 
         sim = CoppeliaTableSim(host=host, port=port, engine=engine)
     try:

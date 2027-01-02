@@ -34,7 +34,7 @@ import warnings
 import numpy as np
 
 from benchmarks import coppelia_smoke
-from roboarm import coppelia_sim as cs
+from roboarm.backends.coppelia import sim as cs
 from roboarm.backends import sim_factory_for
 from roboarm.constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from roboarm.evaluation import evaluate_scenario

@@ -180,7 +180,7 @@ def replay_fake(trace, record=None, **options):
 
 def coppelia_stub(record, sim_for):
     """``roboarm.coppelia_sim`` stand-in whose ``from_scenario`` records its keyword arguments."""
-    stub = ModuleType("roboarm.coppelia_sim")
+    stub = ModuleType("roboarm.backends.coppelia.sim")
 
     class CoppeliaTableSim:
         backend = "coppeliasim"
@@ -1088,7 +1088,7 @@ class CoppeliaFactoryTests(unittest.TestCase):
     def test_explicit_engine_reaches_the_stub_backend_through_sim_factory_for(self):
         record = []
         stub = coppelia_stub(record, sim_for=lambda scene: FakeSim(scene))
-        with simulator_env(), patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}):
+        with simulator_env(), patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": stub}):
             _backend, factory = parity._sim_factory("coppeliasim", "Bullet")
             sim = factory(make_scenario("two_object_sort"), gui=False)
         self.assertEqual(record, [{"scene": make_scenario("two_object_sort"), "gui": False,
@@ -1100,14 +1100,14 @@ class CoppeliaFactoryTests(unittest.TestCase):
         stub = coppelia_stub(record, sim_for=lambda scene: FakeSim(scene))
         for value, expected in (("MuJoCo", "mujoco"), ("bullet", "bullet")):
             with self.subTest(value=value), simulator_env(**{COPPELIA_ENGINE_ENV: value}), \
-                    patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}):
+                    patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": stub}):
                 parity._sim_factory("coppeliasim", None)[1](make_scenario("two_object_sort"))
                 self.assertEqual(record[-1]["engine"], expected)
 
     def test_backend_defaults_to_the_environment(self):
         record = []
         stub = coppelia_stub(record, sim_for=lambda scene: FakeSim(scene))
-        with simulator_env(**{SIM_BACKEND_ENV: "coppeliasim"}), patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}):
+        with simulator_env(**{SIM_BACKEND_ENV: "coppeliasim"}), patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": stub}):
             backend, factory = parity._sim_factory(None, None)
             factory(make_scenario("two_object_sort"))
         self.assertEqual(backend, "coppeliasim")
@@ -1126,7 +1126,7 @@ class CoppeliaFactoryTests(unittest.TestCase):
             sim.simulator_version = "4.10.0-rev0"
             return sim
         stub = coppelia_stub([], sim_for=sim_for)
-        with simulator_env(**{COPPELIA_ENGINE_ENV: "mujoco"}), patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}), \
+        with simulator_env(**{COPPELIA_ENGINE_ENV: "mujoco"}), patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": stub}), \
                 patch("roboarm.evaluation.perceive", return_value=SimpleNamespace(objects=(_ESTIMATE,))):
             _backend, factory = parity._sim_factory("coppeliasim", "Bullet")
             trace = parity.record_trace("two_object_sort", seed=0, sim_factory=factory)
@@ -1137,7 +1137,7 @@ class CoppeliaFactoryTests(unittest.TestCase):
         self.assertEqual(trace.initial.physics_engine, "bullet")
 
     def test_missing_backend_module_raises_import_error(self):
-        with patch.dict(sys.modules, {"roboarm.coppelia_sim": None}):
+        with patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": None}):
             with self.assertRaises(ImportError):
                 parity._sim_factory("coppeliasim", None)
 
@@ -1145,7 +1145,7 @@ class CoppeliaFactoryTests(unittest.TestCase):
         script = (
             "import sys\n"
             "import roboarm.parity\n"
-            "assert 'roboarm.coppelia_sim' not in sys.modules, 'optional backend imported eagerly'\n"
+            "assert 'roboarm.backends.coppelia.sim' not in sys.modules, 'optional backend imported eagerly'\n"
             "assert not [m for m in sys.modules if m == 'zmq' or m.startswith('zmq.')], 'zmq imported eagerly'\n"
             "assert 'coppeliasim_zmqremoteapi_client' not in sys.modules\n"
             "print('lazy-import-ok')\n"
@@ -1178,7 +1178,7 @@ class ParityCliTests(unittest.TestCase):
     def stub_backend(self, **env):
         record = []
         stub = coppelia_stub(record, sim_for=lambda scene: FakeSim(scene))
-        with simulator_env(**env), patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}), \
+        with simulator_env(**env), patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": stub}), \
                 patch("roboarm.evaluation.perceive", return_value=SimpleNamespace(objects=(_ESTIMATE,))):
             yield record
 
@@ -1452,7 +1452,7 @@ class ParityCliTests(unittest.TestCase):
         record = []
         stub = coppelia_stub(record, sim_for=lambda scene: FakeSim(scene, reject_at=3))
         with tempfile.TemporaryDirectory() as tempdir, \
-                simulator_env(), patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}), \
+                simulator_env(), patch.dict(sys.modules, {"roboarm.backends.coppelia.sim": stub}), \
                 patch("roboarm.evaluation.perceive", return_value=SimpleNamespace(objects=(_ESTIMATE,))):
             reference, stopped = Path(tempdir) / "ref.json", Path(tempdir) / "stopped.json"
             parity.write_trace(record_fake(), reference)

@@ -5,7 +5,7 @@ import numpy as np
 
 from roboarm.constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from roboarm.perception import perceive
-from roboarm.sim import TableSim
+from roboarm.backends.pybullet import TableSim
 from roboarm.types import Action
 from benchmarks.adapters import (
     WorkspaceTransform,

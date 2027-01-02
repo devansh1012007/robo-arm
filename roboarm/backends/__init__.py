@@ -30,27 +30,28 @@ from collections.abc import Callable
 from importlib import metadata
 from typing import Any
 
-from .scenarios import Scenario
-from .settings import (
+from ..scenarios import Scenario
+from ..settings import (
     COPPELIA_CLIENT_PACKAGE,
     SIM_BACKENDS,
     CoppeliaSettings,
     coppelia_settings,
     sim_backend,
 )
-from .sim import TableSim
 
 # The simulator dimension every report records (design spec section 7.14).
 SIMULATOR_METADATA_KEYS = ("sim_backend", "simulator_version", "physics_engine",
                            "remote_api_version")
 
 
-def default_sim_factory(scene: Scenario, *, gui: bool = False) -> TableSim:
+def default_sim_factory(scene: Scenario, *, gui: bool = False) -> Any:
     """Build the default PyBullet :class:`TableSim` for ``scene``.
 
     ``TableSim.from_scenario`` is looked up on every call so class-level
-    patches keep intercepting the default path.
+    patches keep intercepting the default path, while the PyBullet backend
+    package is imported lazily so CoppeliaSim runs without touching it.
     """
+    from .pybullet.sim import TableSim
     return TableSim.from_scenario(scene, gui=gui)
 
 
@@ -122,7 +123,7 @@ def sim_factory_for(backend: str, settings: CoppeliaSettings | None = None) -> C
     if backend == "pybullet":
         return default_sim_factory
     _check_backend(backend)
-    from .coppelia_sim import CoppeliaTableSim
+    from .coppelia.sim import CoppeliaTableSim
     resolved = settings if settings is not None else coppelia_settings()
     extra = {}
     if resolved.auto_launch:
@@ -131,3 +132,10 @@ def sim_factory_for(backend: str, settings: CoppeliaSettings | None = None) -> C
         extra["coppelia_bin"] = resolved.coppelia_bin
     return lambda scene, *, gui=False: CoppeliaTableSim.from_scenario(
         scene, gui=gui, host=resolved.host, port=resolved.port, engine=resolved.engine, **extra)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "TableSim":
+        from .pybullet.sim import TableSim
+        return TableSim
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

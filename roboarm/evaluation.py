@@ -15,7 +15,6 @@ from .scenarios import evaluate_placement, make_scenario, scenario_names
 # name (``patch("roboarm.evaluation.TableSim", FakeSim)``) redirects nothing
 # any more: pass ``sim_factory``/``sim_backend`` or patch
 # ``TableSim.from_scenario`` instead.
-from .sim import TableSim
 from .types import Action, ActionResult, grasp_z_for_height
 
 
@@ -155,3 +154,10 @@ def run_catalog(*, seed: int = 0, variation_cm: float = 0.0, max_tasks: int | No
     return tuple(evaluate_scenario(name, seed=seed, variation_cm=variation_cm,
                                    sim_factory=sim_factory, sim_backend=sim_backend)
                  for name in names)
+
+
+def __getattr__(name: str):
+    if name == "TableSim":
+        from .backends.pybullet.sim import TableSim
+        return TableSim
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

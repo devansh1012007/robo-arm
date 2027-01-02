@@ -39,7 +39,6 @@ from .settings import (
 # default is resolved at call time through ``roboarm.backends``), but the
 # suite patches ``harness.TableSim.from_scenario`` and the spec keeps it as
 # the PyBullet module global (design spec sections 3.7 and 7.10).
-from .sim import TableSim
 from .types import ActionResult
 from .verification import STRICT_PLACEMENT_TOLERANCE_CM, grasp_constraint_active, verify_placement
 
@@ -1089,3 +1088,10 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def __getattr__(name: str):
+    if name == "TableSim":
+        from .backends.pybullet.sim import TableSim
+        return TableSim
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
