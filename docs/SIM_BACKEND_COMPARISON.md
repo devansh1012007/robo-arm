@@ -24,7 +24,7 @@ design decision is
 | --- | --- |
 | Phase-0 feasibility spike (connection, vision, IK, grasp, engines) and camera calibration | **Measured 2027-01-02**; numbers below are copied from the spike scorecard and logs, with rows 9, 11 and 13 updated from the backend measurements of the same day. |
 | Golden action-trace parity test | **Measured 2027-01-02**: `roboarm.parity` replayed the 21 PyBullet golden traces on tracks B and C (42 replays). 0 of 42 are within the characterization tolerances; the replay succeeds on 7 (B) and 10 (C) of 21 and stops at the same action index as PyBullet on 9 (B) and 12 (C). Raw traces: `parity/2027-01-02/`. |
-| Seven-scenario three-way scripted catalog | **Measured 2027-01-02**, unchanged 5 cm oracle, seeds 0-2 at variation 2 cm: 19/21 (track A), 7/21 (track B), 10/21 (track C). Table below. |
+| Seven-scenario three-way scripted catalog | **Re-measured 2027-01-02 post-PR #10/#11/#12/#13** (commit `360d394`), unchanged 5 cm oracle, seeds 0-2 at variation 2 cm: **19/21** (track A), **21/21** (track B), **21/21** (track C) with live `simulator_version: 4.10.0 rev0` recorded in JSON. Pre-PR #10 baseline was 7/21 (B) and 10/21 (C). Tables below. |
 | Model runs on CoppeliaSim | **PENDING**: not run. |
 
 The model-run row is the only cell without a measurement. Do not fill it
@@ -167,17 +167,16 @@ Where the version is recorded in the 2027-01-02 outputs:
   `4.10.0 rev0` (`sim.getInt32Param(intparam_program_version)` 41000,
   revision 0); read back on both engines in the throughput run below and
   asserted by `tests/test_coppelia_live.py`.
-- The scripted catalog JSON (`benchmarks.evaluation --json-output`) carries
-  the static metadata under `environment`: `simulator_version` is the
-  installed pybullet version on track A and `null` on tracks B and C,
-  `physics_engine` is `Bullet`, `bullet` or `mujoco`, and
-  `remote_api_version` is `2.0.4`.
-- The parity traces (`record`, `replay`) read the version from the live
-  simulator object, but `CoppeliaTableSim` clears `simulator_version` when it
-  tears down and the trace is assembled after `close()`, so the committed
-  Coppelia trace files also say `null`. The engine is recorded (`bullet`,
-  `mujoco`). This is a reporting gap in `roboarm.parity`, not a missing
-  measurement; the version was read separately as stated above.
+- After PR #11 (`a62f249`), `CoppeliaTableSim` preserves `simulator_version`
+  across `reset()` and `close()`, `RecordingSim` snapshots it on construction,
+  and `benchmarks.evaluation.evaluate_matrix()` captures the first non-empty
+  live `simulator_version` and `physics_engine` into `environment`. The
+  refreshed `docs/parity/2027-01-02/catalog-coppelia-*.json` reports therefore
+  record `"simulator_version": "4.10.0 rev0"`, `"physics_engine": "bullet"` or
+  `"mujoco"`, and `"remote_api_version": "2.0.4"`.
+- The pre-PR #10 parity trace files (`replay-*.json`, `record-*/`) committed
+  before PR #11 still show `"simulator_version": null` and are retained as the
+  historical pre-IK-hardening record.
 
 ## Phase-0 scorecard (measured 2027-01-02)
 
@@ -409,7 +408,46 @@ CoppeliaSim's camera and perception choosing the actions
   replay), so the stage divergences above are properties of the arm and its
   IK on CoppeliaSim, not of its perception.
 
-## Seven-scenario three-way results (measured 2027-01-02)
+## Post-PR #10–#13 three-way results (measured 2027-01-02, commit `360d394`)
+
+After landing multi-seed IK, corrected Panda root placement, home-pose settle,
+PyBullet-aligned EE frame reporting, lift-first transport (PR #10), live
+`simulator_version` capture and teardown hardening (PR #11), backend review
+follow-ups (PR #12), and backend-neutral placement verification + optional
+headless auto-launch (PR #13), the seven-scenario three-way scripted catalog
+was re-run on the exact same protocol (`--repeats 3 --variation-cm 2`,
+unchanged 5 cm catalog oracle and unchanged motion gates, headless CoppeliaSim
+Edu 4.10.0 rev0 under `LIBGL_ALWAYS_SOFTWARE=1 xvfb-run`).
+
+| Scenario | PyBullet 3.2.7 / Bullet (track A) | CoppeliaSim 4.10.0 rev0 / Bullet (track B) | CoppeliaSim 4.10.0 rev0 / MuJoCo (track C) |
+| --- | --- | --- | --- |
+| `two_object_sort` | 3/3 (0.439-1.000) | 3/3 (0.439-1.000) | 3/3 (0.439-1.000) |
+| `four_object_clutter` | 3/3 (0.439-1.000) | 3/3 (0.439-1.000) | 3/3 (0.439-1.000) |
+| `tall_and_short` | 3/3 (0.439-1.000) | 3/3 (0.439-1.000) | 3/3 (0.439-1.000) |
+| `occluded_pair` | 3/3 (0.439-1.000) | 3/3 (0.439-1.000) | 3/3 (0.439-1.000) |
+| `edge_to_edge` | 1/3 (0.061-0.792) | 3/3 (0.439-1.000) | 3/3 (0.439-1.000) |
+| `dense_cluster` | 3/3 (0.439-1.000) | 3/3 (0.439-1.000) | 3/3 (0.439-1.000) |
+| `height_variety` | 3/3 (0.439-1.000) | 3/3 (0.439-1.000) | 3/3 (0.439-1.000) |
+| Overall (successes/episodes, Wilson 95%) | 19/21 (0.711-0.973) | 21/21 (0.845-1.000) | 21/21 (0.845-1.000) |
+
+- **Placement accuracy (mean / max XY distance to goal):** track A `0.99 cm`
+  mean (`1.45 cm` max over 19 successes); track B `0.41 cm` mean (`1.64 cm`
+  max over 21 successes); track C `0.82 cm` mean (`1.55 cm` max over 21
+  successes).
+- **Wall time (21 episodes):** track A `7.8 s` (`0.37 s`/ep); track B `472.8 s`
+  (`22.5 s`/ep); track C `541.7 s` (`25.8 s`/ep, software-rendered Xvfb).
+- **Failures:** track A has 2 IK position rejections on `edge_to_edge` seeds 0
+  and 2 (`2.2 cm` and `2.0 cm` > `2.0 cm`); tracks B and C have **0 failures**.
+- **Live integration tests (`tests.test_coppelia_live`):** `6/6 OK` in
+  `155.6 s` on commit `360d394`.
+- **Refreshed JSON reports:** `docs/parity/2027-01-02/catalog-pybullet-bullet.json`,
+  `catalog-coppelia-bullet.json`, and `catalog-coppelia-mujoco.json` (the latter
+  two record `"simulator_version": "4.10.0 rev0"`).
+
+The historical pre-PR #10 screening table (7/21 Bullet, 10/21 MuJoCo) is
+preserved below for traceability.
+
+## Seven-scenario three-way results (pre-PR #10 baseline, measured 2027-01-02)
 
 Protocol: the same seven scenarios and seeds 0, 1, 2 on all three tracks,
 recorded at `--variation-cm 2` so the scenes are the fixture scenes, with the
@@ -618,7 +656,8 @@ scripts/coppelia_launch.sh restart  # sandbox helper, not committed; see COPPELI
 | 2027-01-02 | Phase-0 spike: GO. Legacy coded mode 2 replaces the unavailable OpenGL3 coded mode; the gripper is built in code; pad geometry is raised in the backend. | Scorecard above. |
 | 2027-01-02 | Camera: perspective sensor (options 2) with the larger-axis angle, two co-located sensors per view, wrist sensor parented to the hand. | Scorecard row 6b; 0.001 mm table-plane and 0.07 cm cube-centre errors. |
 | 2027-01-02 | Three-way run recorded; the default is not reconsidered. Under the unchanged oracle the scripted catalog scores 19/21 on PyBullet against 10/21 on CoppeliaSim/MuJoCo and 7/21 on CoppeliaSim/Bullet. Every CoppeliaSim failure is a rejected move before the grasp (9 and 12 IK position rejections per 21 episodes against 2 on PyBullet); no episode that reached the grasp failed on any track, and the grasp held in 10/10 trials on each engine. Throughput is 80-90 steps/s against 17 700-20 000 steps/s for PyBullet in process, 14 s against 0.41 s per six-action episode. The evidence does not support reconsidering the default: the simulator change costs 9-12 IK failures per 21 episodes and a 35x slower episode, and removes no failure. The open question below stays open and now also requires an IK fix on the CoppeliaSim side. | Sections "Parity results" and "Seven-scenario three-way results"; raw files under `parity/2027-01-02/`. |
-| open | Whether CoppeliaSim ever becomes the default. No switch before the seven-scenario three-way run exists and shows fewer IK and grasp failures at acceptable throughput with unchanged thresholds. | The three-way run of 2027-01-02 shows more IK failures and the same grasp failures (none) at a 35x episode cost, so the condition is not met. |
+| 2027-01-02 | Post-PR #10–#13 three-way re-run recorded (commit `360d394`): **21/21** on CoppeliaSim/Bullet and **21/21** on CoppeliaSim/MuJoCo against **19/21** on PyBullet/Bullet under unchanged thresholds, with live `simulator_version: 4.10.0 rev0` in JSON reports. PyBullet **stays the default** because CoppeliaSim requires an external Edu-licensed binary and runs ~60–70x slower in software-rendered headless mode (`473–542 s` vs `7.8 s` for 21 episodes). | Section "Post-PR #10–#13 three-way results"; `docs/parity/2027-01-02/catalog-*.json`. |
+| open | Whether CoppeliaSim ever becomes the default. PyBullet remains the CI and default backend until throughput and licensing constraints permit otherwise; CoppeliaSim is supported as a verified additive backend for cross-engine validation. | Post-PR #10–#13 run eliminates all IK/grasp failures (21/21 on both engines), but 60–70x wall-time cost and Edu licensing keep PyBullet as default. |
 
 Rollback is always "omit the flag": without `--sim-backend coppeliasim` (or
 `ROBOARM_SIM_BACKEND=coppeliasim`) every entry point builds the PyBullet

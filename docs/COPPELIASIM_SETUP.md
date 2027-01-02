@@ -115,6 +115,31 @@ Never attach the backend to a CoppeliaSim instance that holds a scene you
 care about: the backend builds and removes scene objects in the running
 application.
 
+
+### Headless Linux with Xvfb + software OpenGL (when Qt `offscreen` returns blank vision frames)
+
+On minimal Linux containers where `QT_QPA_PLATFORM=offscreen` opens ZMQ port
+`23000` but returns all-zero vision-sensor images (no offscreen GLX context),
+install `xvfb` and Qt5 XCB/OpenGL runtime libraries (`libxkbcommon-x11-0`,
+`libxcb-cursor0`, `libxcb-xinerama0`, `libxcb-icccm4`, `libxcb-image0`,
+`libxcb-keysyms1`, `libxcb-render-util0`, `libxcb-shape0`, `libglu1-mesa`) and
+run under `xvfb-run` with software OpenGL:
+
+```sh
+LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x1024x24"   "$CS/coppeliaSim.sh" -h
+```
+
+**Operational notes (verified 2027-01-02):**
+- **Stale Qt IPC lock after `kill -9`:** if a hung `coppeliaSim` process is
+  force-killed and the next launch exits immediately with
+  `CoppeliaSim: another instance is already running, exiting.`, remove stale
+  Qt shared-memory lock files (`rm -f /tmp/qipc_*coppeliaSim*`) before
+  restarting.
+- **Restart between long campaigns:** during back-to-back 21-episode runs
+  (`~473 s` Bullet + `~542 s` MuJoCo under software OpenGL), the ZMQ plugin
+  can stop answering after ~10–15 minutes of continuous stepping. Restart the
+  headless process cleanly between multi-track campaigns.
+
 ## Check the remote API port [verified]
 
 The client connects only after the application has opened its port. A closed
@@ -202,6 +227,8 @@ The engine is chosen per run through an environment variable that the wiring
 | `ROBOARM_COPPELIA_ENGINE` | `mujoco`, `bullet` (case-insensitive; normalised to lower-case) | `mujoco` |
 | `ROBOARM_COPPELIA_HOST` | host name | `127.0.0.1` |
 | `ROBOARM_COPPELIA_PORT` | TCP port | `23000` |
+| `ROBOARM_COPPELIA_AUTO_LAUNCH` | `true`/`false` (`1`/`0`, `yes`/`no`, `on`/`off`) — spawn headless CoppeliaSim when loopback port is closed and stop only that spawned process on `close()` | `false` |
+| `ROBOARM_COPPELIA_BIN` | Optional explicit path to `coppeliaSim.sh` or `coppeliaSim` used when `ROBOARM_COPPELIA_AUTO_LAUNCH=true` | empty (auto-discover on `PATH` / `/opt/CoppeliaSim*`) |
 | `ROBOARM_COPPELIA_TEST` | `1` enables the live tests | unset |
 
 Only MuJoCo and Bullet were exercised on 2027-01-02 and only those two are
@@ -230,11 +257,12 @@ name, which it reports back as `physics_engine` (`"mujoco"` or `"bullet"`;
 case). Every report and manifest records the engine next to the simulator
 and the remote API client version (`sim_backend`, `physics_engine`,
 `remote_api_version`). `simulator_version` is the installed `pybullet`
-version on the default path; on CoppeliaSim the static metadata stays `null`
+version on the default path; on CoppeliaSim the static pre-connect metadata starts as `null`
 and a constructed `CoppeliaTableSim` declares the application version it read
 (`sim.getInt32Param(sim.intparam_program_version)` with
-`intparam_program_revision`), for example `4.10.0 rev0`, which the harness
-then records.
+`intparam_program_revision`), for example `4.10.0 rev0`, which both the harness
+(`RunLogger.record_simulator`) and scripted matrix evaluator
+(`benchmarks.evaluation.evaluate_matrix`) record into their JSON reports.
 
 ## Grasp and release order [verified live 2027-01-02]
 
