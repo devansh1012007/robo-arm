@@ -47,3 +47,6 @@ desktop.ini
 artifacts/
 benchmarks/upstream/
 native-eval*.json
+
+# Local wheelhouse cache for offline/Docker builds
+wheelhouse/

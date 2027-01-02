@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Build or install a local Python wheelhouse for RoboArm Docker deployments.
+#
+# Examples:
+#   # Builder stage (needs compiler for pybullet sdist on Python 3.12):
+#   scripts/install_wheelhouse.sh --mode build --backend pybullet --wheelhouse /wheelhouse
+#   scripts/install_wheelhouse.sh --mode build --backend coppelia --wheelhouse /wheelhouse
+#
+#   # Runtime stage (offline, zero compiler needed):
+#   scripts/install_wheelhouse.sh --mode install --backend pybullet --wheelhouse /wheelhouse
+#   scripts/install_wheelhouse.sh --mode install --backend coppelia --wheelhouse /wheelhouse
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+MODE="install"
+BACKEND="pybullet"
+WHEELHOUSE="${REPO_ROOT}/wheelhouse"
+PYTHON_BIN="${PYTHON_BIN:-}"
+DRY_RUN=0
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/install_wheelhouse.sh [OPTIONS]
+
+Build or install RoboArm dependencies from a local wheelhouse directory for
+offline / multi-stage Docker deployments.
+
+Options:
+  --mode <install|build>              Operation mode (default: install)
+  --backend <pybullet|coppelia|common|all>
+                                      Dependency profile (default: pybullet)
+  --wheelhouse <dir>                  Wheelhouse directory (default: <repo>/wheelhouse)
+  --python <bin>                      Python interpreter to invoke (default: python3 or python)
+  --dry-run                           Print commands without executing them
+  -h, --help                          Show this help message and exit
+EOF
+}
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode)
+      [[ $# -ge 2 ]] || die "--mode requires a value"
+      MODE="$2"
+      shift 2
+      ;;
+    --backend)
+      [[ $# -ge 2 ]] || die "--backend requires a value"
+      BACKEND="$2"
+      shift 2
+      ;;
+    --wheelhouse)
+      [[ $# -ge 2 ]] || die "--wheelhouse requires a value"
+      WHEELHOUSE="$2"
+      shift 2
+      ;;
+    --python)
+      [[ $# -ge 2 ]] || die "--python requires a value"
+      PYTHON_BIN="$2"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown option: $1 (use --help for usage)"
+      ;;
+  esac
+done
+
+case "${MODE}" in
+  install|build) ;;
+  *) die "invalid --mode '${MODE}'; expected 'install' or 'build'" ;;
+esac
+
+REQ_FILES=()
+case "${BACKEND}" in
+  pybullet)
+    REQ_FILES=("${REPO_ROOT}/requirements-pybullet.txt")
+    ;;
+  coppelia)
+    REQ_FILES=("${REPO_ROOT}/requirements-coppelia.txt")
+    ;;
+  common)
+    REQ_FILES=("${REPO_ROOT}/requirements-common.txt")
+    ;;
+  all)
+    REQ_FILES=(
+      "${REPO_ROOT}/requirements-pybullet.txt"
+      "${REPO_ROOT}/requirements-coppelia.txt"
+    )
+    ;;
+  *)
+    die "invalid --backend '${BACKEND}'; expected pybullet, coppelia, common, or all"
+    ;;
+esac
+
+if [[ -z "${PYTHON_BIN}" ]]; then
+  if command -v python3 >/dev/null 2>&1; then
+    PYTHON_BIN="python3"
+  elif command -v python >/dev/null 2>&1; then
+    PYTHON_BIN="python"
+  else
+    die "no python3 or python interpreter found on PATH (pass --python)"
+  fi
+fi
+
+for req in "${REQ_FILES[@]}"; do
+  [[ -f "${req}" ]] || die "requirements file not found: ${req}"
+done
+
+REQ_ARGS=()
+for req in "${REQ_FILES[@]}"; do
+  REQ_ARGS+=(-r "${req}")
+done
+
+run_cmd() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "dry-run: $*"
+    return 0
+  fi
+  "$@"
+}
+
+if [[ "${MODE}" == "build" ]]; then
+  run_cmd mkdir -p "${WHEELHOUSE}"
+  run_cmd "${PYTHON_BIN}" -m pip wheel --wheel-dir="${WHEELHOUSE}" --no-cache-dir "${REQ_ARGS[@]}"
+  echo "wheelhouse build complete: backend=${BACKEND} dir=${WHEELHOUSE}"
+else
+  if [[ "${DRY_RUN}" -eq 0 ]]; then
+    [[ -d "${WHEELHOUSE}" ]] || die "wheelhouse directory not found: ${WHEELHOUSE}"
+    if ! find "${WHEELHOUSE}" -maxdepth 1 -type f -name '*.whl' -print -quit | grep -q .; then
+      die "wheelhouse directory contains no .whl files: ${WHEELHOUSE}"
+    fi
+  fi
+  run_cmd "${PYTHON_BIN}" -m pip install --no-index --find-links="${WHEELHOUSE}" --no-cache-dir "${REQ_ARGS[@]}"
+  echo "wheelhouse install complete: backend=${BACKEND} dir=${WHEELHOUSE}"
+fi
