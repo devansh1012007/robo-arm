@@ -51,9 +51,8 @@ class _FakeLabSession:
             track(handle)
         return handle
 
-    def open(self) -> bool:
+    def connect(self) -> None:
         self.opened = True
-        return True
 
     def close(self) -> None:
         self.closed = True
@@ -107,6 +106,9 @@ class _FakeLabSession:
 
     def step(self) -> None:
         self.steps += 1
+
+    def remove_model(self, root: int) -> None:
+        self.removed.append(root)
 
     def remove_objects(self, handles) -> list[int]:
         self.removed.extend(handles)

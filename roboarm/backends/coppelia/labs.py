@@ -465,7 +465,7 @@ class CoppeliaLabEnvironment:
 
     def _build(self) -> None:
         session = self._session
-        session.open()
+        session.connect()
         session.stop_and_wait()
         expected_engine = engine_code(self.physics_engine)
         session.set_engine(expected_engine)
@@ -507,7 +507,6 @@ class CoppeliaLabEnvironment:
             model_path = self._resolve_panda_model_path()
             for arm in self.spec.arms:
                 handle = session.load_model(model_path)
-                self._track(handle)
                 session.set_object_position(handle, arm.base_xyz_m)
                 session.set_object_orientation(handle, (0.0, 0.0, arm.yaw_rad))
                 self.arm_handles[arm.name] = handle
@@ -561,6 +560,12 @@ class CoppeliaLabEnvironment:
             self._session.stop_and_wait()
         except Exception:
             pass
+        for arm_handle in list(self.arm_handles.values()):
+            try:
+                self._session.remove_model(arm_handle)
+            except Exception:
+                pass
+        self.arm_handles.clear()
         if self._created_handles:
             try:
                 self._session.remove_objects(list(reversed(self._created_handles)))
