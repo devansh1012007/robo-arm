@@ -5,7 +5,7 @@ services:
       dockerfile: docker/Dockerfile
       args:
         BASE_IMAGE: ${BASE_IMAGE:-ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f}
-        COPPELIASIM_SHA256: ${COPPELIASIM_SHA256:-0578b198429c2818ec81e0201096feb9eb1a7b1e68aa9efdc127b9576d2281e5}
+        COPPELIASIM_SHA256: ${COPPELIASIM_SHA256:-7449f483f7974a664b036da524e2e45aee0753f30b08580533cc482c0d3129c8}
     image: robo-arm-coppelia:4.10.0
     # Override ROBOARM_UID/ROBOARM_GID on Linux hosts if ../artifacts is owned by a different UID.
     user: "${ROBOARM_UID:-10001}:${ROBOARM_GID:-10001}"

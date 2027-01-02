@@ -265,6 +265,9 @@ class DockerConfigTests(unittest.TestCase):
         self.assertIn("../artifacts:/app/artifacts", compose)
         self.assertIn('"127.0.0.1:23000:23000"', compose)
         self.assertNotIn('"23000:23000"', compose)
+        dockerfile = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("7449f483f7974a664b036da524e2e45aee0753f30b08580533cc482c0d3129c8", dockerfile)
+        self.assertIn("7449f483f7974a664b036da524e2e45aee0753f30b08580533cc482c0d3129c8", compose)
 
     def test_entrypoint_syntax_is_valid(self) -> None:
         entrypoint = REPO_ROOT / "docker" / "entrypoint.sh"

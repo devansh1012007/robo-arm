@@ -1,0 +1,52 @@
+name: Docker Smoke
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "docker/**"
+      - ".dockerignore"
+      - "requirements-common.txt"
+      - "requirements-coppelia.txt"
+      - "scripts/install_wheelhouse.sh"
+      - ".github/workflows/docker-smoke.yml"
+  pull_request:
+    branches: [master]
+    paths:
+      - "docker/**"
+      - ".dockerignore"
+      - "requirements-common.txt"
+      - "requirements-coppelia.txt"
+      - "scripts/install_wheelhouse.sh"
+      - ".github/workflows/docker-smoke.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker-build-and-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build single-stage CoppeliaSim Docker image
+        run: docker build -f docker/Dockerfile -t robo-arm-coppelia:4.10.0 .
+
+      - name: Verify non-root user and fast utility command (no sim startup)
+        run: |
+          docker run --rm robo-arm-coppelia:4.10.0 id | grep -q "uid=10001(roboarm)"
+          docker run --rm robo-arm-coppelia:4.10.0 python3 -m unittest \
+            tests/test_coppelia_labs.py \
+            tests/test_backend_independence.py -v
+
+      - name: Run live headless CoppeliaSim dual-arm lab inside container
+        run: |
+          docker run --rm robo-arm-coppelia:4.10.0 run-lab \
+            --lab dual_arm_handoff_lab \
+            --steps 3
