@@ -52,9 +52,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import functools
+import glob
 import math
 import os
+from pathlib import Path
+import shutil
+import signal
 import socket
+import subprocess
 import time
 import warnings
 
@@ -78,6 +83,9 @@ DEFAULT_PORT = COPPELIA_PORT_DEFAULT
 PORT_CHECK_TIMEOUT_S = 2.0          # TCP probe; the 2.0.4 REQ socket would otherwise block forever
 RECEIVE_TIMEOUT_MS = 30_000         # ms; client.socket.RCVTIMEO for clients the backend creates
 STOP_TIMEOUT_S = 10.0               # wait for sim.simulation_stopped after stopSimulation()
+AUTO_LAUNCH_TIMEOUT_S = 30.0        # wait for an auto-launched CoppeliaSim ZMQ port to open
+AUTO_LAUNCH_POLL_INTERVAL_S = 0.25  # poll interval while waiting for auto-launch
+AUTO_LAUNCH_TERM_TIMEOUT_S = 5.0    # wait for SIGTERM before escalating to SIGKILL
 CLIENT_PACKAGE = "coppeliasim_zmqremoteapi_client"
 INSTALL_HINT = ("Install requirements-coppelia.txt (coppeliasim-zmqremoteapi-client==2.0.4) "
                 "and start CoppeliaSim Edu 4.10.0 rev0 with its ZMQ remote API to use the CoppeliaSim backend")
@@ -376,6 +384,34 @@ def port_open(host: str, port: int, timeout: float = PORT_CHECK_TIMEOUT_S) -> bo
         return probe.connect_ex((host, int(port))) == 0
 
 
+def _resolve_coppelia_binary(coppelia_bin: str = "") -> str:
+    """Locate the CoppeliaSim executable from an explicit path, PATH, or standard install dirs."""
+    explicit = coppelia_bin.strip()
+    if explicit:
+        expanded = Path(explicit).expanduser()
+        if expanded.is_file() and os.access(expanded, os.X_OK):
+            return str(expanded)
+        found = shutil.which(explicit)
+        if found:
+            return found
+        raise RuntimeError(
+            f"ROBOARM_COPPELIA_BIN points to {explicit!r}, which does not exist or is not executable"
+        )
+    for name in ("coppeliaSim.sh", "coppeliaSim"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for pattern in ("/opt/CoppeliaSim*/coppeliaSim.sh", "/Applications/coppeliaSim.app/Contents/MacOS/coppeliaSim"):
+        matches = sorted(glob.glob(pattern))
+        for match in matches:
+            if Path(match).is_file():
+                return match
+    raise RuntimeError(
+        "ROBOARM_COPPELIA_AUTO_LAUNCH is enabled, but no CoppeliaSim executable was found; "
+        "set ROBOARM_COPPELIA_BIN or add coppeliaSim.sh to PATH"
+    )
+
+
 def _remote(method):
     """Turn any failure of a remote call into a ``RuntimeError`` that keeps the server text."""
     @functools.wraps(method)
@@ -403,13 +439,87 @@ class _CoppeliaSession:
     timeout, and any other server error keeps the server's text inside a ``RuntimeError``.
     """
 
-    def __init__(self, client=None, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT):
+    def __init__(self, client=None, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, *,
+                 auto_launch: bool = False, coppelia_bin: str = ""):
         self.host, self.port = host, int(port)
         self.client = client
+        self.auto_launch = bool(auto_launch)
+        self.coppelia_bin = str(coppelia_bin)
+        self._proc = None
         self.sim = None
         self.simIK = None
         self._owns_client = False
         self._open = False
+
+    def _launch_headless(self) -> None:
+        """Spawn a headless CoppeliaSim process in its own session and wait for its ZMQ port."""
+        if self.host.strip().lower() not in ("127.0.0.1", "localhost", "::1"):
+            raise RuntimeError(
+                f"ROBOARM_COPPELIA_AUTO_LAUNCH only supports loopback hosts, got {self.host!r}"
+            )
+        binary = _resolve_coppelia_binary(self.coppelia_bin)
+        cmd = [binary, "-h"]
+        if self.port != DEFAULT_PORT:
+            cmd.append(f"-GzmqRemoteApi.rpcPort={self.port}")
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"could not auto-launch CoppeliaSim via {binary!r}: {type(exc).__name__}: {exc}"
+            ) from exc
+        try:
+            deadline = time.monotonic() + AUTO_LAUNCH_TIMEOUT_S
+            while time.monotonic() < deadline:
+                if port_open(self.host, self.port, timeout=AUTO_LAUNCH_POLL_INTERVAL_S):
+                    return
+                code = self._proc.poll()
+                if code is not None:
+                    self._proc = None
+                    raise RuntimeError(
+                        f"auto-launched CoppeliaSim ({binary!r}) exited with code {code} "
+                        f"before {self.host}:{self.port} opened"
+                    )
+                time.sleep(AUTO_LAUNCH_POLL_INTERVAL_S)
+        except BaseException:
+            self._terminate_proc()
+            raise
+        self._terminate_proc()
+        raise RuntimeError(
+            f"auto-launched CoppeliaSim ({binary!r}) did not open {self.host}:{self.port} "
+            f"within {AUTO_LAUNCH_TIMEOUT_S:g} s"
+        )
+
+    def _terminate_proc(self) -> None:
+        """Terminate ONLY the CoppeliaSim process spawned by this session, if any."""
+        proc = self._proc
+        if proc is None:
+            return
+        self._proc = None
+        if proc.poll() is not None:
+            return
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except ProcessLookupError:
+            return
+        try:
+            proc.wait(timeout=AUTO_LAUNCH_TERM_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            try:
+                if hasattr(os, "killpg"):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except ProcessLookupError:
+                return
+            proc.wait(timeout=AUTO_LAUNCH_TERM_TIMEOUT_S)
 
     def connect(self) -> None:
         """Create (if needed) the client and fetch the ``sim`` and ``simIK`` namespaces."""
@@ -419,19 +529,28 @@ class _CoppeliaSession:
             except ImportError as exc:
                 raise RuntimeError(INSTALL_HINT) from exc
             if not port_open(self.host, self.port):
-                raise RuntimeError(
-                    f"CoppeliaSim's ZMQ remote API is not reachable at {self.host}:{self.port} "
-                    f"(no TCP listener within {PORT_CHECK_TIMEOUT_S:g} s); start CoppeliaSim Edu 4.10.0 rev0 "
-                    "with the ZMQ remote API add-on first")
+                if self.auto_launch:
+                    self._launch_headless()
+                else:
+                    raise RuntimeError(
+                        f"CoppeliaSim's ZMQ remote API is not reachable at {self.host}:{self.port} "
+                        f"(no TCP listener within {PORT_CHECK_TIMEOUT_S:g} s); start CoppeliaSim Edu 4.10.0 rev0 "
+                        "with the ZMQ remote API add-on first")
             try:
                 self.client = RemoteAPIClient(self.host, self.port)
             except Exception as exc:
+                self._terminate_proc()
                 raise RuntimeError(f"could not create the ZMQ remote API client for {self.host}:{self.port}: "
                                    f"{type(exc).__name__}: {exc}") from exc
             self.client.socket.RCVTIMEO = RECEIVE_TIMEOUT_MS
             self._owns_client = True
-        self.sim = self._require("sim")
-        self.simIK = self._require("simIK")
+        try:
+            self.sim = self._require("sim")
+            self.simIK = self._require("simIK")
+        except Exception:
+            if self._proc is not None:
+                self._terminate_proc()
+            raise
         self._open = True
 
     def _require(self, name):
@@ -459,20 +578,26 @@ class _CoppeliaSession:
         return True
 
     def close(self) -> None:
-        """Release the namespaces; a client the backend created is shut down, an injected one is left alone."""
+        """Release the namespaces; a client or process the backend created is shut down, injected ones are left alone."""
         self._open = False
         failures: list[tuple[str, Exception]] = []
-        if self._owns_client and self.client is not None:
+        try:
+            if self._owns_client and self.client is not None:
+                try:
+                    self.client.socket.close()
+                except Exception as exc:
+                    failures.append(("socket.close", exc))
+                try:
+                    self.client.context.term()
+                except Exception as exc:
+                    failures.append(("context.term", exc))
+                self._owns_client = False
+            self.sim = self.simIK = None
+        finally:
             try:
-                self.client.socket.close()
+                self._terminate_proc()
             except Exception as exc:
-                failures.append(("socket.close", exc))
-            try:
-                self.client.context.term()
-            except Exception as exc:
-                failures.append(("context.term", exc))
-            self._owns_client = False
-        self.sim = self.simIK = None
+                failures.append(("terminate_proc", exc))
         if failures:
             if len(failures) == 1:
                 _, exc = failures[0]
@@ -1036,14 +1161,15 @@ class CoppeliaTableSim:
     step_count = 0             # physics steps taken through _step since the build/reset (reset steps excluded)
 
     def __init__(self, objects=None, *, gui: bool = False, client=None, host: str = DEFAULT_HOST,
-                 port: int = DEFAULT_PORT, engine: str = "mujoco", panda_model: str | None = None):
+                 port: int = DEFAULT_PORT, engine: str = "mujoco", panda_model: str | None = None,
+                 auto_launch: bool = False, coppelia_bin: str = ""):
         self.physics_engine = str(engine).lower()   # "mujoco" | "bullet" (canonical lower case)
         engine_code(engine)  # validate before touching the application
         self.gui = gui
         self._scene_spec = [tuple(entry) for entry in objects] if objects is not None else [
             ("blue-cube", "blue", 35, 16, 5), ("red-cube", "red", 42, 42, 8)]
         self._panda_model = panda_model
-        self._session = _CoppeliaSession(client, host, port)
+        self._session = _CoppeliaSession(client, host, port, auto_launch=auto_launch, coppelia_bin=coppelia_bin)
         self.p = _PyBulletShim(self._session, self._step)
         self.objects: list[SimObject] = []
         self.body_colors: dict[int, str] = {}
@@ -1343,6 +1469,16 @@ class CoppeliaTableSim:
                 raise
             raise ValueError(f"unknown body_id {body_id!r}") from exc
         return tuple(float(v) for v in linear), tuple(float(v) for v in angular)
+
+    def get_body_aabb(self, body_id: int) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        """World-frame axis-aligned bounding box ``(min_m, max_m)`` of a scene shape
+        (same contract as :meth:`get_body_pose`)."""
+        try:
+            return self.p.getAABB(int(body_id), -1)
+        except RuntimeError as exc:
+            if not self._session.open or "did not answer" in str(exc):
+                raise
+            raise ValueError(f"unknown body_id {body_id!r}") from exc
 
     @property
     def grasp_constraint_active(self) -> bool:
