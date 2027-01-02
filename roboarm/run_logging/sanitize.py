@@ -20,12 +20,18 @@ markers ``"NaN"``/``"Infinity"``/``"-Infinity"`` in detail subtrees and
 generic numeric keeps alike (#153), so sanitized output survives
 ``json.dumps(..., allow_nan=False)`` as strict JSON. The exported
 ``json_default`` fallback applies the same mapping in its ndarray /
-``as_dict()`` / dataclass branches (#192), so direct strict dumps of
-unsanitized values through it stay strict too (a bare ``np.float64``
-still bypasses ``json_default`` entirely -- the encoder treats the
-float subclass natively; only ``sanitize()`` converts those).
-Cyclic containers and nesting deeper than ``_MAX_SANITIZE_DEPTH`` collapse
-to ``[REDACTED]`` instead of recursing without bound (issue #154).
+``as_dict()`` / dataclass / set branches (#192/#212), walking plain
+containers and mapping keys nested inside those results, so direct
+strict dumps of unsanitized values through it stay strict too. Two
+encoder-native bypasses remain accepted bounds (#212): a bare
+``np.float64`` and plain list/tuple/dict structures passed straight
+to ``json.dumps`` never reach ``json_default`` at all -- the encoder
+handles those types itself (``allow_nan=False`` raises on a nested
+non-finite float); only ``sanitize()`` converts those first, as every
+recorder path does. Cyclic containers (including cyclic dataclass /
+``as_dict()`` results) and nesting deeper than
+``_MAX_SANITIZE_DEPTH`` collapse to ``[REDACTED]`` instead of
+recursing without bound (issues #154/#212).
 """
 from __future__ import annotations
 
@@ -70,10 +76,16 @@ _KEY_SUBSTRINGS = (
     "access_key", "signature",
 )
 # Digest parameter names whose `&param=value` continuation extends a
-# scheme tail (#210): `nonce` is credential material there, but the word
-# alone is not a secret key elsewhere, so it is not a `_KEY_SUBSTRINGS`
-# entry.
-_DIGEST_SECRET_PARAM_RE = re.compile(r"(?i)nonce|token|secret|auth|password")
+# scheme tail (#210), matched as whole `-`/`_`/camelCase components of
+# the parameter name by _digest_param_is_secret (#215): `nonce` is
+# credential material there, but the word alone is not a secret key
+# elsewhere, so it is not a `_KEY_SUBSTRINGS` entry. Component matching
+# (not substring) keeps benign boundaries intact: `&author=` /
+# `&tokenizer=` do not qualify, while `&auth_token=` / `&cnonce=` /
+# `&authToken=` do.
+_DIGEST_SECRET_PARAM_WORDS = frozenset({
+    "nonce", "token", "secret", "auth", "password", "authorization",
+})
 _EXACT_SECRET_KEYS = {"headers", "key"}
 # Narrative/benign keys that contain a substring spuriously.
 _BENIGN_KEYS = {"author", "authors", "authority"}
@@ -83,6 +95,13 @@ _TOKEN_DETAILS_SUFFIX = "_tokens_details"
 _TOKEN_COUNT_KEYS = {"tokens", "token_count", "max_tokens"}
 
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
+# Bare `Basic <value>` fragments without an Authorization key (#212):
+# unlike Bearer (a word that is almost always the scheme), "Basic" is
+# common narrative, so the payload must pass a stricter shape gate
+# (see _redact_bare_basic) before anything redacts.
+_BARE_BASIC_RE = re.compile(
+    r"(?i)\bBasic(\s+)"
+    r"(\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|\[[^\]]*\]|[^\s\"',;&<>\[\]\)}]+)")
 _SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
 # Bare "token <value>" in free text (e.g. exception messages). Bounded to
 # credential-shaped values (contains a digit, '-'/'_'/'.', or is long) so
@@ -145,6 +164,23 @@ _DOUBLE_QUOTED_VALUE_RE = re.compile(
     r"(?P<open>\\?\")(?P<value>(?:[^\"\\]|\\(?!\"))*)(?P<close>\\?\")")
 _SINGLE_QUOTED_VALUE_RE = re.compile(
     r"(?P<open>\\?')(?P<value>(?:[^'\\]|\\(?!'))*)(?P<close>\\?')")
+# Escape-aware quoted spans for Digest `&`-continuations (#228/#234):
+# the same form the parameter regexes use, so an escaped quote inside
+# a continuation value (`&nonce="ab\"<fake>"`) does not end the value
+# early and strand the tail, and the optional-backslash delimiters
+# (`\\?"...\\?"`) consume double-encoded (backslash-before-quote)
+# spans (`&nonce=\"<fake>\"`) whole without letting a closing `\"`
+# end the span early (content escapes consume `\"` as a pair unless
+# it is the closer). The value helpers above stay escape-blind for
+# their (double-encoded JSON) callers.
+_ESCAPED_DOUBLE_QUOTED_RE = re.compile(r'\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"')
+_ESCAPED_SINGLE_QUOTED_RE = re.compile(r"\\?'(?:[^'\\]|\\[\s\S])*\\?'")
+# Bracketed span for Digest parameter values (#228): the parameter
+# regexes accept `\[[^\]]*\]` whole, so a continuation scan must skip
+# to the closing bracket even when the contents carry `&`/`=`
+# (`response=[x&ok=<fake>]`); _BRACKETED_VALUE_RE (assignment values)
+# excludes those characters and would cut mid-value.
+_BRACKETED_SPAN_RE = re.compile(r"\[[^\]]*\]")
 _UNQUOTED_VALUE_RUN_RE = re.compile(r"[^\s\"',;&<>\[\]\)}]+")
 _AUTHORIZATION_RE = re.compile(
     r"(?i)\b(?P<key>authorization)(?P<sep>\s*[:=]\s*)"
@@ -156,26 +192,30 @@ _AUTHORIZATION_RE = re.compile(
     # values are consumed whole too (#204 item 3).
     r"(?:(?P<dscheme>Digest)\s+"
     r"(?P<dparams>(?:[A-Za-z][A-Za-z0-9_-]*="
-    r"(?:\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+)"
+    r"(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+)"
     # `&param=value`/`&segment` continuations (#210) are folded into
     # each parameter iteration (including the first) so the params
     # loop stays the outermost consumer -- a separate trailing group
-    # let the `value` alternative win by backtracking.
-    r"(?:&(?:\"[^\"]*\"|'[^']*'|[^\s\"',;&<>\[\]\)}=]+"
-    r"(?:=(?:\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s\"',;&<>\[\]\)}]+))?))*"
+    # let the `value` alternative win by backtracking. Quoted
+    # alternatives are escape-aware like the parameter values (#212).
+    r"(?:&(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s\"',;&<>\[\]\)}=]+"
+    r"(?:=(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|\[[^\]]*\]|[^\s\"',;&<>\[\]\)}]+))?))*"
     r"(?:\s*[,;]\s*|\s+)?)+)"
     r"|(?:(?P<scheme>[A-Za-z][A-Za-z0-9_-]*)\s+)?"
     # The [REDACTED] alternative keeps an already-redacted scheme+payload
     # (Authorization=Basic [REDACTED]) a fixed point instead of letting
     # the single-token `=` rule re-redact the scheme word on a re-pass.
-    r"(?P<value>(?:\[REDACTED\]|[^\s,;\"'<>\[\]\)}]+)))"
+    # Quoted payloads are escape-aware (#231, mirroring _SCHEME_TAIL_RE):
+    # `Authorization: Basic "ab\"<fake>"` consumes whole instead of
+    # failing the value alternative and stranding the secret.
+    r"(?P<value>(?:\[REDACTED\]|\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|[^\s,;\"'<>\[\]\)}]+)))"
 )
 # Parameter tail after a `Digest` scheme word in a non-exact assignment
 # (padded authorization keys, `token=Digest ...`; issue #181 extends the
 # assignment scanner to consume it -- see _SCHEME_TAIL_RE there).
 _DIGEST_PARAMS_TAIL_RE = re.compile(
     r"(?:(?:\s*[,;]\s*|\s+)[A-Za-z][A-Za-z0-9_-]*="
-    r"(?:\"[^\"]*\"|'[^']*'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+))+"
+    r"(?:\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'|\[[^\]]*\]|[^\s,;\"'<>\[\]\)}]+))+"
 )
 # Scheme is bounded (issue #124); username is delimiter-bounded only
 # (issue #133): a username scan can only start after a <=32-char scheme
@@ -193,7 +233,10 @@ _DIGEST_PARAMS_TAIL_RE = re.compile(
 # (`user:pass@h.test/p@x`) can never be reached because the password
 # class cannot cross `/`. A port (`user@h:8080/path`, no trailing `@`)
 # or a bare `user@h/` stays preserved because no `@` follows the
-# password within the host segment.
+# password within the host segment. PINNED accepted bound (#216): a
+# single-`@` merged-host form (`user:pa:ss@<fake>h.test/p`) redacts
+# only the password segment -- the merged remainder is syntactically
+# the host and stays (pinned in test_sanitize_issue216_pinned_bounds).
 _URL_USERINFO_RE = re.compile(
     r"([A-Za-z][A-Za-z0-9+.\-]{0,31}://[^\s/:\"'<>]+:)([^\s/\"'<>?#]+)(@)"
 )
@@ -214,16 +257,19 @@ _AUTH_SCHEME_WORDS = frozenset({
     "token", "aws4-hmac-sha256",
 })
 _SCHEME_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
-# Quoted scheme payloads are escape-aware (#204 item 6): `\"` inside
-# the quotes does not end the payload, so `Basic "ab\"<fake>"` is
-# consumed whole. (The assignment quoted-value escaped-quote bound
-# documented on _CREDENTIAL_ASSIGNMENT_RE is a separate path and
-# stays as pinned.) Bare payloads stop at `,`/`;` (#204 item 4,
-# accepted bound): they are list/cookie separators, consistent with
-# the plain-value delimiter bound -- only immediate `&segment`
-# continuations are consumed (see _extend_scheme_tail).
+# Quoted scheme payloads are escape-aware (#204 item 6, #212):
+# `\"` inside the quotes does not end the payload, so
+# `Basic "ab\"<fake>"` is consumed whole, including a
+# backslash-newline escape (`\\[\s\S]`, not `\\.`). Digest quoted
+# parameters use the same escape-aware form (#212). (The assignment
+# quoted-value escaped-quote bound documented on
+# _CREDENTIAL_ASSIGNMENT_RE is a separate path and stays as pinned.)
+# Bare payloads stop at `,`/`;` (#204 item 4, accepted bound): they
+# are list/cookie separators, consistent with the plain-value
+# delimiter bound -- only immediate `&segment` continuations are
+# consumed (see _extend_scheme_tail).
 _SCHEME_TAIL_RE = re.compile(
-    r"\s+(?P<payload>\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"
+    r"\s+(?P<payload>\\?\"(?:[^\"\\]|\\[\s\S])*\\?\"|\\?'(?:[^'\\]|\\[\s\S])*\\?'"
     r"|\[REDACTED\]|[^\s\"',;&<>\[\]\)}]+)"
 )
 # Credential path segments (issues #127): the credential word must be a
@@ -317,23 +363,29 @@ def _scheme_word_shape_ok(word: str) -> bool:
     True when the word is short (<= 12 chars, auth-scheme name scale:
     `OAuth2`, `MAC-HMAC`, `Custom2x`, `MAC_OAuth`) and its first
     non-alphabetic character (digit/`-`/`_`) sits at index >= 3, with
-    no long trailing digit run (`abc12345678` stays a plain value).
+    no digit run of 4+ anywhere (`abc12345678`, `MAC-123456`,
+    `abc_123456`, and mid-word `abc1234x` all stay plain values --
+    issue #214: the bound is evaluated regardless of which character
+    is the first non-alpha, not only for an all-digit remainder).
     Purely alphabetic words return True (unchanged path, any length).
     Longer digit/hyphen-bearing values (a planted secret used as the
     value itself) are not scheme words and keep the plain-value path.
+    The length/index bounds are the pinned accepted remainder of
+    issue #216 (`CustomScheme1`, `Ab1` strand their payloads).
     """
     if word.isalpha():
         return True
     if len(word) > 12:
         return False
-    for index, char in enumerate(word):
-        if not char.isalpha():
-            if index < 3:
-                return False
-            if char.isdigit() and word[index:].isdigit() \
-                    and len(word) - index >= 4:
-                return False
-            return True
+    first_non_alpha = next(
+        (i for i, char in enumerate(word) if not char.isalpha()), None)
+    if first_non_alpha is not None and first_non_alpha < 3:
+        return False
+    run = 0
+    for char in word:
+        run = run + 1 if char.isdigit() else 0
+        if run >= 4:
+            return False
     return True
 
 
@@ -362,11 +414,62 @@ def _redact_url_params(text: str) -> str:
     return _URL_PARAM_RE.sub(replace, text)
 
 
+def _bare_basic_payload_is_shaped(payload: str) -> bool:
+    """Stricter shape gate for a bare ``Basic`` payload (#212).
+
+    Surrounding quotes/brackets are stripped; the pure-length tier of
+    ``_is_credential_shaped`` is deliberately absent, so a long pure-
+    alpha narrative word after "Basic" (``Basic authentication ...``)
+    survives while credential-shaped tokens (mixed alnum, or carrying
+    ``-_./+=``) redact. A pure-alpha token of any length is the pinned
+    accepted remainder -- indistinguishable from narrative.
+    """
+    if len(payload) >= 2 and (
+        (payload[0] == '"' and payload[-1] == '"')
+        or (payload[0] == "'" and payload[-1] == "'")
+        or (payload[0] == "[" and payload[-1] == "]")
+    ):
+        payload = payload[1:-1]
+    core = payload.rstrip(".")
+    if len(core) >= 8 and (
+        any(ch.isdigit() for ch in core) or any(c in core for c in "-_./+=")
+    ):
+        return True
+    return len(core) >= 4 and any(ch.isdigit() for ch in core) \
+        and any(ch.isalpha() for ch in core)
+
+
+def _redact_bare_basic(match: re.Match) -> str:
+    if _bare_basic_payload_is_shaped(match.group(2)):
+        return f"Basic{match.group(1)}{_REDACTED}"
+    return match.group(0)
+
+
 def _redact_bare_token(match: re.Match) -> str:
     value = match.group(3)
     if any(ch.isdigit() for ch in value) or any(c in value for c in "-_.") or len(value) >= 12:
         return f"{match.group(1)}{match.group(2)}{_REDACTED}"
     return match.group(0)
+
+
+def _digest_param_is_secret(name: str) -> bool:
+    """Whole-component secret check for a Digest ``&param`` name (#215).
+
+    The name is split on ``-``/``_`` and lower-to-upper camelCase
+    boundaries, lowercased, and matched component-wise against
+    ``_DIGEST_SECRET_PARAM_WORDS`` -- so ``author``/``tokenizer``
+    (substring lookalikes) do not qualify while ``nonce``,
+    ``auth_token``, ``authToken``, and the Digest-native ``cnonce``
+    do. Used by every scanner that extends over ``&param=value``
+    continuations, so exact-key and assignment forms agree.
+    """
+    if name.lower() == "cnonce":
+        return True
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", name)
+    return any(
+        part.lower() in _DIGEST_SECRET_PARAM_WORDS
+        for part in re.split(r"[-_]", spaced) if part
+    )
 
 
 def _extend_scheme_tail(text: str, end: int) -> int:
@@ -383,15 +486,17 @@ def _extend_scheme_tail(text: str, end: int) -> int:
     ``&param=value`` continuations inside a ``Digest`` parameter list
     whose parameter is secret-shaped (``&nonce=<fake>``) are consumed
     whole too (#210): the param name follows the Digest grammar, so
-    only `=`-joined values under a secret-shaped param name extend,
-    keeping ``&ok=1`` boundaries intact elsewhere. A quoted or
+    only `=`-joined values under a whole-component secret param name
+    (``_digest_param_is_secret``, #215) extend, keeping ``&ok=1`` /
+    ``&author=<v>`` boundaries intact elsewhere. A quoted or
     bracketed bare segment (``&"<fake>"``) extends over its quotes,
-    like the explicit parameter forms.
+    like the explicit parameter forms. Quoted continuations match
+    escape-aware (#228), so ``&nonce="ab\\"<fake>"`` consumes whole.
     """
     while end < len(text) and text[end] == "&":
         quoted = (
-            _DOUBLE_QUOTED_VALUE_RE.match(text, end + 1)
-            or _SINGLE_QUOTED_VALUE_RE.match(text, end + 1)
+            _ESCAPED_DOUBLE_QUOTED_RE.match(text, end + 1)
+            or _ESCAPED_SINGLE_QUOTED_RE.match(text, end + 1)
         )
         if quoted is not None:
             end = quoted.end()
@@ -402,14 +507,14 @@ def _extend_scheme_tail(text: str, end: int) -> int:
         if segment.end() < len(text) and text[segment.end()] == "=":
             value_start = segment.end() + 1
             value_match = (
-                _DOUBLE_QUOTED_VALUE_RE.match(text, value_start)
-                or _SINGLE_QUOTED_VALUE_RE.match(text, value_start)
-                or _BRACKETED_VALUE_RE.match(text, value_start)
+                _ESCAPED_DOUBLE_QUOTED_RE.match(text, value_start)
+                or _ESCAPED_SINGLE_QUOTED_RE.match(text, value_start)
+                or _BRACKETED_SPAN_RE.match(text, value_start)
                 or _UNQUOTED_VALUE_RUN_RE.match(text, value_start)
             )
             if (
                 value_match is None
-                or _DIGEST_SECRET_PARAM_RE.search(segment.group(0)) is None
+                or not _digest_param_is_secret(segment.group(0))
             ):
                 break
             end = value_match.end()
@@ -727,10 +832,67 @@ def _redact_long_credential_assignments(text: str) -> str:
     return "".join(parts)
 
 
+def _digest_amp_cut(text: str, start: int, end: int) -> int | None:
+    """First non-secret ``&param=value`` continuation in a Digest match (#215).
+
+    Mirrors ``_extend_scheme_tail`` over the already-matched exact-key
+    Digest parameters: bare ``&segment`` and quoted continuations and
+    whole-component secret ``&param=value`` forms are payload (skip
+    past their values); the first ``&param`` whose name is not
+    secret-shaped (``&ok=1``, ``&state=ok``, ``&author=<v>``) is the
+    cut point, returned so the caller can preserve it and everything
+    after it verbatim instead of dropping it (the #210 folding regex
+    is ungated by param name). ``None`` when every continuation is
+    payload.
+
+    Quote-aware (#228): the scan is sequential and skips escape-aware
+    quoted spans and bracketed values whole, so an ``&`` inside a
+    quoted parameter value (``response="x&ok=<fake>"``) is payload,
+    never a cut point -- only an ``&`` outside any span can cut.
+    """
+    pos = start
+    while pos < end:
+        char = text[pos]
+        if char in "\"'":
+            quoted_re = (_ESCAPED_DOUBLE_QUOTED_RE if char == '"'
+                         else _ESCAPED_SINGLE_QUOTED_RE)
+            quoted = quoted_re.match(text, pos)
+            pos = quoted.end() if quoted is not None else pos + 1
+            continue
+        if char == "[":
+            bracketed = _BRACKETED_SPAN_RE.match(text, pos)
+            pos = bracketed.end() if bracketed is not None else pos + 1
+            continue
+        if char == "&":
+            segment = _AMP_SEGMENT_RE.match(text, pos + 1)
+            if segment is None:
+                return None
+            if segment.end() < len(text) and text[segment.end()] == "=":
+                if not _digest_param_is_secret(segment.group(0)):
+                    return pos
+                value_match = (
+                    _ESCAPED_DOUBLE_QUOTED_RE.match(text, segment.end() + 1)
+                    or _ESCAPED_SINGLE_QUOTED_RE.match(text, segment.end() + 1)
+                    or _BRACKETED_SPAN_RE.match(text, segment.end() + 1)
+                    or _UNQUOTED_VALUE_RUN_RE.match(text, segment.end() + 1)
+                )
+                if value_match is None:
+                    return pos
+                pos = value_match.end()
+                continue
+            pos = segment.end()
+            continue
+        pos += 1
+    return None
+
+
 def _redact_authorization(match: re.Match) -> str:
     if match.group("dscheme") is not None:
+        cut = _digest_amp_cut(
+            match.string, match.start("dparams"), match.end("dparams"))
+        suffix = match.string[cut:match.end()] if cut is not None else ""
         return f"{match.group('key')}{match.group('sep')}" \
-            f"{match.group('dscheme')} {_REDACTED}"
+            f"{match.group('dscheme')} {_REDACTED}{suffix}"
     scheme, value = match.group("scheme"), match.group("value")
     if scheme is not None:
         return f"{match.group('key')}{match.group('sep')}{scheme} {_REDACTED}"
@@ -799,6 +961,7 @@ def redact_text(text: str) -> str:
     text = _redact_credential_assignments(text)
     text = _AUTHORIZATION_RE.sub(_redact_authorization, text)
     text = _BEARER_RE.sub(f"Bearer {_REDACTED}", text)
+    text = _BARE_BASIC_RE.sub(_redact_bare_basic, text)
     text = _SK_RE.sub(_REDACTED, text)
     text = _TOKEN_VALUE_RE.sub(_redact_bare_token, text)
     text = _redact_url_params(text)
@@ -990,18 +1153,59 @@ def sanitize(
     return redact_text(str(value))
 
 
-def _strict_json_safe(value: Any) -> Any:
+def _strict_json_key(key: Any, _seen: set[int], _depth: int) -> Any:
+    """JSON-safe form of a mapping key inside a ``json_default`` result (#212).
+
+    Valid JSON key types (``str``/``int``/finite ``float``/``bool``/
+    ``None``) pass through; non-finite floats become their marker
+    strings and numpy scalar keys unwrap (``np.int64(5)`` -> ``5``,
+    the encoder otherwise raises ``TypeError``/``ValueError`` on
+    them). Any other key type is walked and, if the walk does not
+    yield a scalar key, stringified. Key collisions after mapping
+    (e.g. ``inf`` and ``"Infinity"``) collapse last-wins, matching
+    dict construction.
+    """
+    if isinstance(key, str):
+        return key
+    if key is None or isinstance(key, (bool, int)):
+        return key
+    if isinstance(key, float):
+        return _finite_float_or_marker(key)
+    if isinstance(key, np.generic):
+        return _strict_json_key(key.item(), _seen, _depth + 1)
+    if isinstance(key, Path):
+        return str(key)
+    walked = _strict_json_safe(key, _seen, _depth + 1)
+    if walked is None or isinstance(walked, (str, int, float, bool)):
+        return walked
+    return str(walked)
+
+
+def _strict_json_safe(
+    value: Any, _seen: set[int] | None = None, _depth: int = 0,
+) -> Any:
     """Marker-map non-finite floats anywhere in a ``json_default`` result.
 
     The encoder only calls ``json_default`` for the outermost unknown
     object; floats nested inside the returned structure are encoded
     natively (``allow_nan=True`` would emit ``NaN``/``Infinity`` tokens,
     ``allow_nan=False`` would raise), so the ndarray / ``as_dict()`` /
-    dataclass branches must map them before returning (#192). Mirrors
-    ``intent._strict_json_safe``; finite values pass through unchanged
-    and container shapes are preserved (tuples become lists, exactly
-    as the encoder would render them).
+    dataclass / set branches must map them before returning (#192).
+    Plain containers and mapping keys nested in those results are
+    walked too (#212). Finite values pass through unchanged and
+    container shapes follow the encoder (tuples/sets become lists).
+
+    Cycle/depth safety (#154 parity, #212): ``_seen`` holds ids of
+    ancestor containers/objects only (removed on branch exit), so a
+    cyclic dataclass, self-referential ``as_dict()`` result, or
+    cyclic plain container collapses to ``[REDACTED]`` at the repeat
+    point instead of recursing to ``RecursionError``; nesting past
+    ``_MAX_SANITIZE_DEPTH`` collapses the same way.
     """
+    if _depth > _MAX_SANITIZE_DEPTH:
+        return _REDACTED
+    if _seen is None:
+        _seen = set()
     if isinstance(value, float):
         # Covers np.float64 leaves nested in a returned structure; a
         # bare top-level np.float64 never reaches json_default at all.
@@ -1009,17 +1213,57 @@ def _strict_json_safe(value: Any) -> Any:
     if isinstance(value, np.generic):
         item = value.item()
         return _finite_float_or_marker(item) if isinstance(item, float) else item
-    if isinstance(value, np.ndarray):
-        return _strict_json_safe(value.tolist())
     if isinstance(value, Mapping):
-        return {key: _strict_json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_strict_json_safe(item) for item in value]
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            return {
+                _strict_json_key(key, _seen, _depth + 1):
+                    _strict_json_safe(item, _seen, _depth + 1)
+                for key, item in value.items()
+            }
+        finally:
+            _seen.discard(marker)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            return [_strict_json_safe(item, _seen, _depth + 1) for item in value]
+        finally:
+            _seen.discard(marker)
     if is_dataclass(value) and not isinstance(value, type):
-        return _strict_json_safe(
-            {field.name: getattr(value, field.name) for field in fields(value)})
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            return _strict_json_safe(
+                {field.name: getattr(value, field.name) for field in fields(value)},
+                _seen, _depth + 1)
+        finally:
+            _seen.discard(marker)
     if hasattr(value, "as_dict"):
-        return _strict_json_safe(value.as_dict())
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            return _strict_json_safe(value.as_dict(), _seen, _depth + 1)
+        finally:
+            _seen.discard(marker)
+    if isinstance(value, np.ndarray):
+        marker = id(value)
+        if marker in _seen:
+            return _REDACTED
+        _seen.add(marker)
+        try:
+            return _strict_json_safe(value.tolist(), _seen, _depth + 1)
+        finally:
+            _seen.discard(marker)
     if isinstance(value, Path):
         return str(value)
     return value
@@ -1030,13 +1274,19 @@ def json_default(value: Any) -> Any:
     if hasattr(value, "as_dict"):
         return _strict_json_safe(value.as_dict())
     if is_dataclass(value) and not isinstance(value, type):
-        return _strict_json_safe(
-            {field.name: getattr(value, field.name) for field in fields(value)})
+        # Walk the dataclass directly (fields -> _strict_json_safe)
+        # instead of dataclasses.asdict(): asdict recurses into nested
+        # dataclasses itself, so a cyclic dataclass would exhaust the
+        # stack before the cycle guard could see it (#212). For
+        # acyclic values the result is identical (tuples become lists).
+        return _strict_json_safe(value)
     if isinstance(value, np.generic):
         item = value.item()
         return _finite_float_or_marker(item) if isinstance(item, float) else item
     if isinstance(value, np.ndarray):
         return _strict_json_safe(value.tolist())
+    if isinstance(value, (set, frozenset)):
+        return _strict_json_safe(value)
     if isinstance(value, Path):
         return str(value)
     raise TypeError(f"cannot serialize {type(value).__name__}")

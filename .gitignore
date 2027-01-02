@@ -45,6 +45,12 @@ desktop.ini
 
 # RoboArm runtime outputs and local benchmark checkouts
 artifacts/
+
+# Perception v2 detector weights (optional stack; see requirements-perception.txt)
+*.pt
+*.pth
+*.onnx
+.cache/
 benchmarks/upstream/
 native-eval*.json
 

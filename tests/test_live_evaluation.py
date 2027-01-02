@@ -912,7 +912,7 @@ class LiveEvaluationTests(unittest.TestCase):
             self.assertTrue(summary["complete"])
 
     def test_termination_category_exact_string_fallback_table(self):
-        budget = ("(per-attempt timeout 60s, nominal worst-case turn budget 183s; "
+        budget = ("(per-attempt timeouts 29.202s, 44.651s, 87.441s, nominal worst-case turn budget 164.294s; "
                   "per-attempt socket timeouts, not a total deadline)")
         cases = [
             (f"RuntimeError: OpenCode vision action request timed out after 3 attempts {budget}: TimeoutError: timed out",
@@ -975,7 +975,7 @@ class LiveEvaluationTests(unittest.TestCase):
                          "verified_success")
 
     def test_structured_exception_outcome_kind_wins_over_error_text(self):
-        budget = ("(per-attempt timeout 60s, nominal worst-case turn budget 183s; "
+        budget = ("(per-attempt timeouts 29.202s, 44.651s, 87.441s, nominal worst-case turn budget 164.294s; "
                   "per-attempt socket timeouts, not a total deadline)")
 
         def make_error(text, outcome_kind):
@@ -1284,7 +1284,7 @@ class LiveMainDiscoveryTests(unittest.TestCase):
 
 
     def test_matrix_estimate_uses_injected_policy(self):
-        policy = ModelRequestPolicy(timeout_seconds=10, max_attempts=2,
+        policy = ModelRequestPolicy(attempt_timeouts_seconds=(10, 10), max_attempts=2,
                                     backoff_base_seconds=1, backoff_max_seconds=8)
         self.assertEqual(policy.worst_case_seconds, 21.0)
         estimate = _matrix_estimate(model_count=2, scenario_count=7, seed_count=3,
@@ -1304,13 +1304,14 @@ class LiveMainDiscoveryTests(unittest.TestCase):
         self.assertEqual(estimate["episodes"], 21)
         self.assertEqual(estimate["max_policy_calls"], 252)
         self.assertEqual(estimate["max_attempts"], 756)
-        self.assertEqual(estimate["worst_case_seconds"], 46116)
-        self.assertAlmostEqual(estimate["worst_case_seconds"] / 3600, 12.81)
+        self.assertAlmostEqual(estimate["worst_case_seconds"], 41402.088, places=6)
+        self.assertAlmostEqual(estimate["worst_case_seconds"] / 3600, 11.50058, places=5)
         estimate15 = _matrix_estimate(model_count=15, scenario_count=7, seed_count=3,
                                       max_turns=12, policy=policy)
         self.assertEqual(estimate15["episodes"], 315)
         self.assertEqual(estimate15["max_attempts"], 11340)
-        self.assertAlmostEqual(estimate15["worst_case_seconds"] / 3600, 192.15)
+        self.assertAlmostEqual(estimate15["worst_case_seconds"], 621031.32, places=4)
+        self.assertAlmostEqual(estimate15["worst_case_seconds"] / 3600, 172.5087, places=5)
 
     def test_default_enrollment_over_cap_is_gated_before_matrix(self):
         discovered = tuple(_candidate(f"free-{suffix}") for suffix in "abcd")
@@ -1380,8 +1381,8 @@ class LiveMainDiscoveryTests(unittest.TestCase):
         self.assertIsNone(result.code)
         self.assertIn("models=3", result.stdout)
         self.assertIn("episodes_per_model=21", result.stdout)
-        self.assertIn("worst_case_seconds_per_turn=183", result.stdout)
-        self.assertIn("worst_case_time_s=138348", result.stdout)
+        self.assertIn("worst_case_seconds_per_turn=164.294", result.stdout)
+        self.assertIn("worst_case_time_s=124206", result.stdout)
         self.assertIn("worst_case_time_h=", result.stdout)
         self.assertIn("enrollment=default", result.stdout)
         self.assertIn("catalog_status=ok", result.stdout)
@@ -1401,7 +1402,7 @@ class LiveMainDiscoveryTests(unittest.TestCase):
         self.assertIsNone(result.code)
         self.assertIn("models=1", result.stdout)
         self.assertIn("catalog_status=unavailable-degraded", result.stdout)
-        self.assertIn("worst_case_time_s=46116", result.stdout)
+        self.assertIn("worst_case_time_s=41402", result.stdout)
 
 
 if __name__ == "__main__":

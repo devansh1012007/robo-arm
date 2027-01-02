@@ -10,7 +10,15 @@ from .evaluation import evaluate_scenario, run_catalog
 from .harness import run_episode
 from .run_logging import default_run_dir
 from .scenarios import scenario_names
-from .settings import MODEL, SIM_BACKENDS, SIM_BACKEND_DEFAULT, SIM_BACKEND_ENV
+from .settings import (
+    MODEL,
+    PERCEPTION_MODES,
+    PERCEPTION_MODE_DEFAULT,
+    PERCEPTION_MODE_ENV,
+    SIM_BACKENDS,
+    SIM_BACKEND_DEFAULT,
+    SIM_BACKEND_ENV,
+)
 
 
 def run(
@@ -32,6 +40,7 @@ def run(
     artifact_dir: str | Path | None = None,
     disable_run_artifacts: bool = False,
     sim_backend: str | None = None,
+    perception_mode: str | None = None,
 ):
     """Compatibility facade: offline baseline or the shared agentic harness.
 
@@ -49,7 +58,7 @@ def run(
         if artifact_dir is not None and not disable_run_artifacts:
             print("warning: run artifacts are only written for --model runs; ignoring artifact_dir")
         outcome = evaluate_scenario(scenario, seed=seed, variation_cm=variation_cm, gui=gui,
-                                    sim_backend=sim_backend)
+                                    sim_backend=sim_backend, perception_mode=perception_mode)
         print(
             f"offline scenario={outcome.scenario} seed={outcome.seed} success={outcome.success} "
             f"grasped={outcome.grasped} distance_cm={outcome.distance_cm} detail={outcome.detail}"
@@ -76,6 +85,7 @@ def run(
         on_action_result=on_action_result,
         artifact_dir=selected_artifact_dir,
         sim_backend=sim_backend,
+        perception_mode=perception_mode,
     )
 
 
@@ -99,6 +109,10 @@ def main() -> None:
     parser.add_argument("--sim-backend", choices=list(SIM_BACKENDS),
                         help=f"simulator backend for scripted and --model runs (default: {SIM_BACKEND_DEFAULT}, "
                              f"or the {SIM_BACKEND_ENV} environment variable when set)")
+    parser.add_argument("--perception-mode", choices=list(PERCEPTION_MODES),
+                        help=f"perception provider for scripted and --model runs (default: {PERCEPTION_MODE_DEFAULT}, "
+                             f"or the {PERCEPTION_MODE_ENV} environment variable when set; detector tiers "
+                             "need requirements-perception.txt)")
     args = parser.parse_args()
     if args.max_turns < 1:
         parser.error("max-turns must be positive")
@@ -114,7 +128,7 @@ def main() -> None:
         if args.artifact_dir is not None and not args.disable_run_artifacts:
             print("warning: --artifact-dir is ignored for --evaluate-catalog (scripted runs are not logged)")
         outcomes = run_catalog(seed=args.seed, variation_cm=args.variation_cm, max_tasks=args.max_tasks,
-                               sim_backend=args.sim_backend)
+                               sim_backend=args.sim_backend, perception_mode=args.perception_mode)
         for outcome in outcomes:
             print(
                 f"scenario={outcome.scenario} success={outcome.success} grasped={outcome.grasped} "
@@ -136,6 +150,7 @@ def main() -> None:
         artifact_dir=args.artifact_dir,
         disable_run_artifacts=args.disable_run_artifacts,
         sim_backend=args.sim_backend,
+        perception_mode=args.perception_mode,
     )
 
 

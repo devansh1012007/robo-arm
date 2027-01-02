@@ -97,6 +97,7 @@ class ModelRequestPolicySourceTests(unittest.TestCase):
     def test_absent_variables_are_default(self):
         self.assertEqual(self._sources_in_empty_cwd({}), {
             "timeout_seconds": "default",
+            "attempt_timeouts_seconds": "default",
             "max_attempts": "default",
             "backoff_base_seconds": "default",
             "backoff_max_seconds": "default",
@@ -105,11 +106,13 @@ class ModelRequestPolicySourceTests(unittest.TestCase):
     def test_whitespace_is_default_and_present_value_is_env_per_field(self):
         sources = self._sources_in_empty_cwd({
             "ROBOARM_MODEL_TIMEOUT_SECONDS": "  ",
+            "ROBOARM_MODEL_ATTEMPT_TIMEOUTS_SECONDS": "5,10,20",
             "ROBOARM_MODEL_MAX_ATTEMPTS": "60",
             "ROBOARM_MODEL_BACKOFF_BASE_SECONDS": "1",
         })
         self.assertEqual(sources, {
             "timeout_seconds": "default",
+            "attempt_timeouts_seconds": "env",
             "max_attempts": "env",
             "backoff_base_seconds": "env",
             "backoff_max_seconds": "default",

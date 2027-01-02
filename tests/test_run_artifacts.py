@@ -480,8 +480,13 @@ class RunArtifactsTests(unittest.TestCase):
                     self.assertEqual(sanitize(text), text)
             # Space-delimiter tail stays cut (accepted bound): the word
             # after the space is narrative-separator text, not consumed.
+            # Digit-heavy/digit-start plain values are not scheme words
+            # (#212 gate pin; see test_sanitize_issue212_*).
             self.assertEqual(
                 sanitize("password=abc12345678 word"),
+                "password=[REDACTED] word")
+            self.assertEqual(
+                sanitize("password=1234abcd5678 word"),
                 "password=[REDACTED] word")
             # Inherited substring false positives keep the structured
             # path's semantics in free text (accepted bound, #127 item 5).
@@ -588,6 +593,96 @@ class RunArtifactsTests(unittest.TestCase):
                 with self.subTest(text=text):
                     self.assertEqual(sanitize(text), text)
 
+    def test_sanitize_issue212_bare_basic_and_digest_escapes(self):
+        # Issue #212 items 1+3. (1) Bare `Basic <fake>` fragments
+        # (no Authorization key) now redact under a stricter shape
+        # gate than _is_credential_shaped: the pure-length tier is
+        # absent, so narrative words after "Basic" survive and a
+        # pure-alpha token of any length is the pinned accepted
+        # remainder (indistinguishable from narrative). (3) Digest
+        # quoted parameters and quoted scheme payloads are
+        # escape-aware (including backslash-newline), so an escaped
+        # quote no longer strands the rest of the secret. The plain
+        # assignment quoted-value escaped-quote bound documented on
+        # _CREDENTIAL_ASSIGNMENT_RE is unchanged and pinned here.
+        planted = "planted-value-12345"
+        redacted_forms = [
+            (f"Basic {planted}", "Basic [REDACTED]"),
+            (f"Basic {planted} and more", "Basic [REDACTED] and more"),
+            (f'Basic "{planted}"', "Basic [REDACTED]"),
+            (f"Basic [{planted}]", "Basic [REDACTED]"),
+            ("Basic hunter2", "Basic [REDACTED]"),
+            (f"Authorization: Digest response='ab\\'{planted}'",
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest response="ab\\"{planted}"',
+             "token=Digest [REDACTED]"),
+            (f'Authorization: Digest response="ab\\"{planted}"',
+             "Authorization: Digest [REDACTED]"),
+            ("authorization" + "a" * 60 + f'=Digest response="ab\\"{planted}"',
+             "authorization" + "a" * 60 + "=Digest [REDACTED]"),
+            (f'token=Basic "ab\\"{planted}"', "token=Basic [REDACTED]"),
+            (f'token=Basic "ab\\\n{planted}"', "token=Basic [REDACTED]"),
+            # Issue #231: exact-key Basic quoted payloads with an
+            # escaped quote stranded whole (the AUTHORIZATION_RE
+            # value class could not represent a quoted payload and
+            # the bare-Basic quoted alternatives stopped at the
+            # escaped quote). Both paths are escape-aware now.
+            (f'Authorization: Basic "ab\\"{planted}"',
+             "Authorization: Basic [REDACTED]"),
+            (f"Authorization: Basic 'ab\\'{planted}'",
+             "Authorization: Basic [REDACTED]"),
+            (f'Basic "ab\\"{planted}"', "Basic [REDACTED]"),
+            (f'Authorization=Basic "ab\\"{planted}"',
+             "Authorization=Basic [REDACTED]"),
+            (f'Authorization: Bearer "ab\\"{planted}"',
+             "Authorization: Bearer [REDACTED]"),
+        ]
+        preserved = [
+            "Basic authentication is used here",
+            "Basic settings page",
+            "Basic steps: do x",
+            # Pinned accepted remainder: pure-alpha payloads.
+            "Basic abcdefghijkl",
+            "Basic dXNlcjpwYXNz",
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in redacted_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text in preserved:
+                with self.subTest(text=text):
+                    self.assertEqual(sanitize(text), text)
+            # Accepted bound (documented on _CREDENTIAL_ASSIGNMENT_RE):
+            # a plain assignment quoted value still ends at an escaped
+            # quote -- only Digest parameters/scheme payloads above
+            # became escape-aware.
+            self.assertEqual(
+                sanitize(f'token="ab\\"{planted}"'),
+                f'token="[REDACTED]\\"{planted}"')
+            # Leak-safe scheme-word bound (#212, carried from the
+            # abandoned #209 refinement): digit-heavy/long credential
+            # values are NOT scheme words, so the value itself redacts
+            # and the following word survives. These forms pass under
+            # both the alphabetic gate here and PR #213's shape gate
+            # (short/no-long-digit-run), so the pin survives the
+            # rebase onto #213 unchanged.
+            plain_value_forms = [
+                (f"token={planted} word", "token=[REDACTED] word"),
+                ("password=abc12345678 word", "password=[REDACTED] word"),
+                ("token=Plant58Task111aa api_key=Plant58Key222bb",
+                 "token=[REDACTED] api_key=[REDACTED]"),
+                ("token" + "a" * 60 + f"={planted} tailword",
+                 "token" + "a" * 60 + "=[REDACTED] tailword"),
+            ]
+            for text, expected in plain_value_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
     def test_sanitize_issue204_grouped_residuals(self):
         # Issue #204 (PR #202 grouped residuals), dispositioned per
         # sub-item. FIXED here: (1) literal `@` inside the password --
@@ -752,6 +847,239 @@ class RunArtifactsTests(unittest.TestCase):
                     cleaned = sanitize(text)
                     self.assertLess(time.perf_counter() - start, 1.0)
                     self.assertNotIn(planted, cleaned)
+
+    def test_sanitize_issue214_scheme_word_digit_runs(self):
+        # Issue #214: _scheme_word_shape_ok rejected a long digit run
+        # only when the first non-alpha char was a digit with an
+        # all-digit remainder, so `MAC-123456` / `abc_123456` /
+        # `abc1234x` qualified as scheme words and consumed the
+        # following innocent word on the `=` anchor. Any digit run
+        # of 4+ now disqualifies (genuine short-run schemes and the
+        # known-scheme exemption are unchanged), in both scanners.
+        planted = "planted-value-12345"
+        plain_forms = [
+            "password=MAC-123456 word",
+            "password=abc_123456 word",
+            "api_key=abc1234x word",
+            "password=abc12345678 word",
+            "token" + "a" * 60 + "=MAC-123456 word",
+        ]
+        scheme_forms = [
+            (f"api_key=OAuth2 {planted}", "api_key=OAuth2 [REDACTED]"),
+            (f"api_key=MAC-HMAC {planted}", "api_key=MAC-HMAC [REDACTED]"),
+            (f"api_key=Custom2x {planted}", "api_key=Custom2x [REDACTED]"),
+            (f"api_key=MAC_OAuth {planted}", "api_key=MAC_OAuth [REDACTED]"),
+            (f"api_key=XCustom123 {planted}", "api_key=XCustom123 [REDACTED]"),
+            (f"api_key=oauth2 {planted}", "api_key=oauth2 [REDACTED]"),
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text in plain_forms:
+                with self.subTest(text=text):
+                    expected = text.split("=")[0] + "=[REDACTED] word" \
+                        if "=" in text else text
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text, expected in scheme_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
+    def test_sanitize_issue215_digest_amp_gating(self):
+        # Issue #215: the #210 `&param=value` extension over-consumed.
+        # The exact-key (Authorization:) folded continuation was
+        # ungated, dropping `&ok=1`/`&state=ok`; the assignment gate
+        # was a substring search, so `&author=` (contains "auth") was
+        # consumed whole. All scanners now gate on the same
+        # whole-component predicate (_digest_param_is_secret):
+        # non-secret `&param=value` boundaries survive verbatim on
+        # every scanner, genuine secret continuations still consume.
+        planted = "planted-value-12345"
+        long_key = "token" + "a" * 60
+        preserved_forms = [
+            ('Authorization: Digest username="u"&ok=1',
+             "Authorization: Digest [REDACTED]&ok=1"),
+            ('Authorization: Digest username="u"&state=ok',
+             "Authorization: Digest [REDACTED]&state=ok"),
+            (f'Authorization: Digest username="u"&author={planted}',
+             f"Authorization: Digest [REDACTED]&author={planted}"),
+            ('token=Digest username="u"&ok=1',
+             "token=Digest [REDACTED]&ok=1"),
+            ('token=Digest username="u"&state=ok',
+             "token=Digest [REDACTED]&state=ok"),
+            (f'token=Digest username="u"&author={planted}',
+             f"token=Digest [REDACTED]&author={planted}"),
+            (f'{long_key}=Digest username="u"&author={planted}',
+             f"{long_key}=Digest [REDACTED]&author={planted}"),
+            # Boundary preserved from Digest consumption; the value
+            # then redacts as its own `token`-substring assignment
+            # (#127 semantics, same as base).
+            (f'token=Digest username="u"&tokenizer={planted}',
+             "token=Digest [REDACTED]&tokenizer=[REDACTED]"),
+        ]
+        consumed_forms = [
+            (f'Authorization: Digest username="u"&nonce={planted}',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&nonce="{planted}"',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&{planted}',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&"{planted}"',
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest username="u"&nonce={planted}',
+             "token=Digest [REDACTED]"),
+            (f'token=Digest username="u"&cnonce={planted}',
+             "token=Digest [REDACTED]"),
+            (f'token=Digest username="u"&auth_token={planted}',
+             "token=Digest [REDACTED]"),
+            (f'token=Digest username="u"&authToken={planted}',
+             "token=Digest [REDACTED]"),
+            (f'{long_key}=Digest username="u"&nonce={planted}',
+             f"{long_key}=Digest [REDACTED]"),
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in preserved_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text, expected in consumed_forms:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
+    def test_sanitize_issue228_digest_continuation_quotes(self):
+        # Issue #228 (BLOCKING, PR #217 review): Digest `&`-continuation
+        # handling was not quote-aware. Exact-key: an `&<nonsecret>=`
+        # inside a quoted parameter value was taken as the #215 cut
+        # point, stranding the rest of the secret verbatim
+        # (`response="x&ok=<fake>"` leaked; regression vs base).
+        # Assignment scanners: `&param=` values and bare quoted
+        # continuations matched escape-blind helpers, leaking
+        # `&nonce="ab\"<fake>"` tails. Both continuation scanners now
+        # skip escape-aware quoted spans (and bracketed spans) whole;
+        # an `&` inside quotes is payload, never a boundary, while
+        # genuine outside-quote boundaries still survive (#215).
+        planted = "planted-value-12345"
+        long_key = "token" + "a" * 60
+        consumed = [
+            (f'Authorization: Digest response="x&ok={planted}"',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest response="x&state={planted}"',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest response="x&author={planted}"',
+             "Authorization: Digest [REDACTED]"),
+            (f"Authorization: Digest response='x&ok={planted}'",
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest response="ab\\"&ok={planted}"',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest response=[x&ok={planted}]',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest response="ab\\"x"&nonce={planted}',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&nonce="ab\\"{planted}"',
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest username="u"&nonce="ab\\"{planted}"',
+             "token=Digest [REDACTED]"),
+            # Issue #234: backslash-before-quote (double-encoded)
+            # continuations -- the matchers dropped the optional-
+            # backslash delimiters in the #228 fix (assignment
+            # regression vs 24bec1c) and exact/scheme-tail/Basic
+            # paths never had them. All consume whole now, beside
+            # the escaped-inside forms above.
+            (f'token=Digest username="u"&\\"{planted}\\"',
+             "token=Digest [REDACTED]"),
+            (f'token=Digest username="u"&nonce=\\"{planted}\\"',
+             "token=Digest [REDACTED]"),
+            (f'{long_key}=Digest username="u"&nonce=\\"{planted}\\"',
+             f"{long_key}=Digest [REDACTED]"),
+            (f"token=Digest username=\"u\"&nonce=\\'{planted}\\'",
+             "token=Digest [REDACTED]"),
+            (f"token=Digest username=\"u\"&\\'{planted}\\'",
+             "token=Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&nonce=\\"{planted}\\"',
+             "Authorization: Digest [REDACTED]"),
+            (f'Authorization: Digest username="u"&\\"{planted}\\"',
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Digest response=\\"{planted}\\"',
+             "token=Digest [REDACTED]"),
+            (f'Authorization: Digest response=\\"{planted}\\"',
+             "Authorization: Digest [REDACTED]"),
+            (f'token=Basic \\"{planted}\\"', "token=Basic [REDACTED]"),
+            (f'Authorization: Basic \\"{planted}\\"',
+             "Authorization: Basic [REDACTED]"),
+            (f'Authorization=Basic \\"{planted}\\"',
+             "Authorization=Basic [REDACTED]"),
+            (f'Basic \\"{planted}\\"', "Basic [REDACTED]"),
+            (f'{long_key}=Digest username="u"&nonce="ab\\"{planted}"',
+             f"{long_key}=Digest [REDACTED]"),
+            (f'token=Digest username="u"&"ab\\"{planted}"',
+             "token=Digest [REDACTED]"),
+            (f"token=Digest username=\"u\"&nonce='ab\\'{planted}'",
+             "token=Digest [REDACTED]"),
+        ]
+        preserved = [
+            ('Authorization: Digest response="x&nonce=abc123"&ok=1',
+             "Authorization: Digest [REDACTED]&ok=1"),
+            (f'token=Digest username="u"&nonce="ab\\"{planted}"&ok=1',
+             "token=Digest [REDACTED]&ok=1"),
+            (f'token=Digest username="u"&nonce=\\"{planted}\\"&ok=1',
+             "token=Digest [REDACTED]&ok=1"),
+            (f'Authorization: Digest username="u"&nonce=\\"{planted}\\"&ok=1',
+             "Authorization: Digest [REDACTED]&ok=1"),
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in consumed:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertNotIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            for text, expected in preserved:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+
+    def test_sanitize_issue216_pinned_bounds(self):
+        # Issue #216 (PINNED accepted bounds, Refs-not-Fixes): the
+        # #209 shape bounds and the single-`@` userinfo shape are
+        # documented trade-offs, pinned here so any future widening
+        # is a conscious change. (1) Scheme words >12 chars or with
+        # first non-alpha before index 3 still strand their payload
+        # on the `=` anchor (the plain value redacts; the payload
+        # survives) -- the bounds protecting pinned plain values
+        # (`password=abc12345678 word`, #214/#212). Pure-alpha words
+        # of any length still consume. (2) A single-`@` merged-host
+        # colon password redacts the password segment; the merged
+        # `<fake>h.test` remains because syntactically it is the
+        # host, indistinguishable from a real host.
+        planted = "planted-value-12345"
+        stranded = [
+            (f"api_key=CustomScheme1 {planted}",
+             f"api_key=[REDACTED] {planted}"),
+            (f"api_key=Ab1 {planted}", f"api_key=[REDACTED] {planted}"),
+            (f"api_key=OAuth2toolong1 {planted}",
+             f"api_key=[REDACTED] {planted}"),
+        ]
+        with patch.dict(os.environ, {"OPENAI_API_KEY": SECRET}, clear=True):
+            for text, expected in stranded:
+                with self.subTest(text=text):
+                    cleaned = sanitize(text)
+                    self.assertEqual(cleaned, expected)
+                    self.assertIn(planted, cleaned)
+                    self.assertEqual(sanitize(cleaned), cleaned)
+            self.assertEqual(
+                sanitize(f"api_key=CustomScheme {planted}"),
+                "api_key=CustomScheme [REDACTED]")
+            merged = sanitize(f"https://user:pa:ss@{planted}h.test/p")
+            self.assertEqual(
+                merged, f"https://user:[REDACTED]@{planted}h.test/p")
+            self.assertEqual(sanitize(merged), merged)
 
     def test_sanitize_issue181_probes_are_linear(self):
         # Issue #181 timing: literal-`@` usernames, digit-heavy schemes,
@@ -1150,6 +1478,107 @@ class RunArtifactsTests(unittest.TestCase):
                     json.loads(dumped, parse_constant=reject_constant),
                     {"v": expected})
 
+    def test_json_default_issue212_containers_keys_cycles(self):
+        # Issue #212 item 2: beyond #192's branches, plain containers
+        # and mapping keys nested inside a json_default result are
+        # marker-walked (sets/frozensets serialize as lists,
+        # non-finite and numpy-scalar keys become valid JSON keys),
+        # and cyclic dataclass / as_dict() / plain-container values
+        # collapse to "[REDACTED]" at the repeat point instead of
+        # RecursionError (#154 parity: ancestor-only seen set, so
+        # shared siblings still walk normally; depth past the cap
+        # collapses the same way). PINNED accepted bound: plain
+        # list/tuple/dict structures passed straight to json.dumps
+        # never reach json_default (the encoder handles them
+        # natively; allow_nan=False raises), exactly like a bare
+        # np.float64 -- sanitize() is the path that converts those.
+        def reject_constant(value):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        @dataclass
+        class Holder:
+            value: object = None
+            keymap: object = None
+
+        class AsDictValue:
+            def __init__(self, result):
+                self._result = result
+
+            def as_dict(self):
+                return self._result
+
+        class SelfReferential:
+            def as_dict(self):
+                return self
+
+        @dataclass
+        class Cyclic:
+            me: object = None
+            score: float = float("nan")
+
+        cyclic = Cyclic()
+        cyclic.me = cyclic
+        cyclic_dict = {"x": float("inf")}
+        cyclic_dict["self"] = cyclic_dict
+        cyclic_list = []
+        cyclic_list.append(cyclic_list)
+        shared = [float("inf")]
+        deep = float("inf")
+        for _ in range(600):
+            deep = [deep]
+
+        cases = [
+            (Holder(value=(float("nan"),), keymap=None),
+             {"value": ["NaN"], "keymap": None}),
+            (Holder(value={float("-inf")}, keymap=None),
+             {"value": ["-Infinity"], "keymap": None}),
+            (Holder(value=[shared, shared], keymap=None),
+             {"value": [["Infinity"], ["Infinity"]], "keymap": None}),
+            (Holder(value=None,
+                    keymap={float("inf"): 1, np.int64(5): 2,
+                            np.float32(float("nan")): 3}),
+             {"value": None, "keymap": {"Infinity": 1, 5: 2, "NaN": 3}}),
+            (AsDictValue({float("inf"): 1, "ok": (float("nan"),)}),
+             {"Infinity": 1, "ok": ["NaN"]}),
+            (AsDictValue(cyclic_dict),
+             {"x": "Infinity", "self": "[REDACTED]"}),
+            (Holder(value=cyclic_list, keymap=None),
+             {"value": ["[REDACTED]"], "keymap": None}),
+            (cyclic, {"me": "[REDACTED]", "score": "NaN"}),
+            (SelfReferential(), "[REDACTED]"),
+        ]
+        for given, expected in cases:
+            with self.subTest(given=repr(given)[:60]):
+                mapped = json_default(given)
+                self.assertEqual(mapped, expected)
+                dumped = json.dumps({"v": given}, allow_nan=False,
+                                    default=json_default)
+                # Parsed form: JSON object keys are strings (int key
+                # 5 above parses back as "5").
+                parsed_expected = json.loads(
+                    json.dumps(expected, allow_nan=False),
+                    parse_constant=reject_constant)
+                self.assertEqual(
+                    json.loads(dumped, parse_constant=reject_constant),
+                    {"v": parsed_expected})
+        # Deep (acyclic) nesting past the depth cap collapses instead
+        # of raising, and the dump still strict-parses.
+        dumped = json.dumps({"v": Holder(value=deep)}, allow_nan=False,
+                            default=json_default)
+        parsed = json.loads(dumped, parse_constant=reject_constant)
+        self.assertIn("[REDACTED]", dumped)
+        self.assertEqual(parsed["v"]["keymap"], None)
+        # Direct set/frozenset values reach json_default (not native).
+        self.assertEqual(json_default({float("inf")}), ["Infinity"])
+        self.assertEqual(json_default(frozenset({1})), [1])
+        # Accepted bound: encoder-native plain containers bypass
+        # json_default entirely, so a direct strict dump still raises.
+        with self.assertRaises(ValueError):
+            json.dumps({"v": (float("nan"),)}, allow_nan=False,
+                       default=json_default)
+        with self.assertRaises(ValueError):
+            json.dumps({"v": [float("nan")]}, allow_nan=False,
+                       default=json_default)
     def test_sanitize_numpy_scalar_token_counts_are_kept(self):
         # Issue #193 item 3: np.int64/np.float32 token counts redacted
         # under *_tokens keys (isinstance gate saw only int/float)
@@ -1302,6 +1731,61 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual(
                 len([e for e in events if e["kind"] == "model_request"]), 2)
 
+    def test_run_logger_skips_huge_int_float_conversions(self):
+        # Issue #212 item 4 (cost side): huge ints pass _numeric by
+        # design (#193) but overflow float(); backoff/allowance
+        # conversion sites now skip them via _finite_float instead
+        # of raising out of _record_cost (previously caught by the
+        # log_model_call wrapper, silently dropping the call's usage
+        # rollup that followed the backoff loop).
+        def reject_constant(value):
+            raise ValueError(f"non-strict JSON constant: {value}")
+
+        base_trace = {
+            "model": "muse-ember-1.1", "frame_id": 1, "raw_response": "{}",
+            "parsed_actions": [], "error": None,
+            "response_message": {"role": "assistant", "content": "{}"},
+            "sensor_summary": {"recent_turns": []}}
+        huge = {
+            **base_trace, "attempts": 2, "retry_count": 1,
+            "latency_seconds": 10**400,
+            "attempt_records": [
+                {"outcome": "ok", "backoff_s_after": 10**400},
+                {"outcome": "ok", "backoff_s_after": 0.5}],
+            "usage": {
+                "prompt_tokens": 100, "completion_tokens": 50,
+                "total_tokens": 150,
+                "opencode": {"allowance": 10**400}}}
+        finite = {
+            **base_trace, "attempts": 2, "retry_count": 1,
+            "latency_seconds": 0.5,
+            "usage": {
+                "prompt_tokens": 50, "completion_tokens": 25,
+                "total_tokens": 75, "opencode": {"allowance": 0.25}}}
+        with tempfile.TemporaryDirectory() as tempdir:
+            directory = Path(tempdir) / "run"
+            logger = create_run_logger(directory, task="pick blue",
+                                       model_id="muse-ember-1.1")
+            logger.log_observation(1, _observation_payload(make_observation(1)))
+            logger.log_model_call(1, huge)
+            logger.log_model_call(1, finite)
+            summary = logger.finish(
+                success=True, outcome_kind="verified_success", wall_seconds=0.1,
+                timings={"diagnostic_captures_s": [10**400, 0.002]})
+            self.assertEqual(summary["counts"]["model_requests"], 2)
+            self.assertEqual(summary["timings"]["total_model_latency_s"], 0.5)
+            self.assertEqual(summary["timings"]["diagnostic_captures_s"], [0.002])
+            self.assertEqual(summary["timings"]["diagnostic_s"], 0.002)
+            cost = summary["cost"]
+            # Huge backoff record skipped, finite sibling counted;
+            # both calls' usage rolled up; huge allowance skipped.
+            self.assertEqual(cost["backoff_total_s"], 0.5)
+            self.assertEqual(cost["prompt_tokens"], 150)
+            self.assertEqual(cost["completion_tokens"], 75)
+            self.assertEqual(cost["total_tokens"], 225)
+            self.assertEqual(cost["allowance"], 0.25)
+            json.loads((directory / "summary.json").read_text(),
+                       parse_constant=reject_constant)
     def test_sanitize_cyclic_structures_collapse_to_redacted(self):
         # Issue #154(a): ancestor cycles collapse to "[REDACTED]" in both
         # plain and usage-detail recursion instead of raising
@@ -1597,10 +2081,13 @@ class RunArtifactsTests(unittest.TestCase):
             self.assertEqual([r["status_code"] for r in chat["attempt_records"]], [None, 200])
             policy = manifest["settings"]["model_request_policy"]
             self.assertTrue(policy["available"])
-            self.assertEqual(policy["timeout_seconds"], 60.0)
+            self.assertEqual(policy["timeout_seconds"], 29.202)
+            self.assertEqual(policy["attempt_timeouts_seconds"], [29.202, 44.651, 87.441])
+            self.assertEqual(policy["attempt_timeout_basis"]["sample_count"], 160)
+            self.assertEqual(policy["attempt_timeout_basis"]["p75_seconds"], 19.468)
             self.assertEqual(policy["max_attempts"], 3)
-            self.assertEqual(policy["worst_case_seconds"], 183.0)
-            for field in ("timeout_seconds", "max_attempts",
+            self.assertAlmostEqual(policy["worst_case_seconds"], 164.294, places=6)
+            for field in ("timeout_seconds", "attempt_timeouts_seconds", "max_attempts",
                           "backoff_base_seconds", "backoff_max_seconds"):
                 self.assertEqual(policy[f"{field}_source"], "default", field)
             image_parts = [p for p in chat["request_messages"][1]["content"] if p["type"] == "image_url"]
@@ -1667,8 +2154,10 @@ class RunArtifactsTests(unittest.TestCase):
             manifest = json.loads((directory / "manifest.json").read_text())
             policy = manifest["settings"]["model_request_policy"]
             self.assertEqual(policy["timeout_seconds"], 5.0)
+            self.assertEqual(policy["attempt_timeouts_seconds"], [5.0, 5.0, 5.0])
             self.assertEqual(policy["worst_case_seconds"], 18.0)
             self.assertEqual(policy["timeout_seconds_source"], "env")
+            self.assertEqual(policy["attempt_timeouts_seconds_source"], "default")
             self.assertEqual(policy["max_attempts_source"], "default")
             self.assertEqual(policy["backoff_base_seconds_source"], "default")
             self.assertEqual(policy["backoff_max_seconds_source"], "default")
@@ -1685,6 +2174,7 @@ class RunArtifactsTests(unittest.TestCase):
             policy = json.loads((directory / "manifest.json").read_text())[
                 "settings"]["model_request_policy"]
             self.assertEqual(policy["timeout_seconds"], 60.0)
+            self.assertEqual(policy["attempt_timeouts_seconds"], [60.0, 60.0, 60.0])
             self.assertEqual(policy["timeout_seconds_source"], "env")
             self.assertEqual(policy["max_attempts_source"], "env")
             self.assertEqual(policy["backoff_base_seconds_source"], "default")
@@ -1725,7 +2215,7 @@ class RunArtifactsTests(unittest.TestCase):
             ("shell wins over .env file", "ROBOARM_MODEL_TIMEOUT_SECONDS=7\n",
              {"ROBOARM_MODEL_TIMEOUT_SECONDS": "9"}, 9.0, "env"),
             (".env empty entry is default", "ROBOARM_MODEL_TIMEOUT_SECONDS=\n", {},
-             60.0, "default"),
+             29.202, "default"),
         ]
         for name, file_text, shell_env, expected_value, expected_source in cases:
             with self.subTest(name=name):
@@ -1760,7 +2250,7 @@ class RunArtifactsTests(unittest.TestCase):
                 manifest = json.loads((directory / "manifest.json").read_text())
                 policy = manifest["settings"]["model_request_policy"]
                 self.assertTrue(policy["available"])
-                for field in ("timeout_seconds", "max_attempts",
+                for field in ("timeout_seconds", "attempt_timeouts_seconds", "max_attempts",
                               "backoff_base_seconds", "backoff_max_seconds"):
                     self.assertEqual(policy[f"{field}_source"], "default", field)
 
@@ -2336,6 +2826,12 @@ class RunArtifactsTests(unittest.TestCase):
              [0.001, 0.004, 0.002], 3, 0.004, 0.007),
             ("empty list fills scalar zero", {"diagnostic_captures_s": []},
              [], 0, None, 0.0),
+            # Issue #212 item 4: huge ints pass _numeric by design
+            # (#193) but overflow float(); they are skipped like
+            # non-finite captures instead of raising out of finish().
+            ("huge-int captures skipped",
+             {"diagnostic_captures_s": [10**400, 0.001, 0.004]},
+             [0.001, 0.004], 2, 0.004, 0.005),
         ]
         for name, timings, expected_list, expected_count, expected_max, expected_s in cases:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tempdir:
@@ -2516,7 +3012,7 @@ class RunArtifactsTests(unittest.TestCase):
     def test_harness_preserves_intent_outcome_kind_annotation(self):
         annotated = RuntimeError(
             "OpenCode Go vision request failed (HTTP 503) after 3 attempts "
-            "(per-attempt timeout 60s, nominal worst-case turn budget 183s; "
+            "(per-attempt timeouts 29.202s, 44.651s, 87.441s, nominal worst-case turn budget 164.294s; "
             "per-attempt socket timeouts, not a total deadline)")
         annotated.outcome_kind = "http_error"
         with tempfile.TemporaryDirectory() as tempdir:

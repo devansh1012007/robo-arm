@@ -9,8 +9,10 @@ third-party ``benchmarks/upstream/`` checkout is excluded):
 
 - no string literal may contain the prompt-version stem or the catalog host
   (checked after simple constant folding of ``+`` concatenation, bytes
-  literals, and f-string literal pieces, including a stem split across
-  f-string pieces separated by formatted values);
+  literals, f-string literal pieces, ``str * int`` repeats, ``%``-format
+  and ``str.format``/``format_map`` templates, and ``"".join([...])`` over
+  literal lists, including a stem split across pieces separated by
+  formatted values);
 - no tuple/list/set/dict literal -- including ``+``-concatenated
   containers and dict values -- may enumerate three or more canonical
   scenario names (single-scenario defaults in the converted adapters are
@@ -18,7 +20,8 @@ third-party ``benchmarks/upstream/`` checkout is excluded):
   ``scenario_names()``);
 - in ``benchmarks/converted/`` adapters, no tolerance-named assignment
   (including signature defaults, augmented assignment, tuple-unpacked and
-  composed ``float(...)``/arithmetic RHS), dict entry, or keyword may take a
+  composed ``float(...)``/``int(...)``/``abs(...)``/``round(...)``/arithmetic
+  RHS incl. ``**``), dict entry, or keyword may take a
   numeric literal, and no string may carry
   a hardcoded ``within N cm`` placement prose (the canonical value renders
   through an f-string instead). A bare ``3.0`` ban is deliberately *not*
@@ -34,6 +37,16 @@ string piece -- ``chr()``/``bytes()`` joins, ``getattr`` tricks, names built
 at runtime -- is not folded and remains allowed; this guard targets
 accidental copy-back and simple split/concatenation reintroductions, not
 adversarial concealment. Comments are likewise invisible to the AST.
+Bounded folding (#208/#229/#235): ``str * int`` repeats fold only for a
+static non-negative count up to ``_MAX_STATIC_REPEAT`` and only while
+the total folded piece count stays within that cap (nested repeats
+return a gap instead of compounding), ``**`` folds only for bounded
+exponents/results, the split matcher is iterative, and every folding
+recursion is depth-capped at ``_MAX_FOLD_DEPTH`` (deep operator
+spines return a gap past the cap) -- so a planted absurd form cannot
+make the guard allocate unbounded strings/ints, build unbounded
+piece lists, or recurse without bound; starred tuple-unpack
+assignments remain skipped as documented at ``_numeric_assignments``.
 
 Prose scenario counts in docs/README are deliberately not guarded: a cheap
 regex cannot tell a total ("all seven scenarios") from a subset instruction
@@ -56,6 +69,18 @@ FORBIDDEN_SUBSTRINGS = ("bounded-rgbd-next-action", "opencode.ai")
 TOLERANCE_NAMES = frozenset({"tolerance_cm", "max_goal_distance_cm"})
 _TOLERANCE_PROSE = re.compile(r"\bwithin\s+\d+(?:\.\d+)?\s*cm\b")
 _MIN_SCENARIO_ENUMERATION = 3
+_MAX_STATIC_REPEAT = 1000
+# Deep operator spines (`"x" * 2 * 2 * ...`, long `+` chains) fold
+# recursively over AST depth, which the piece cap does not bound
+# (#235): past this depth the folders return a gap/`None` (bounded
+# skip, same family as the piece cap), and the source walk skips
+# fold checks on subtrees deeper than this entirely (per-node
+# re-folding those would be quadratic in spine length).
+_MAX_FOLD_DEPTH = 100
+_PERCENT_SPEC_RE = re.compile(
+    r"%(?:\([^)]*\))?[#0\- +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[diouxXeEfFgGcrsa%]"
+)
+_BRACE_FIELD_RE = re.compile(r"\{\{|\}\}|\{[^{}]*\}")
 
 
 def _docstring_constant_ids(tree: ast.AST) -> frozenset[int]:
@@ -73,18 +98,23 @@ def _docstring_constant_ids(tree: ast.AST) -> frozenset[int]:
     return frozenset(ids)
 
 
-def _numeric_constant(node: ast.expr | None) -> int | float | None:
-    """Fold a purely numeric literal expression (#195), else ``None``.
+def _numeric_constant(node: ast.expr | None, _depth: int = 0) -> int | float | None:
+    """Fold a purely numeric literal expression (#195/#208), else ``None``.
 
-    Covers direct constants, ``+x``/``-x``, single-arg ``float(x)``/``int(x)``
-    wraps, and arithmetic (``+ - * / // %``) over numeric literals. Anything
-    referencing a name (e.g. the canonical tolerance constant) is not a
-    literal and returns ``None``.
+    Covers direct constants, ``+x``/``-x``, single-arg ``float(x)``/``int(x)``/
+    ``abs(x)`` wraps and ``round(x[, ndigits])``, and arithmetic
+    (``+ - * / // % **``) over numeric literals. Anything referencing a name
+    (e.g. the canonical tolerance constant) is not a literal and returns
+    ``None``, so ``abs(STRICT...)``/``round(STRICT..., 2)`` stay allowed.
+    ``**`` is bounded (absurd exponents/results return ``None``) so a planted
+    form cannot make the guard build an enormous int. Folding depth is
+    capped (#235) so deep operator spines return ``None`` (gap) instead
+    of recursing without bound.
     """
-    if node is None:
+    if node is None or _depth > _MAX_FOLD_DEPTH:
         return None
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-        operand = _numeric_constant(node.operand)
+        operand = _numeric_constant(node.operand, _depth + 1)
         if operand is None:
             return None
         return -operand if isinstance(node.op, ast.USub) else +operand
@@ -93,17 +123,36 @@ def _numeric_constant(node: ast.expr | None) -> int | float | None:
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id in ("float", "int")
-        and len(node.args) == 1
+        and node.func.id in ("float", "int", "abs", "round")
         and not node.keywords
+        and 1 <= len(node.args) <= 2
     ):
-        value = _numeric_constant(node.args[0])
-        return None if value is None else (float(value) if node.func.id == "float" else int(value))
+        if node.func.id != "round" and len(node.args) != 1:
+            return None
+        value = _numeric_constant(node.args[0], _depth + 1)
+        if value is None:
+            return None
+        if node.func.id == "float":
+            return float(value)
+        if node.func.id == "int":
+            return int(value)
+        if node.func.id == "abs":
+            return abs(value)
+        # round(x) / round(x, ndigits) with a folded integer ndigits.
+        if len(node.args) == 1:
+            return round(value)
+        ndigits = _numeric_constant(node.args[1], _depth + 1)
+        if ndigits is None or not isinstance(ndigits, int) or isinstance(ndigits, bool):
+            return None
+        try:
+            return round(value, ndigits)
+        except (TypeError, ValueError, OverflowError):
+            return None
     if isinstance(node, ast.BinOp) and isinstance(
-        node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)
+        node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)
     ):
-        left = _numeric_constant(node.left)
-        right = _numeric_constant(node.right)
+        left = _numeric_constant(node.left, _depth + 1)
+        right = _numeric_constant(node.right, _depth + 1)
         if left is None or right is None:
             return None
         try:
@@ -117,8 +166,17 @@ def _numeric_constant(node: ast.expr | None) -> int | float | None:
                 return left / right
             if isinstance(node.op, ast.FloorDiv):
                 return left // right
+            if isinstance(node.op, ast.Pow):
+                if isinstance(right, int) and abs(right) > 1024 and abs(left) > 1:
+                    return None
+                if (
+                    isinstance(left, int) and isinstance(right, int) and right > 0
+                    and right * max(1, abs(left).bit_length()) > 16384
+                ):
+                    return None
+                return left**right
             return left % right
-        except ZeroDivisionError:
+        except (ZeroDivisionError, OverflowError):
             return None
     return None
 
@@ -183,7 +241,7 @@ def _decode_bytes(value: bytes) -> str:
     return value.decode("utf-8", "ignore")
 
 
-def _static_formatted_value(node: ast.FormattedValue) -> str | None:
+def _static_formatted_value(node: ast.FormattedValue, _depth: int = 0) -> str | None:
     """Fold one f-string formatted value if it is statically known."""
     raw: object
     if isinstance(node.value, ast.Constant) and isinstance(
@@ -191,7 +249,7 @@ def _static_formatted_value(node: ast.FormattedValue) -> str | None:
     ) and not isinstance(node.value.value, bool):
         raw = _decode_bytes(node.value.value) if isinstance(node.value.value, bytes) else node.value.value
     else:
-        folded = _static_str(node.value)
+        folded = _static_str(node.value, _depth + 1)
         if folded is None:
             return None
         raw = folded
@@ -203,7 +261,7 @@ def _static_formatted_value(node: ast.FormattedValue) -> str | None:
         raw = str(raw)
     elif node.conversion != -1:
         return None
-    spec = "" if node.format_spec is None else _static_str(node.format_spec)
+    spec = "" if node.format_spec is None else _static_str(node.format_spec, _depth + 1)
     if spec is None:
         return None
     try:
@@ -212,15 +270,48 @@ def _static_formatted_value(node: ast.FormattedValue) -> str | None:
         return None
 
 
-def _str_pieces(node: ast.expr) -> list[str | None] | None:
+def _split_template_pieces(
+    pieces: list[str | None], pattern: re.Pattern, double_map: dict[str, str],
+) -> list[str | None]:
+    """Split literal pieces at format specs, each spec becoming a gap.
+
+    ``%%``/``{{``/``}}`` escapes become their single literal character;
+    every other ``%``/``{}`` spec is a ``None`` gap, exactly like an
+    f-string formatted value.
+    """
+    split: list[str | None] = []
+    for piece in pieces:
+        if piece is None:
+            split.append(None)
+            continue
+        position = 0
+        for match in pattern.finditer(piece):
+            if match.start() > position:
+                split.append(piece[position:match.start()])
+            split.append(double_map.get(match.group(0), None))
+            position = match.end()
+        if position < len(piece) or position == 0:
+            split.append(piece[position:])
+    return split
+
+
+def _str_pieces(node: ast.expr, _depth: int = 0) -> list[str | None] | None:
     """Literal pieces of a str/bytes expression, ``None`` marking a gap.
 
     Covers constants (str and bytes), f-strings (a statically known
-    formatted value is a literal piece, anything else is a gap), and
-    ``+`` concatenation of such expressions (a non-static operand of a
+    formatted value is a literal piece, anything else is a gap), ``+``
+    concatenation of such expressions (a non-static operand of a
     concatenation that otherwise involves a string form is likewise a
-    gap). Returns ``None`` for expressions with no string-form operand.
+    gap), ``str * int`` repeats of a static count (#208), ``%``-format
+    and ``str.format``/``format_map`` templates (specs are gaps), and
+    ``sep.join([...])`` over a literal list/tuple/set with a static
+    separator. Returns ``None`` for expressions with no string-form
+    operand. Folding depth is capped (#235): past ``_MAX_FOLD_DEPTH``
+    the fold returns ``None`` (gap) instead of recursing down deep
+    operator spines without bound.
     """
+    if _depth > _MAX_FOLD_DEPTH:
+        return None
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return [node.value]
     if isinstance(node, ast.Constant) and isinstance(node.value, bytes):
@@ -231,26 +322,78 @@ def _str_pieces(node: ast.expr) -> list[str | None] | None:
             if isinstance(value, ast.Constant) and isinstance(value.value, str):
                 pieces.append(value.value)
             elif isinstance(value, ast.FormattedValue):
-                pieces.append(_static_formatted_value(value))
+                pieces.append(_static_formatted_value(value, _depth + 1))
             else:  # pragma: no cover - JoinedStr only holds the above
                 pieces.append(None)
         return pieces
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = _str_pieces(node.left)
-        right = _str_pieces(node.right)
+        left = _str_pieces(node.left, _depth + 1)
+        right = _str_pieces(node.right, _depth + 1)
         if left is None and right is None:
             return None
         # A non-static operand between literal pieces is a gap, exactly
         # like a formatted value in an f-string (``"a-" + x + "b"``).
         return (left if left is not None else [None]) + (right if right is not None else [None])
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        # ``"bounded-rgbd-" * 1`` / ``1 * "bounded-rgbd-"`` (#208): a
+        # string form repeated by a folded integer count. Counts beyond
+        # _MAX_STATIC_REPEAT are not folded (accepted bound, see module
+        # docstring); a negative count is the empty string at runtime.
+        # The cap bounds total folded pieces, not just each count
+        # (#229): nested repeats (`("x" * 100) * 100`) stop compounding
+        # once `len(pieces) * count` would exceed _MAX_STATIC_REPEAT.
+        for pieces_node, count_node in ((node.left, node.right), (node.right, node.left)):
+            pieces = _str_pieces(pieces_node, _depth + 1)
+            if pieces is None:
+                continue
+            count = _numeric_constant(count_node, _depth + 1)
+            if isinstance(count, int) and not isinstance(count, bool):
+                if count < 0:
+                    return []
+                if count <= _MAX_STATIC_REPEAT \
+                        and len(pieces) * count <= _MAX_STATIC_REPEAT:
+                    return pieces * count
+            return None
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        # ``"bounded-rgbd-%s-next-action" % x`` (#208): the template's
+        # literal pieces with each % spec as a gap.
+        template = _str_pieces(node.left, _depth + 1)
+        if template is None:
+            return None
+        return _split_template_pieces(template, _PERCENT_SPEC_RE, {"%%": "%"})
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        if node.func.attr == "join" and len(node.args) == 1 and not node.keywords:
+            separator_pieces = _str_pieces(node.func.value, _depth + 1)
+            container = node.args[0]
+            if (
+                separator_pieces is not None
+                and all(piece is not None for piece in separator_pieces)
+                and isinstance(container, (ast.List, ast.Tuple, ast.Set))
+            ):
+                separator = "".join(piece for piece in separator_pieces if piece is not None)
+                pieces = []
+                for index, element in enumerate(container.elts):
+                    if index and separator:
+                        pieces.append(separator)
+                    element_pieces = _str_pieces(element, _depth + 1)
+                    pieces.extend(element_pieces if element_pieces is not None else [None])
+                return pieces
+            return None
+        if node.func.attr in ("format", "format_map"):
+            template = _str_pieces(node.func.value, _depth + 1)
+            if template is None:
+                return None
+            return _split_template_pieces(
+                template, _BRACE_FIELD_RE, {"{{": "{", "}}": "}"})
     return None
 
 
-def _static_str(node: ast.expr | None) -> str | None:
+def _static_str(node: ast.expr | None, _depth: int = 0) -> str | None:
     """Fold a fully static str/bytes expression (#196), else ``None``."""
     if node is None:
         return None
-    pieces = _str_pieces(node)
+    pieces = _str_pieces(node, _depth)
     if pieces is None or any(piece is None for piece in pieces):
         return None
     return "".join(piece for piece in pieces if piece is not None)
@@ -273,43 +416,55 @@ def _forbidden_split_across_pieces(pieces: list[str | None], forbidden: str) -> 
     segment (a short final segment may complete it). Requiring segments
     of at least three characters keeps ordinary f-strings -- whose
     fragments can share single letters -- from false-positiving.
+
+    Evaluated as an iterative suffix DP over (piece index, forbidden
+    offset) instead of recursing per piece (#229): a repeat-folded
+    piece list can hold up to ``_MAX_STATIC_REPEAT`` literals, whose
+    recursion depth would exceed the interpreter stack.
     """
     literals = [piece for piece in pieces if piece]
     if len(literals) < 2:
         return False
-    memo: dict[tuple[int, int], bool] = {}
-
-    def can_match(index: int, pos: int) -> bool:
-        if pos == len(forbidden):
-            return True
-        if index >= len(literals):
-            return False
-        key = (index, pos)
-        if key in memo:
-            return memo[key]
-        result = can_match(index + 1, pos)  # skip this piece entirely
-        if not result:
-            remaining = len(forbidden) - pos
+    width = len(forbidden)
+    # dp_next[pos]: literals[index+1:] can supply forbidden[pos:].
+    # Base row (past the last literal): only the empty remainder.
+    dp_next = [pos == width for pos in range(width + 1)]
+    for index in range(len(literals) - 1, -1, -1):
+        piece = literals[index]
+        dp_cur = [False] * (width + 1)
+        dp_cur[width] = True
+        for pos in range(width):
+            if dp_next[pos]:  # skip this piece entirely
+                dp_cur[pos] = True
+                continue
+            remaining = width - pos
             lengths = [remaining] if remaining < 3 else range(3, remaining + 1)
-            for length in lengths:
-                if forbidden[pos : pos + length] in literals[index] and can_match(
-                    index + 1, pos + length
-                ):
-                    result = True
-                    break
-        memo[key] = result
-        return result
-
-    return can_match(0, 0)
+            dp_cur[pos] = any(
+                forbidden[pos:pos + length] in piece
+                and dp_next[pos + length]
+                for length in lengths
+            )
+        dp_next = dp_cur
+    return dp_next[0]
 
 
-def _scenario_names_in(node: ast.expr, scenario_set: frozenset[str]) -> set[str]:
+def _scenario_names_in(
+    node: ast.expr, scenario_set: frozenset[str], _depth: int = 0,
+    _memo: dict[int, set[str]] | None = None,
+) -> set[str]:
     """Canonical scenario names named anywhere inside ``node`` (#196).
 
     Flattens nested tuple/list/set literals, ``+``-concatenated
     containers, dict keys *and* values, starred elements, and statically
     folded str/bytes pieces (so ``"dense_" + "cluster"`` counts).
+    Descent is depth-capped (#235): past ``_MAX_FOLD_DEPTH`` the
+    subtree contributes no names (bounded skip) instead of recursing
+    down deep operator spines without bound.
     """
+    if _depth > _MAX_FOLD_DEPTH:
+        return set()
+    if _memo is not None and id(node) in _memo:
+        return _memo[id(node)]
     names: set[str] = set()
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         if node.value in scenario_set:
@@ -320,25 +475,31 @@ def _scenario_names_in(node: ast.expr, scenario_set: frozenset[str]) -> set[str]
             names.add(decoded)
     elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
         for element in node.elts:
-            names.update(_scenario_names_in(element, scenario_set))
+            names.update(_scenario_names_in(element, scenario_set, _depth + 1, _memo))
     elif isinstance(node, ast.Dict):
         for key in node.keys:
             if key is not None:
-                names.update(_scenario_names_in(key, scenario_set))
+                names.update(_scenario_names_in(key, scenario_set, _depth + 1, _memo))
         for value in node.values:
-            names.update(_scenario_names_in(value, scenario_set))
+            names.update(_scenario_names_in(value, scenario_set, _depth + 1, _memo))
     elif isinstance(node, ast.Starred):
-        names.update(_scenario_names_in(node.value, scenario_set))
-    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        names.update(_scenario_names_in(node.value, scenario_set, _depth + 1, _memo))
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult, ast.Mod)):
         folded = _static_str(node)
         if folded is not None and folded in scenario_set:
             names.add(folded)
-        names.update(_scenario_names_in(node.left, scenario_set))
-        names.update(_scenario_names_in(node.right, scenario_set))
+        names.update(_scenario_names_in(node.left, scenario_set, _depth + 1, _memo))
+        names.update(_scenario_names_in(node.right, scenario_set, _depth + 1, _memo))
+    elif isinstance(node, ast.Call):
+        folded = _static_str(node)
+        if folded is not None and folded in scenario_set:
+            names.add(folded)
     elif isinstance(node, ast.JoinedStr):
         folded = _static_str(node)
         if folded is not None and folded in scenario_set:
             names.add(folded)
+    if _memo is not None:
+        _memo[id(node)] = names
     return names
 
 
@@ -348,6 +509,15 @@ def violations_for_source(source: str, *, converted: bool) -> list[str]:
     docstring_ids = _docstring_constant_ids(tree)
     scenario_set = frozenset(scenario_names())
     violations: list[str] = []
+    # Subtree heights (children before parents in reversed BFS order),
+    # for the #235 bounded skip below.
+    heights: dict[int, int] = {}
+    for _node in reversed(list(ast.walk(tree))):
+        heights[id(_node)] = 1 + max(
+            (heights[id(child)] for child in ast.iter_child_nodes(_node)),
+            default=0,
+        )
+    scenario_memo: dict[int, set[str]] = {}
 
     def check_string_pieces(node: ast.expr, pieces: list[str | None]) -> None:
         # #196: folded full-static string, static prefix up to the first
@@ -379,6 +549,11 @@ def violations_for_source(source: str, *, converted: bool) -> list[str]:
                 )
 
     for node in ast.walk(tree):
+        # Deep operator spines: fold checks on subtrees deeper than
+        # _MAX_FOLD_DEPTH are skipped (bounded skip, #235) -- the
+        # folders themselves return gaps past the cap, and re-folding
+        # every spine node from the walk would be quadratic.
+        deep = heights[id(node)] > _MAX_FOLD_DEPTH
         if (
             isinstance(node, ast.Constant)
             and isinstance(node.value, (str, bytes))
@@ -391,28 +566,36 @@ def violations_for_source(source: str, *, converted: bool) -> list[str]:
             if converted and _TOLERANCE_PROSE.search(text):
                 violations.append(f"line {node.lineno}: hardcoded tolerance prose {text!r}")
         if isinstance(node, ast.JoinedStr):
-            pieces = _str_pieces(node)
+            pieces = None if deep else _str_pieces(node)
+            if pieces is not None:
+                check_string_pieces(node, pieces)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult, ast.Mod)):
+            pieces = None if deep else _str_pieces(node)
+            if pieces is not None:
+                check_string_pieces(node, pieces)
+        if isinstance(node, ast.Call):
+            pieces = None if deep else _str_pieces(node)
             if pieces is not None:
                 check_string_pieces(node, pieces)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            pieces = _str_pieces(node)
-            if pieces is not None:
-                check_string_pieces(node, pieces)
-            names = _scenario_names_in(node, scenario_set)
+            names = set() if deep else _scenario_names_in(
+                node, scenario_set, _memo=scenario_memo)
             if len(names) >= _MIN_SCENARIO_ENUMERATION:
                 violations.append(
                     f"line {node.lineno}: hardcoded scenario enumeration {sorted(names)}; "
                     "use scenario_names()"
                 )
         if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
-            names = _scenario_names_in(node, scenario_set)
+            names = set() if deep else _scenario_names_in(
+                node, scenario_set, _memo=scenario_memo)
             if len(names) >= _MIN_SCENARIO_ENUMERATION:
                 violations.append(
                     f"line {node.lineno}: hardcoded scenario enumeration {sorted(names)}; "
                     "use scenario_names()"
                 )
         if isinstance(node, ast.Dict):
-            names = _scenario_names_in(node, scenario_set)
+            names = set() if deep else _scenario_names_in(
+                node, scenario_set, _memo=scenario_memo)
             if len(names) >= _MIN_SCENARIO_ENUMERATION:
                 violations.append(
                     f"line {node.lineno}: hardcoded scenario enumeration {sorted(names)}; "
@@ -461,7 +644,9 @@ def violations_for_source(source: str, *, converted: bool) -> list[str]:
                     f"line {node.lineno}: {node.arg} given numeric literal "
                     f"{_numeric_constant(node.value)!r}; use STRICT_PLACEMENT_TOLERANCE_CM"
                 )
-    return violations
+    # Nested forms can be reported by both an outer and an inner walk
+    # node with the identical message; collapse exact duplicates.
+    return list(dict.fromkeys(violations))
 
 
 def benchmark_python_files() -> list[Path]:
@@ -521,6 +706,15 @@ class BenchmarksConstantsTests(unittest.TestCase):
             "tolerance nested tuple-unpack RHS": ("(tolerance_cm, x), y = (2.5, 1), 2\n", True),
             "tolerance dict composed literal": ('RESULT = {"tolerance_cm": 2.0 + 1.0}\n', True),
             "tolerance keyword composed literal": ("check(tolerance_cm=float(3.0))\n", True),
+            # #208: abs/round wraps and Pow arithmetic folding.
+            "tolerance abs-wrapped RHS": ("tolerance_cm = abs(3.0)\n", True),
+            "tolerance abs-wrapped default": ("def f(tolerance_cm=abs(-3.0)): pass\n", True),
+            "tolerance abs-wrapped keyword": ("check(tolerance_cm=abs(3.0))\n", True),
+            "tolerance round-wrapped RHS": ("tolerance_cm = round(3.0)\n", True),
+            "tolerance round-ndigits RHS": ("tolerance_cm = round(2.55, 1)\n", True),
+            "tolerance pow RHS": ("tolerance_cm = 2**1\n", True),
+            "tolerance pow float RHS": ("tolerance_cm = 3.0**1\n", True),
+            "tolerance nested abs-round RHS": ("tolerance_cm = abs(round(-3.0))\n", True),
         }
         names = scenario_names()
         cases.update({
@@ -545,6 +739,25 @@ class BenchmarksConstantsTests(unittest.TestCase):
             "split scenario name in tuple": (
                 f"CHOICES = ({names[0][:5]!r} + {names[0][5:]!r}, {names[1]!r}, {names[2]!r})\n", False),
             "tolerance prose binop concat": ('RULE = "within " + "3 cm"\n', True),
+            # #208: str-repeat, %-format, join, and str.format splits.
+            "prompt-version str-repeat split": (
+                'P = ("bounded-rgbd-" * 1) + "next-action"\n', False),
+            "prompt-version str-repeat reversed split": (
+                'P = (1 * "bounded-rgbd-") + "next-action"\n', False),
+            "prompt-version bytes repeat split": (
+                'P = (b"bounded-rgbd-" * 1) + b"next-action"\n', False),
+            "prompt-version percent-format split": (
+                'P = "bounded-rgbd-%s-next-action" % x\n', False),
+            "prompt-version percent-format tuple split": (
+                'P = "bounded-rgbd-%s%s-next-action" % (x, y)\n', False),
+            "prompt-version join split": (
+                'P = "".join(["bounded-rgbd-", "next-action"])\n', False),
+            "prompt-version join separator split": (
+                'P = "-".join(["bounded-rgbd", "next", "action"])\n', False),
+            "prompt-version format split": (
+                'P = "bounded-rgbd-{}-next-action".format(x)\n', False),
+            "prompt-version format-map split": (
+                'P = "bounded-rgbd-{part}-next-action".format_map(m)\n', False),
         })
         for label, (source, converted) in cases.items():
             with self.subTest(label=label):
@@ -585,6 +798,22 @@ class BenchmarksConstantsTests(unittest.TestCase):
                 "tolerance_cm, x = STRICT_PLACEMENT_TOLERANCE_CM, 1\n", True),
             "tolerance canonical-derived RHS": (
                 "tolerance_cm = STRICT_PLACEMENT_TOLERANCE_CM + offset\n", True),
+            # #208 negative controls: abs/round/Pow stay allowed off
+            # tolerance names and on canonical/variable operands.
+            "non-tolerance abs RHS": ("speed_cm = abs(-2.0)\nx = abs(3.0)\n", True),
+            "non-tolerance round RHS": ("variation_cm = round(2.0)\n", True),
+            "tolerance abs canonical RHS": (
+                "tolerance_cm = abs(STRICT_PLACEMENT_TOLERANCE_CM)\n", True),
+            "tolerance abs variable RHS": ("tolerance_cm = abs(offset)\n", True),
+            "tolerance round canonical RHS": (
+                "tolerance_cm = round(STRICT_PLACEMENT_TOLERANCE_CM, 2)\n", True),
+            "non-tolerance pow RHS": ("width = 2**3\nspeed = 2.0**2\n", True),
+            "tolerance pow variable exponent": ("tolerance_cm = 2**exponent\n", True),
+            "tolerance pow canonical base": (
+                "tolerance_cm = STRICT_PLACEMENT_TOLERANCE_CM ** 1\n", True),
+            # Starred unpack stays skipped (documented accepted bound).
+            "tolerance starred unpack (accepted residual)": (
+                "tolerance_cm, *rest = 2.5, 1, 2\n", True),
         }
         cases.update({
             # #196 negative controls: partial stems, runtime-built
@@ -600,10 +829,60 @@ class BenchmarksConstantsTests(unittest.TestCase):
             "two scenario dict values": (
                 f'PAIR = {{"a": {names[0]!r}, "b": {names[1]!r}}}\n', False),
             "non-scenario dict values": ('RESULT = {"a": "alpha", "b": "beta", "c": "gamma"}\n', False),
+            # #208 negative controls: partial stems and ordinary
+            # repeat/format/join uses never form a forbidden stem.
+            "partial stem str-repeat split": (
+                'P = ("bounded-" * 1) + "something-else"\n', False),
+            "harmless str repeats": ('P = "ab" * 3\nQ = ("x-" * 2) + "y"\n', False),
+            "percent-format harmless": ('P = "hello %s world" % name\n', False),
+            "percent-format partial stem": ('P = "bounded-%s" % x\n', False),
+            "join harmless": ('P = "".join(["alpha", "beta"])\n', False),
+            "join partial stem": ('P = "".join(["bounded-", "something"])\n', False),
+            "format harmless": ('P = "hello {} world".format(name)\n', False),
+            "format partial stem": ('P = "bounded-{}-other".format(x)\n', False),
         })
         for label, (source, converted) in cases.items():
             with self.subTest(label=label):
                 self.assertEqual(violations_for_source(source, converted=converted), [])
+
+    def test_guard_repeat_folding_is_bounded(self):
+        # Issue #229: the per-node repeat cap did not bound total
+        # folded pieces, and the split matcher recursed per literal,
+        # so max/nested repeats (`"x" * 1000`, `(("bounded-rgbd-" *
+        # 100) * 100)`) crashed the guard with RecursionError. Total
+        # pieces are capped in _str_pieces and the matcher is
+        # iterative now; these forms must return promptly (a verdict,
+        # never a raise), while the *1 split positive control is
+        # still caught.
+        import time
+
+        cases = [
+            ('P = ("bounded-rgbd-" * 1000)\n', False, []),
+            ('P = (("bounded-rgbd-" * 100) * 100)\n', False, []),
+            ('P = "x" * 1000\n', False, []),
+            ('P = "ab" * 600\n', False, []),
+            # Issue #235: deep left-nested operator spines crashed
+            # by AST-depth recursion in the folders (`"x" * 2 * 2
+            # ...` x5000 new via the Mult recursion, long `+` chains
+            # pre-existing). Folding is depth-capped (gap past
+            # _MAX_FOLD_DEPTH) and the walk skips fold checks on
+            # deeper subtrees (bounded skip), so these return
+            # promptly with a verdict instead of RecursionError.
+            ('P = "x"' + '*2' * 500 + '\n', False, []),
+            ('P = "x"' + '*2' * 5000 + '\n', False, []),
+            ('P = ' + '+'.join(['"x"'] * 1000) + '\n', False, []),
+            ('P = ' + '+'.join(['"x"'] * 5000) + '\n', False, []),
+            ('P = ("bounded-rgbd-" * 1) + "next-action"\n', False, "caught"),
+        ]
+        for source, converted, expected in cases:
+            with self.subTest(source=source.strip()):
+                start = time.perf_counter()
+                violations = violations_for_source(source, converted=converted)
+                self.assertLess(time.perf_counter() - start, 2.0)
+                if expected == "caught":
+                    self.assertNotEqual(violations, [])
+                else:
+                    self.assertEqual(violations, expected)
 
     def test_catalog_url_is_pinned(self):
         # The single allowed CATALOG_URL literal pin: a typo in settings.py

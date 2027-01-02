@@ -6,7 +6,9 @@ from dataclasses import dataclass
 
 from .backends import resolve_sim_backend, sim_factory_for
 from .perception import perceive
+from .perception_v2 import PerceptionQuery, PerceptionSession, provider_for_mode
 from .scenarios import evaluate_placement, make_scenario, scenario_names
+from .settings import perception_mode as resolve_perception_mode
 from .verification import grasp_constraint_active
 # Construction goes through ``roboarm.backends`` (``sim_factory_for`` resolves
 # the late-bound ``default_sim_factory`` for the PyBullet default), so the
@@ -33,6 +35,12 @@ class TaskOutcome:
     distance_cm: float | None
     detail: str
     trace: tuple["ActionEvent", ...] = ()
+    # §7.3/#226 variant labelling (#260): which scripted variant ran
+    # ("scripted-oracle-identity" | "scripted-receipt-identity" |
+    # "scripted-detector-geometry") and the perception mode stamped from
+    # the provider actually used. Defaults keep legacy constructors valid.
+    perception_variant: str = ""
+    perception_mode: str = ""
 
 
 @dataclass(frozen=True)
@@ -66,7 +74,8 @@ class ActionEvent:
 
 def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gui: bool = False,
                       max_actions: int = 6, sim_factory: Callable | None = None,
-                      sim_backend: str | None = None) -> TaskOutcome:
+                      sim_backend: str | None = None, perception_mode: str | None = None,
+                      perception_provider=None) -> TaskOutcome:
     """Run one deterministic scripted pick/place episode without model inference.
 
     ``sim_factory(scene, gui=gui)`` builds the simulator and must expose the
@@ -85,6 +94,7 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
     """
     if isinstance(max_actions, bool) or not isinstance(max_actions, int) or max_actions < 1:
         raise ValueError("max_actions must be a positive integer")
+    mode = perception_mode if perception_mode is not None else resolve_perception_mode()
     scene = make_scenario(name, seed, variation_cm)
     if sim_factory is None:
         sim_factory = sim_factory_for(resolve_sim_backend(sim_backend))
@@ -92,23 +102,61 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
     primary_exc: BaseException | None = None
     try:
         target = next(obj for obj in sim.objects if obj.object_id == scene.target_id)
-        obs = perceive(sim.capture())
-        estimate = next((item for item in obs.objects if item.segmentation_id == target.body_id), None)
-        if estimate is None or not estimate.depth_valid:
-            return TaskOutcome(name, seed, scene.target_id, False, False, False, False, True, 0, None,
-                               "target not visible to camera/perception", ())
-        # Grasp descent mirrors intent.py's grasp_z (h=3 -> 4.6): descending to
-        # z=height for a 3 cm cube would put the tips below the table and the
-        # sim's fingertip guard correctly rejects it.
-        grasp_z_cm = grasp_z_for_height(estimate.height_cm)
+        if perception_provider is not None or mode != "oracle":
+            # scripted-receipt-identity (§7.3/#226): the target S# is selected
+            # from the v2 receipt alone (deterministic resolver); GT identity
+            # is used afterwards only through the grasped check below, never
+            # to correct selection. Oracle mode keeps the v1 path exactly.
+            variant = "scripted-receipt-identity"
+            provider = perception_provider or provider_for_mode(mode)
+            stamped_mode = getattr(provider, "mode", None) or getattr(provider, "name", mode)
+            session = PerceptionSession(provider)
+            obs = session.perceive(sim.capture(),
+                                   PerceptionQuery(task_text=f"move the {scene.target_id}"))
+            colour = getattr(target, "color", None) or scene.target_id.split("-")[0]
+            resolution = session.resolve(f"{colour} cube")
+            estimate = next((item for item in obs.objects if item.id == resolution.id), None) \
+                if resolution.id else None
+            if estimate is None:
+                # Resolver searches all tracks; the receipt list is capped.
+                estimate = next((item for item in session._last_all_objects
+                                 if item.id == resolution.id), None) if resolution.id else None
+            if estimate is None or not estimate.geometry_valid:
+                return TaskOutcome(name, seed, scene.target_id, False, False, False, False, True, 0, None,
+                                   "target not visible to camera/perception", (),
+                                   perception_variant=variant, perception_mode=stamped_mode)
+            grasp_z_cm = estimate.grasp_z_cm
+            if grasp_z_cm is None:
+                # Eligibility withheld the recipe (§7.1): the honest variant
+                # fails labelled instead of silently substituting (#260).
+                return TaskOutcome(
+                    name, seed, scene.target_id, False, False, False, False, True, 0, None,
+                    f"[{variant}] grasp_z withheld by eligibility "
+                    f"(bottom_cm={estimate.bottom_cm}); no fallback substituted", (),
+                    perception_variant=variant, perception_mode=stamped_mode)
+            est_x, est_y, est_h = estimate.workspace_cm[0], estimate.workspace_cm[1], estimate.height_cm
+        else:
+            variant = "scripted-oracle-identity"
+            stamped_mode = mode
+            obs = perceive(sim.capture())
+            estimate = next((item for item in obs.objects if item.segmentation_id == target.body_id), None)
+            if estimate is None or not estimate.depth_valid:
+                return TaskOutcome(name, seed, scene.target_id, False, False, False, False, True, 0, None,
+                                   "target not visible to camera/perception", (),
+                                   perception_variant=variant, perception_mode=stamped_mode)
+            # Grasp descent mirrors intent.py's grasp_z (h=3 -> 4.6): descending to
+            # z=height for a 3 cm cube would put the tips below the table and the
+            # sim's fingertip guard correctly rejects it.
+            grasp_z_cm = grasp_z_for_height(estimate.height_cm)
+            est_x, est_y, est_h = estimate.x_cm, estimate.y_cm, estimate.height_cm
         actions = (
-            Action("move", estimate.x_cm, estimate.y_cm, grasp_z_cm + 10),
-            Action("move", estimate.x_cm, estimate.y_cm, grasp_z_cm),
+            Action("move", est_x, est_y, grasp_z_cm + 10),
+            Action("move", est_x, est_y, grasp_z_cm),
             Action("gripper", state="closed"),
             Action("move", scene.goal_xy_cm[0], scene.goal_xy_cm[1], 15),
             # Held cube bottom sits ~(h-2) cm below the EE target plane, so the place
             # descent cannot go below z_cm = h without the cube striking the table.
-            Action("move", scene.goal_xy_cm[0], scene.goal_xy_cm[1], max(5.0, estimate.height_cm)),
+            Action("move", scene.goal_xy_cm[0], scene.goal_xy_cm[1], max(5.0, est_h)),
             Action("gripper", state="open"),
         )
         grasped = False
@@ -121,13 +169,15 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
             trace.append(ActionEvent.record(index, action, result))
             if not result.accepted:
                 return TaskOutcome(name, seed, scene.target_id, False, grasped, released, False, True,
-                                   action_count, None, result.detail, tuple(trace))
+                                   action_count, None, result.detail, tuple(trace),
+                                   perception_variant=variant, perception_mode=stamped_mode)
             if index == 2:
                 grasped = (sim.held is target and (grasp_constraint_active(sim) if (hasattr(sim, 'grasp_constraint_active') or hasattr(sim, '_grasp_constraint')) else True))
         terminated = action_count == len(actions)
         if not terminated:
             return TaskOutcome(name, seed, scene.target_id, False, grasped, released, False, False,
-                               action_count, None, f"action budget exhausted ({max_actions})", tuple(trace))
+                               action_count, None, f"action budget exhausted ({max_actions})", tuple(trace),
+                               perception_variant=variant, perception_mode=stamped_mode)
         score = evaluate_placement(sim, scene.target_id, scene.goal_xy_cm)
         released = score.released
         placed = score.success
@@ -135,7 +185,8 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
         detail = ("grasped, released, and placed within tolerance" if success
                   else "episode terminated; one or more manipulation stages failed")
         return TaskOutcome(name, seed, scene.target_id, success, grasped, released, placed, terminated,
-                           action_count, score.distance_cm, detail, tuple(trace))
+                           action_count, score.distance_cm, detail, tuple(trace),
+                           perception_variant=variant, perception_mode=stamped_mode)
     except BaseException as exc:
         primary_exc = exc
         raise
@@ -150,7 +201,8 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
 
 
 def run_catalog(*, seed: int = 0, variation_cm: float = 0.0, max_tasks: int | None = None,
-                sim_factory: Callable | None = None, sim_backend: str | None = None) -> tuple[TaskOutcome, ...]:
+                sim_factory: Callable | None = None, sim_backend: str | None = None,
+                perception_mode: str | None = None) -> tuple[TaskOutcome, ...]:
     """Cycle a bounded prefix of the catalog and return per-task outcomes.
 
     ``sim_factory`` and ``sim_backend`` are forwarded to every
@@ -163,7 +215,8 @@ def run_catalog(*, seed: int = 0, variation_cm: float = 0.0, max_tasks: int | No
             raise ValueError("max_tasks must be a positive integer")
         names = names[:max_tasks]
     return tuple(evaluate_scenario(name, seed=seed, variation_cm=variation_cm,
-                                   sim_factory=sim_factory, sim_backend=sim_backend)
+                                   sim_factory=sim_factory, sim_backend=sim_backend,
+                                   perception_mode=perception_mode)
                  for name in names)
 
 

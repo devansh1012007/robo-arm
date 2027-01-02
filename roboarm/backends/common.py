@@ -89,6 +89,45 @@ def _move_accepted(position_error_m, orientation_error_deg,
             and orientation_error_deg <= orientation_tolerance_deg)
 
 
+def _aabbs_overlap(a_min, a_max, b_min, b_max) -> bool:
+    """Strict world-AABB overlap on every axis (touching faces do not count)."""
+    return all(a_min[i] < b_max[i] and b_min[i] < a_max[i] for i in range(3))
+
+
+def _rehearsal_base_verdict(action) -> dict:
+    """JSON-plain shadow rehearsal verdict skeleton (deep-research delta #2)."""
+    target = None
+    if getattr(action, "kind", None) == "move" and None not in (
+            getattr(action, "x_cm", None), getattr(action, "y_cm", None),
+            getattr(action, "z_cm", None)):
+        target = [float(action.x_cm), float(action.y_cm), float(action.z_cm)]
+    return {
+        "mode": "shadow",
+        "supported": True,
+        "feasible": None,
+        "would_reject": None,
+        "reachable": None,
+        "workspace_ok": None,
+        "target_workspace_cm": target,
+        "predicted_position_error_cm": None,
+        "predicted_orientation_error_deg": None,
+        "tip_clearance_cm": None,
+        "tip_guard_pass": None,
+        "predicted_object_collisions": [],
+        "candidate_ee_world_m": None,
+        "candidate_gripper_aabb_world_m": None,
+        "reasons": [],
+    }
+
+
+def _unsupported_rehearsal_verdict(action, reason: str) -> dict:
+    """Explicit unsupported verdict (never a silently fabricated prediction)."""
+    verdict = _rehearsal_base_verdict(action)
+    verdict["supported"] = False
+    verdict["reasons"] = [reason]
+    return verdict
+
+
 @dataclass
 class SimObject:
     object_id: str
@@ -101,9 +140,12 @@ class SimObject:
 
 __all__ = [
     "SimObject",
+    "_aabbs_overlap",
     "_coerce_body_id",
     "_is_real_not_bool",
     "_move_accepted",
     "_orientation_error_deg",
+    "_rehearsal_base_verdict",
+    "_unsupported_rehearsal_verdict",
     "_validate_step_count",
 ]

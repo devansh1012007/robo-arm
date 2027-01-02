@@ -14,15 +14,31 @@ import json
 import math
 import sys
 import time
-from collections.abc import Callable
+
+import numpy as np
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, redirect_stdout
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
 from .backends import resolve_sim_backend, sim_factory_for, simulator_metadata
 from .constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
+from .critics import (
+    CriticRecord,
+    ee_cm_from_diagnostic,
+    evaluate_critics,
+    held_id_from_diagnostic,
+    held_object_cm_from_diagnostic,
+)
 from .intent import InvalidModelActionError, PROMPT_VERSION, choose_actions
 from .perception import perceive
+from .perception_v2 import (
+    ObservationV2,
+    PerceptionQuery,
+    PerceptionSession,
+    associate_tracks_to_bodies,
+    provider_for_mode,
+)
 from .run_logging import NULL_LOGGER, create_run_logger, default_run_dir
 from .scenarios import make_scenario, scenario_names
 from .settings import (
@@ -33,12 +49,14 @@ from .settings import (
     SIM_BACKENDS,
     SIM_BACKEND_DEFAULT,
     SIM_BACKEND_ENV,
+    perception_mode as resolve_perception_mode,
     supports_image,
 )
 # ``TableSim`` is no longer constructed through this name (the PyBullet
 # default is resolved at call time through ``roboarm.backends``), but the
 # suite patches ``harness.TableSim.from_scenario`` and the spec keeps it as
 # the PyBullet module global (design spec sections 3.7 and 7.10).
+from .backends.common import _rehearsal_base_verdict, _unsupported_rehearsal_verdict
 from .types import ActionResult
 from .verification import STRICT_PLACEMENT_TOLERANCE_CM, grasp_constraint_active, verify_placement
 
@@ -101,6 +119,132 @@ def _workspace_pose(pos_m, table_z_m: float, origin_m=None) -> dict:
                          round((y - origin[1]) * 100, 3)],
         "z_above_table_cm": round((z - table_z_m) * 100, 3),
     }
+
+
+def _preview_move_verdict(sim, action) -> dict:
+    """Best-effort shadow rehearsal verdict for one move (delta #2).
+
+    Never raises and never gates execution: a simulator without
+    ``preview_move``, a raising preview, or a non-dict verdict all degrade
+    to an explicit verdict payload recorded in the run artifacts, and the
+    real ``execute`` still decides acceptance. Called only while a run
+    logger is active (the harness's no-logger => no-GT-queries invariant).
+    The verdict is logging-only in this slice: the report's model-visible
+    next-turn-evidence form rides the perception v2 receipt (separate PR),
+    so model-visible action detail strings are intentionally unchanged.
+    """
+    preview = getattr(sim, "preview_move", None)
+    if not callable(preview):
+        return _unsupported_rehearsal_verdict(
+            action, "simulator does not implement preview_move")
+    try:
+        verdict = preview(action)
+    except Exception as exc:
+        verdict = _rehearsal_base_verdict(action)
+        verdict["feasible"], verdict["would_reject"] = False, True
+        verdict["reachable"] = False
+        verdict["reasons"] = [f"preview_move failed ({type(exc).__name__}: {exc})"]
+        return verdict
+    if not isinstance(verdict, dict):
+        fallback = _rehearsal_base_verdict(action)
+        fallback["feasible"], fallback["would_reject"] = False, True
+        fallback["reachable"] = False
+        fallback["reasons"] = [
+            f"preview_move returned a non-dict verdict ({type(verdict).__name__})"]
+        return fallback
+    return verdict
+
+
+def _project_ghost_bbox(camera_info, aabb_world_m, width: int, height: int):
+    """Pixel bbox of the in-frame corners of a world AABB, or ``None``.
+
+    Projects the eight AABB corners through the view/projection matrices
+    (column-major, as stored on ``CameraInfo``); corners behind the camera
+    or outside the frustum are dropped, so the box outlines the visible
+    part of the candidate gripper volume. Malformed input degrades to
+    ``None`` (no ghost drawn for that view).
+    """
+    try:
+        view = np.asarray(camera_info.view_matrix, dtype=float).reshape((4, 4), order="F")
+        projection = np.asarray(camera_info.projection_matrix, dtype=float).reshape((4, 4), order="F")
+        lo = [float(v) for v in aabb_world_m[0]]
+        hi = [float(v) for v in aabb_world_m[1]]
+        if len(lo) != 3 or len(hi) != 3 or not width or not height:
+            return None
+        corners = [(x, y, z) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+        points = []
+        for corner in corners:
+            clip = projection @ view @ np.array([*corner, 1.0])
+            if clip[3] <= 1e-9:
+                continue
+            ndc = clip[:3] / clip[3]
+            if abs(ndc[0]) > 1 or abs(ndc[1]) > 1 or not (-1 <= ndc[2] <= 1):
+                continue
+            points.append(((ndc[0] * 0.5 + 0.5) * (width - 1),
+                           (0.5 - ndc[1] * 0.5) * (height - 1)))
+        if not points:
+            return None
+        x0 = max(0, min(int(min(p[0] for p in points)), width - 1))
+        x1 = max(0, min(int(max(p[0] for p in points)), width - 1))
+        y0 = max(0, min(int(min(p[1] for p in points)), height - 1))
+        y1 = max(0, min(int(max(p[1] for p in points)), height - 1))
+        if x1 < x0 or y1 < y0:
+            return None
+        return [x0, y0, x1, y1]
+    except Exception:
+        return None
+
+
+def _draw_ghost_rectangle(rgb, bbox) -> np.ndarray:
+    """Copy of ``rgb`` with a 2 px magenta outline of ``bbox`` drawn on it."""
+    arr = np.asarray(rgb)
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    if arr.ndim == 2:
+        arr = np.stack([arr] * 3, axis=-1)
+    arr = np.array(arr[:, :, :3], copy=True)
+    x0, y0, x1, y1 = (int(v) for v in bbox)
+    color = (255, 0, 255)
+    arr[y0:y1 + 1, x0:min(x0 + 2, x1 + 1)] = color
+    arr[y0:y1 + 1, max(x1 - 1, x0):x1 + 1] = color
+    arr[y0:min(y0 + 2, y1 + 1), x0:x1 + 1] = color
+    arr[max(y1 - 1, y0):y1 + 1, x0:x1 + 1] = color
+    return arr
+
+
+def _ghost_overlay_entries(frame, verdict) -> list[dict]:
+    """Per-view ghost entries for the run logger (primary + wrist views).
+
+    Each entry is ``{"view", "rgb", "ghost_bbox_px"}``: ``rgb`` is the
+    annotated copy when the candidate gripper AABB projects into that
+    view, else ``None`` with ``ghost_bbox_px`` ``None`` (the logger
+    records the miss without saving a misleading unannotated copy).
+    """
+    aabb = verdict.get("candidate_gripper_aabb_world_m") if isinstance(verdict, Mapping) else None
+    if aabb is None:
+        return []
+    views = [("primary_workspace", frame)]
+    for index, aux in enumerate(getattr(frame, "auxiliary_frames", ()) or ()):
+        views.append((f"wrist_auxiliary_{index}", aux))
+    entries = []
+    for view_name, view_frame in views:
+        rgb = getattr(view_frame, "rgb", None)
+        info = getattr(view_frame, "camera", None)
+        width = height = 0
+        try:
+            if rgb is not None and np.asarray(rgb).ndim >= 2:
+                height, width = np.asarray(rgb).shape[:2]
+            else:
+                width, height = int(info.width), int(info.height)
+        except Exception:
+            width = height = 0
+        bbox = _project_ghost_bbox(info, aabb, width, height) if info is not None else None
+        if bbox is not None and rgb is not None:
+            entries.append({"view": view_name, "rgb": _draw_ghost_rectangle(rgb, bbox),
+                            "ghost_bbox_px": bbox})
+        else:
+            entries.append({"view": view_name, "rgb": None, "ghost_bbox_px": None})
+    return entries
 
 
 def capture_diagnostic_ground_truth(sim, commanded_action=None) -> dict:
@@ -486,18 +630,103 @@ def _object_payload(obj) -> dict:
     return {name: getattr(obj, name, None) for name in fields}
 
 
+def _ee_xyz_cm(sim) -> tuple[float, float, float] | None:
+    """End-effector (x, y, z-above-table) in workspace cm, or None.
+
+    Guarded: simulators without a ``read_state()`` EE report yield ``None``
+    and the session simply runs without ego-motion prediction.
+    """
+    try:
+        read_state = getattr(sim, "read_state", None) or getattr(sim, "state", None)
+        state = read_state() if callable(read_state) else None
+        ee = state.ee_position_m if state is not None else None
+    except Exception:
+        return None
+    if ee is None:
+        return None
+    try:
+        return ((float(ee[0]) - WORKSPACE_ORIGIN_M[0]) * 100.0,
+                (float(ee[1]) - WORKSPACE_ORIGIN_M[1]) * 100.0,
+                (float(ee[2]) - TABLE_Z_M) * 100.0)
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _ee_xy_cm(sim) -> tuple[float, float] | None:
+    xyz = _ee_xyz_cm(sim)
+    return xyz[:2] if xyz is not None else None
+
+
+def _manifest_perception_mode(perception_mode, perception_provider) -> str:
+    """Mode stamped on the run manifest (#257): the provider actually used.
+
+    An injected provider's own ``mode`` always wins over the requested
+    setting (a test double manifests its true mode, never the caller's
+    guess); without injection, the settings-resolved mode stands.
+    """
+    if perception_provider is None:
+        return perception_mode
+    return getattr(perception_provider, "mode", None) \
+        or getattr(perception_provider, "name", None) \
+        or perception_mode
+
+
+def _v2_resolved_body(session, sim, track_id: str) -> int | None:
+    """Scoring-side §7.3 resolution of an S# claim to a sim body id (or None).
+
+    The only path from a model-visible S# back to a simulator body; the
+    result crosses into episode control as accept/reject only.
+    """
+    from dataclasses import replace as _replace
+    centres: dict = {}
+    for obj in getattr(sim, "objects", ()) or ():
+        body_id = getattr(obj, "body_id", None)
+        if body_id is None:
+            continue
+        centre = None
+        get_pose = getattr(sim, "get_body_pose", None)
+        if callable(get_pose):
+            try:
+                pos, _quat = get_pose(body_id)
+                centre = ((pos[0] - WORKSPACE_ORIGIN_M[0]) * 100.0,
+                          (pos[1] - WORKSPACE_ORIGIN_M[1]) * 100.0)
+            except Exception:
+                centre = None
+        if centre is None:
+            # Spawn fallback (#264): real SimObject fields are spawn_x_cm/
+            # spawn_y_cm. With no usable centre, OMIT the body (its tracks
+            # resolve unresolved) — never invent a phantom (0, 0) centre.
+            x_cm = getattr(obj, "x_cm", None)
+            if x_cm is None:
+                x_cm = getattr(obj, "spawn_x_cm", None)
+            y_cm = getattr(obj, "y_cm", None)
+            if y_cm is None:
+                y_cm = getattr(obj, "spawn_y_cm", None)
+            if x_cm is None or y_cm is None:
+                continue
+            centre = (float(x_cm), float(y_cm))
+        centres[body_id] = centre
+    view = _replace(session.scoring_view(), sim_body_centres=centres)
+    return associate_tracks_to_bodies(view).body_for(track_id)
+
+
 def _observation_payload(observation) -> dict:
     """Translate a perception observation into the logger's plain payload."""
     frame = getattr(observation, "frame", None)
+    is_v2 = isinstance(observation, ObservationV2)
 
     def view_entry(name, view_frame):
-        return {
+        entry = {
             "view": name,
             "frame_id": getattr(view_frame, "frame_id", None),
             "rgb": getattr(view_frame, "rgb", None),
             "depth_m": getattr(view_frame, "depth_m", None),
-            "segmentation_ids": getattr(view_frame, "segmentation_ids", None),
         }
+        if not is_v2:
+            # v1 logs keep segmentation_ids (internal logs); the v2 model-
+            # visible receipt never carries them (§7.3 GT barrier).
+            entry["segmentation_ids"] = getattr(view_frame, "segmentation_ids", None)
+        return entry
 
     views = [view_entry("primary_workspace", frame)]
     auxiliary_cameras = []
@@ -508,7 +737,7 @@ def _observation_payload(observation) -> dict:
             "captured_at": getattr(aux, "captured_at", None),
             "camera": _camera_payload(getattr(aux, "camera", None)),
         })
-    return {
+    payload = {
         "frame_id": getattr(frame, "frame_id", None),
         "captured_at": getattr(frame, "captured_at", None),
         "objects": [_object_payload(o) for o in (getattr(observation, "objects", ()) or ())],
@@ -516,6 +745,12 @@ def _observation_payload(observation) -> dict:
         "auxiliary_cameras": auxiliary_cameras,
         "views": views,
     }
+    if is_v2:
+        payload["perception_mode"] = observation.diagnostics.get("perception_mode")
+        payload["diagnostics"] = dict(observation.diagnostics)
+        payload["relations"] = [dict(vars(r)) for r in observation.relations]
+        payload["changes"] = [dict(vars(c)) for c in observation.changes]
+    return payload
 
 
 def _simulator_label(sim) -> str:
@@ -555,6 +790,8 @@ def run_episode(
     run_recorder=None,
     sim_factory=None,
     sim_backend=None,
+    perception_mode: str | None = None,
+    perception_provider=None,
 ):
     """Run one LLM-controlled episode and return the independent placement result.
 
@@ -590,6 +827,14 @@ def run_episode(
     failure likewise warns once per turn, is recorded as ``callback_error``
     in that turn's model-request event, and does not alter the episode
     outcome (model errors, terminal outcomes).
+
+    Shadow runtime critics (``roboarm.critics``, deep-research delta #3) are
+    evaluated per executed action over records built from the diagnostic
+    capture already taken for ``log_action_result``; their ``critic_alert``
+    events and summary counts are recording-only and never alter acceptance,
+    recovery feedback, the model-visible prompt/history, or stdout. A critic
+    failure is likewise recording-only: it warns/records ``critic_error``
+    once, latches critics off, and the episode continues unchanged (#245).
     """
     selected_model = model_id or MODEL
     image_enabled = (
@@ -620,6 +865,16 @@ def run_episode(
         backend = resolve_sim_backend(sim_backend)
         simulator_metadata(backend)
 
+    # Perception provider selection (§6.1/§8.3): explicit argument wins, else
+    # the ROBOARM_PERCEPTION_MODE setting (default "oracle" through P1, which
+    # keeps this loop on the exact v1 perceive() path).
+    selected_perception_mode = (perception_mode if perception_mode is not None
+                                else resolve_perception_mode())
+    # Manifest stamp follows the provider actually used (#257).
+    manifest_perception_mode = _manifest_perception_mode(
+        perception_mode if perception_provider is not None else selected_perception_mode,
+        perception_provider)
+
     episode_started = time.perf_counter()
     scene = make_scenario(scenario, seed, variation_cm)
 
@@ -642,6 +897,7 @@ def run_episode(
                 target_id=scene.target_id,
                 goal_xy_cm=scene.goal_xy_cm,
                 sim_backend=backend,
+                perception_mode=manifest_perception_mode,
             )
         except Exception as exc:
             print(f"warning: run artifact logging disabled for {artifact_dir}: {exc}")
@@ -747,10 +1003,89 @@ def run_episode(
         if callable(getattr(logger, "record_simulator", None)):
             _emit("record_simulator", sim)
         print(f"Simulation: {_simulator_label(sim)} {'GUI' if gui else 'DIRECT'}")
+        perception_session = None
+        if perception_provider is not None or selected_perception_mode != "oracle":
+            perception_session = PerceptionSession(
+                perception_provider or provider_for_mode(selected_perception_mode))
         history: list[str] = []
         last_recovery_feedback: str | None = None
         force_single_next = False
         recorded_model_turns: set[int] = set()
+        # Shadow runtime critics (deep-research delta #3): pure detectors over
+        # the records below, which reuse the diagnostic capture already taken
+        # for the action_result event -- no new simulator queries, no stdout,
+        # no prompt/history changes, and no effect on acceptance or recovery.
+        # Alerts reach run artifacts only, and only through a logger that
+        # implements log_critic_alert (legacy/fake loggers are skipped).
+        critic_records: list[CriticRecord] = []
+        critic_seq = 0
+        critic_alerts_emitted = 0
+        critic_failed = False
+
+        def _note_critic_error(turn: int, exc: Exception) -> None:
+            # Last-resort shadow guard (#245): extraction in roboarm.critics
+            # is defensive by contract, but no critic failure may ever crash
+            # or alter an episode. Warn and record once (through the
+            # guarded optional ``record_critic_error`` logger method, like
+            # the post-action-image failure path), then latch critics off
+            # for the rest of the episode instead of failing every action.
+            # Reached only from the _append_critic_record call site, and
+            # _append early-returns once latched, so this runs at most once.
+            nonlocal critic_failed
+            critic_failed = True
+            print(f"warning: runtime critic failed on turn {turn}: "
+                  f"{type(exc).__name__}: {exc}")
+            record_error = getattr(logger, "record_critic_error", None)
+            if callable(record_error):
+                try:
+                    record_error(turn, exc)
+                except Exception as record_exc:
+                    print(f"warning: critic error recording failed: {record_exc}")
+
+        def _evaluate_critics() -> None:
+            nonlocal critic_alerts_emitted
+            alerts = evaluate_critics(critic_records)
+            new_alerts = alerts[critic_alerts_emitted:]
+            critic_alerts_emitted = len(alerts)
+            if not callable(getattr(logger, "log_critic_alert", None)):
+                return
+            for alert in new_alerts:
+                _emit("log_critic_alert", alert.turn, {
+                    "critic_kind": alert.critic_kind,
+                    "confidence": alert.confidence,
+                    "evidence_turns": list(alert.evidence_turns),
+                    "evidence_seqs": list(alert.evidence_seqs),
+                    "detail": alert.detail,
+                    "metrics": alert.metrics,
+                    "shadow_only": True,
+                    "model_visible": False,
+                })
+
+        def _append_critic_record(turn: int, action, result, diagnostic) -> None:
+            nonlocal critic_seq
+            if critic_failed:
+                return
+            critic_seq += 1
+            target = None
+            if getattr(action, "kind", None) == "move":
+                try:
+                    target = (float(action.x_cm), float(action.y_cm), float(action.z_cm))
+                except (TypeError, ValueError, AttributeError, OverflowError):
+                    target = None
+            held_known, held_id = held_id_from_diagnostic(diagnostic)
+            critic_records.append(CriticRecord(
+                turn=turn,
+                seq=critic_seq,
+                kind=str(getattr(action, "kind", "") or ""),
+                accepted=bool(getattr(result, "accepted", False)),
+                move_target_cm=target,
+                gripper_state=getattr(action, "state", None) if getattr(action, "kind", None) == "gripper" else None,
+                ee_cm=ee_cm_from_diagnostic(diagnostic),
+                held_known=held_known,
+                held_object_id=held_id,
+                held_object_cm=held_object_cm_from_diagnostic(diagnostic, held_id),
+            ))
+            _evaluate_critics()
 
         def _recorder_on_request(turn: int):
             def _callback(trace) -> None:
@@ -836,7 +1171,16 @@ def run_episode(
         for turn in range(1, max_turns + 1):
             started = time.perf_counter()
             phase = time.perf_counter()
-            observation = perceive(sim.capture())
+            if perception_session is not None:
+                _ee_xyz = _ee_xyz_cm(sim)
+                perception_session.update_ego_motion(
+                    gripper_closed=getattr(sim, "held", None) is not None,
+                    ee_xy_cm=_ee_xyz[:2] if _ee_xyz is not None else None,
+                    ee_z_cm=_ee_xyz[2] if _ee_xyz is not None else None)
+                observation = perception_session.perceive(
+                    sim.capture(), PerceptionQuery(task_text=task))
+            else:
+                observation = perceive(sim.capture())
             perception_s = time.perf_counter() - phase
             perception_total_s += perception_s
             if _logger_active():
@@ -847,11 +1191,17 @@ def run_episode(
                 )
             if on_observation is not None:
                 on_observation(turn, observation)
-            objects = ", ".join(
-                f"{obj.color} id={obj.segmentation_id}@({obj.x_cm:.1f},{obj.y_cm:.1f},{obj.height_cm:.1f}cm)"
-                + ("" if getattr(obj, "depth_valid", True) else f" [depth_valid=false src={getattr(obj, 'source_frame', 'primary')}]")
-                for obj in observation.objects
-            )
+            if perception_session is not None:
+                objects = ", ".join(
+                    f"{obj.id} {obj.label}@({obj.workspace_cm[0]:.1f},{obj.workspace_cm[1]:.1f},{obj.height_cm:.1f}cm)"
+                    for obj in observation.objects
+                )
+            else:
+                objects = ", ".join(
+                    f"{obj.color} id={obj.segmentation_id}@({obj.x_cm:.1f},{obj.y_cm:.1f},{obj.height_cm:.1f}cm)"
+                    + ("" if getattr(obj, "depth_valid", True) else f" [depth_valid=false src={getattr(obj, 'source_frame', 'primary')}]")
+                    for obj in observation.objects
+                )
             print(f"turn={turn} frame={observation.frame.frame_id} objects={objects or 'no objects'}")
             phase = time.perf_counter()
             try:
@@ -901,8 +1251,22 @@ def run_episode(
                     if target is None:
                         raise ValueError(f"unknown target_id {scene.target_id!r} in simulator objects")
                     expected_visible_id = f"body-{target.body_id}"
-                    if action.object_id != expected_visible_id:
-                        if target.body_id in {o.segmentation_id for o in observation.objects}:
+                    if perception_session is not None:
+                        # v2 path (§7.3): resolve the S# claim scoring-side;
+                        # only accept/reject + a generic reason crosses back.
+                        resolved_body = _v2_resolved_body(perception_session, sim, action.object_id)
+                        mismatch = resolved_body != target.body_id
+                        expected_visible_id = None
+                    else:
+                        mismatch = action.object_id != expected_visible_id
+                    if mismatch:
+                        if perception_session is not None:
+                            reason = (
+                                f"completion claim named {action.object_id}; "
+                                f"claim could not be resolved to the task target — "
+                                f"re-observe/re-identify from camera views; {expected_goal}"
+                            )
+                        elif target.body_id in {o.segmentation_id for o in observation.objects}:
                             reason = (
                                 f"completion claim named {action.object_id}; "
                                 f"task target is {expected_visible_id}; {expected_goal}"
@@ -968,15 +1332,47 @@ def run_episode(
                     return verification
 
                 phase = time.perf_counter()
+                # Shadow ghost-pose rehearsal (delta #2): while logging is
+                # active, preview the move first and record the verdict (and
+                # a ghost overlay) as logging evidence. The verdict never
+                # gates, rewrites, or short-circuits the real execute below,
+                # and no model-visible detail string changes -- acceptance
+                # semantics are exactly execute's, as before.
+                rehearsal_verdict = None
+                if action.kind == "move" and _logger_active():
+                    rehearsal_verdict = _preview_move_verdict(sim, action)
+                    record_rehearsal = getattr(logger, "record_rehearsal_overlay", None)
+                    if callable(record_rehearsal) and (
+                            rehearsal_verdict.get("candidate_gripper_aabb_world_m") is not None):
+                        overlay_started = time.perf_counter()
+                        try:
+                            entries = _ghost_overlay_entries(sim.capture(), rehearsal_verdict)
+                            if entries:
+                                record_rehearsal(turn, index, entries, rehearsal_verdict)
+                        except Exception as exc:
+                            print(f"warning: rehearsal overlay failed: {exc}")
+                        finally:
+                            recording_total_s += time.perf_counter() - overlay_started
                 result = sim.execute(action)
                 simulation_s = time.perf_counter() - phase
                 simulation_total_s += simulation_s
+                diagnostic = _diagnostic(action)
                 _emit(
                     "log_action_result", turn, action, result,
                     batch_index=index, batch_size=len(actions),
-                    diagnostic=_diagnostic(action),
+                    diagnostic=diagnostic,
                     simulation_s=simulation_s,
+                    rehearsal_verdict=rehearsal_verdict,
                 )
+                try:
+                    _append_critic_record(turn, action, result, diagnostic)
+                except Exception as exc:
+                    # Shadow critics never crash an episode (#245): the
+                    # extraction layer degrades malformed diagnostics to
+                    # unknown; this guard is the last resort for anything
+                    # else. Outcome/acceptance/model-visible state are
+                    # untouched (see _note_critic_error).
+                    _note_critic_error(turn, exc)
                 if action.kind == "gripper" and _logger_active():
                     # Post-action image right after the gripper moved (only
                     # gripper actions, to bound cost): fresh capture before

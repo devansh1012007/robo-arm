@@ -22,8 +22,9 @@ Use repeated `--scenario` arguments and `--repeats` for a smaller diagnostic
 pilot. A call limit is reported as truncation/failure; transport retries are
 recorded separately and do not increase the policy's action budget. Connection,
 read-timeout, rate-limit, and selected server failures get three bounded
-attempts (60-second per-attempt timeout by default, overridable via the
-`ROBOARM_MODEL_*` environment variables in `roboarm/settings.py`) with
+attempts (percentile-based escalating per-attempt timeouts by default,
+overridable via the `ROBOARM_MODEL_*` environment variables in
+`roboarm/settings.py`) with
 jittered exponential backoff; every attempt and retry count is preserved.
 
 VLA evaluation requires RGB image input. On 2026-12-31 the public free catalog
@@ -145,7 +146,7 @@ parity caveat. The methodology is in
 ## 2026-12-31 image-conditioned full-suite results (20 s/attempt policy)
 
 This section is historical, not a current-policy score: no full-suite
-results under the current 60-second per-attempt policy exist yet, and a
+results under the current percentile-based per-attempt policy exist yet, and a
 live re-run is required to produce them. See
 [failure analysis](BENCHMARK_FAILURE_ANALYSIS.md).
 

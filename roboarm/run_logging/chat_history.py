@@ -218,6 +218,11 @@ def build_chat_artifact(trace: Mapping[str, Any], *, turn: int | None, call_id: 
         "response_message_source": response_source,
         "response_content": trace.get("raw_response"),
         "reasoning_present": has_reasoning,
+        "completion_tokens": trace.get("completion_tokens")
+        if trace.get("completion_tokens") is not None
+        else (trace.get("usage") or {}).get("completion_tokens")
+        if isinstance(trace.get("usage"), Mapping) else None,
+        "reasoning_chars": trace.get("reasoning_chars") or 0,
         "reasoning_format": reasoning_format(response_message),
         "reasoning_readable": reasoning_readable(response_message),
         "finish_reason": trace.get("response_finish_reason", trace.get("finish_reason")),

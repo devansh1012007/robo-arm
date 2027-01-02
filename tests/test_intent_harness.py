@@ -198,7 +198,8 @@ class IntentHarnessTests(unittest.TestCase):
         )
         self.assertEqual(action.kind, "gripper")
         self.assertEqual(urlopen.call_count, 2)
-        self.assertEqual(urlopen.call_args.kwargs["timeout"], intent.REQUEST_TIMEOUT_SECONDS)
+        self.assertEqual([call.kwargs["timeout"] for call in urlopen.call_args_list],
+                         [intent.REQUEST_TIMEOUT_SECONDS, 44.651])
         sent = json.loads(urlopen.call_args.args[0].data)
         summary = json.loads(sent["messages"][1]["content"][0]["text"])
         self.assertEqual(summary["recent_turns"], [f"turn {i}" for i in range(2, 8)])
@@ -608,8 +609,10 @@ class IntentHarnessTests(unittest.TestCase):
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent.urllib.request, "urlopen")
     def test_reasoning_details_marks_reasoning_present(self, urlopen):
+        details = [{"type": "reasoning.text", "text": "hmm"}]
         payload = {"choices": [{"message": {"content": json.dumps({"kind": "gripper", "state": "open"}),
-                                             "reasoning_details": [{"type": "reasoning.text", "text": "hmm"}]}}]}
+                                             "reasoning_details": details}}],
+                   "usage": {"completion_tokens": 42, "prompt_tokens": 10}}
         resp = Mock()
         resp.__enter__ = Mock(return_value=resp)
         resp.__exit__ = Mock(return_value=False)
@@ -618,29 +621,43 @@ class IntentHarnessTests(unittest.TestCase):
         events = []
         intent.choose_action("sort", observation(), on_request=events.append)
         self.assertTrue(events[0]["reasoning_present"])
-        self.assertEqual(events[0]["response_message"]["reasoning_details"],
-                         [{"type": "reasoning.text", "text": "hmm"}])
+        self.assertEqual(events[0]["response_message"]["reasoning_details"], details)
+        self.assertEqual(events[0]["completion_tokens"], 42)
+        self.assertEqual(events[0]["reasoning_chars"],
+                         len(json.dumps(details, sort_keys=True, default=str)))
         self.assertEqual(events[0]["attempt_records"][0]["status_code"], 200)
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent.urllib.request, "urlopen", side_effect=TimeoutError("read timed out"))
     def test_all_attempts_timeout_names_timeout_attempts_and_budget(self, urlopen):
+        # Default sequence is the measured percentile formula (pinned in
+        # test_settings_policy_defaults_env_and_validation); here it is read
+        # from the policy so the budget text is checked against the trace.
+        policy = settings.model_request_policy()
+        timeouts = policy.attempt_timeouts_seconds
+        timeouts_text = ", ".join(f"{value:g}s" for value in timeouts)
         sleeps, events = [], []
         with self.assertRaisesRegex(
             RuntimeError,
-            r"timed out after 3 attempts \(per-attempt timeout 60s, nominal worst-case "
-            r"turn budget 183s; per-attempt socket timeouts, not a total deadline\)",
+            r"timed out after 3 attempts \(per-attempt timeouts "
+            + timeouts_text.replace(",", r",")
+            + rf", nominal worst-case turn budget {policy.worst_case_seconds:g}s; "
+            r"per-attempt socket timeouts, not a total deadline\)",
         ):
             intent.choose_action("sort", observation(), on_request=events.append,
                                  sleep=sleeps.append, retry_rng=StubRng())
         self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual([call.kwargs["timeout"] for call in urlopen.call_args_list],
+                         list(timeouts))
         self.assertEqual(sleeps, [.5, 1.0])
         self.assertEqual(events[0]["attempts"], 3)
-        self.assertEqual(events[0]["request_timeout_seconds"], 60.0)
-        self.assertEqual(events[0]["worst_case_seconds"], 183.0)
+        self.assertEqual(events[0]["request_timeout_seconds"], timeouts[0])
+        self.assertEqual(events[0]["attempt_timeouts_seconds"], list(timeouts))
+        self.assertEqual(events[0]["worst_case_seconds"], policy.worst_case_seconds)
         self.assertEqual(events[0]["attempt_errors"], ["TimeoutError: read timed out"] * 3)
         records = events[0]["attempt_records"]
         self.assertEqual([r["attempt"] for r in records], [1, 2, 3])
+        self.assertEqual([r["timeout_s"] for r in records], list(timeouts))
         self.assertEqual([r["outcome"] for r in records], ["timeout"] * 3)
         self.assertEqual([r["status_code"] for r in records], [None] * 3)
         self.assertTrue(all(isinstance(r["latency_s"], float) and r["latency_s"] >= 0 for r in records))
@@ -685,13 +702,13 @@ class IntentHarnessTests(unittest.TestCase):
     def test_explicit_timeout_and_attempt_overrides(self, urlopen):
         with self.assertRaisesRegex(
             RuntimeError,
-            r"timed out after 2 attempts \(per-attempt timeout 5s, nominal worst-case "
+            r"timed out after 2 attempts \(per-attempt timeouts 5s, 5s, nominal worst-case "
             r"turn budget 11s; per-attempt socket timeouts, not a total deadline\)",
         ):
             intent.choose_action("sort", observation(), request_timeout_seconds=5,
                                  max_request_attempts=2, sleep=lambda _: None, retry_rng=StubRng())
         self.assertEqual(urlopen.call_count, 2)
-        self.assertEqual(urlopen.call_args.kwargs["timeout"], 5)
+        self.assertEqual([call.kwargs["timeout"] for call in urlopen.call_args_list], [5.0, 5.0])
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test", "ROBOARM_MODEL_TIMEOUT_SECONDS": "7.5"})
     @patch.object(intent.urllib.request, "urlopen")
@@ -701,15 +718,23 @@ class IntentHarnessTests(unittest.TestCase):
         intent.choose_action("sort", observation(), on_request=events.append)
         self.assertEqual(urlopen.call_args.kwargs["timeout"], 7.5)
         self.assertEqual(events[0]["request_timeout_seconds"], 7.5)
+        self.assertEqual(events[0]["attempt_timeouts_seconds"], [7.5, 7.5, 7.5])
+        self.assertEqual(events[0]["attempt_records"][0]["timeout_s"], 7.5)
         # Payload shape is unchanged by the timing policy.
         payload = json.loads(urlopen.call_args.args[0].data)
         self.assertEqual(payload["response_format"], {"type": "json_object"})
 
     def test_settings_policy_defaults_env_and_validation(self):
         policy = settings.model_request_policy()
-        self.assertEqual(policy.timeout_seconds, 60.0)
+        # Measured 2027-01-02 pooled percentiles (n=160; probe + historical
+        # secondary): attempt1=1.5*p75, retry1=p95, retry2=1.5*max.
+        self.assertEqual(policy.attempt_timeouts_seconds, (29.202, 44.651, 87.441))
+        self.assertEqual(policy.timeout_seconds, 29.202)
+        self.assertEqual(policy.attempt_timeout(0), 29.202)
+        self.assertEqual(policy.attempt_timeout(1), 44.651)
+        self.assertEqual(policy.attempt_timeout(2), 87.441)
         self.assertEqual(policy.max_attempts, 3)
-        self.assertEqual(policy.worst_case_seconds, 183.0)
+        self.assertAlmostEqual(policy.worst_case_seconds, 164.294, places=6)
         env = {
             "ROBOARM_MODEL_TIMEOUT_SECONDS": "7.5",
             "ROBOARM_MODEL_MAX_ATTEMPTS": "2",
@@ -728,9 +753,10 @@ class IntentHarnessTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ROBOARM_MODEL_MAX_ATTEMPTS"):
                 settings.model_request_policy()
         # Combined cap via env (#94/G24): timeout=600 alone composes to 1803 s,
-        # and the mapper prefixes all four variables (matched first), not just timeout.
+        # and the mapper prefixes all timeout variables (matched first).
         combined_prefix = (
-            r"ROBOARM_MODEL_TIMEOUT_SECONDS\+ROBOARM_MODEL_MAX_ATTEMPTS\+"
+            r"ROBOARM_MODEL_TIMEOUT_SECONDS\+ROBOARM_MODEL_ATTEMPT_TIMEOUTS_SECONDS\+"
+            r"ROBOARM_MODEL_MAX_ATTEMPTS\+"
             r"ROBOARM_MODEL_BACKOFF_BASE_SECONDS\+ROBOARM_MODEL_BACKOFF_MAX_SECONDS"
             r": model request worst_case_seconds .* exceeds combined cap 600s"
         )
@@ -742,14 +768,24 @@ class IntentHarnessTests(unittest.TestCase):
                 settings.model_request_policy()
 
     def test_settings_policy_validation_bounds_and_messages(self):
-        with self.assertRaisesRegex(ValueError, "timeout must be a number"):
-            settings.ModelRequestPolicy(timeout_seconds="soon")
-        with self.assertRaisesRegex(ValueError, "timeout must be finite"):
-            settings.ModelRequestPolicy(timeout_seconds=float("inf"))
-        with self.assertRaisesRegex(ValueError, "timeout must be finite"):
-            settings.ModelRequestPolicy(timeout_seconds=float("nan"))
-        with self.assertRaisesRegex(ValueError, r"timeout must be <= 600s"):
-            settings.ModelRequestPolicy(timeout_seconds=601)
+        with self.assertRaisesRegex(ValueError, "attempt timeout must be a number"):
+            settings.ModelRequestPolicy(attempt_timeouts_seconds=("soon",))
+        with self.assertRaisesRegex(ValueError, "attempt timeout must be finite"):
+            settings.ModelRequestPolicy(attempt_timeouts_seconds=(float("inf"),))
+        with self.assertRaisesRegex(ValueError, "attempt timeout must be finite"):
+            settings.ModelRequestPolicy(attempt_timeouts_seconds=(float("nan"),))
+        with self.assertRaisesRegex(ValueError, r"attempt timeout must be <= 600s"):
+            settings.ModelRequestPolicy(attempt_timeouts_seconds=(601,))
+        with self.assertRaisesRegex(ValueError, "attempt timeouts must be a tuple/list"):
+            settings.ModelRequestPolicy(attempt_timeouts_seconds=60)
+        with self.assertRaisesRegex(ValueError, "attempt timeouts must be a tuple/list"):
+            settings.ModelRequestPolicy(attempt_timeouts_seconds="60")
+        with self.assertRaisesRegex(ValueError, "attempt timeouts must be non-empty"):
+            settings.ModelRequestPolicy(attempt_timeouts_seconds=())
+        with self.assertRaisesRegex(ValueError, "attempt timeout must be a number"):
+            settings.ModelRequestPolicy(attempt_timeouts_seconds=(True,))
+        with self.assertRaisesRegex(ValueError, "attempt timeout must be > 0"):
+            settings.ModelRequestPolicy(attempt_timeouts_seconds=(0,))
         with self.assertRaisesRegex(ValueError, r"max attempts must be <= 10"):
             settings.ModelRequestPolicy(max_attempts=11)
         with self.assertRaisesRegex(ValueError, "max attempts must be a positive integer"):
@@ -760,20 +796,67 @@ class IntentHarnessTests(unittest.TestCase):
         # Combined worst-case cap (#94/G24): per-field-legal compositions whose
         # nominal budget exceeds 600 s are rejected after coercion.
         with self.assertRaisesRegex(ValueError, r"worst_case_seconds .* exceeds combined cap 600s"):
-            settings.ModelRequestPolicy(timeout_seconds=600, max_attempts=10,
+            settings.ModelRequestPolicy(attempt_timeouts_seconds=(600,), max_attempts=10,
                                         backoff_base_seconds=600, backoff_max_seconds=600)
         with self.assertRaisesRegex(ValueError, r"worst_case_seconds 1803\.0s exceeds combined cap 600s"):
-            settings.ModelRequestPolicy(timeout_seconds=600)
-        with self.assertRaisesRegex(ValueError, r"worst_case_seconds 655\.0s exceeds combined cap 600s"):
+            settings.ModelRequestPolicy(attempt_timeouts_seconds=(600, 600, 600))
+        with self.assertRaisesRegex(ValueError, r"worst_case_seconds .* exceeds combined cap 600s"):
             settings.ModelRequestPolicy(max_attempts=10)
         # Exactly at the cap is accepted (> not >=), as is a legit slower endpoint.
         self.assertEqual(
-            settings.ModelRequestPolicy(timeout_seconds=600, max_attempts=1).worst_case_seconds, 600.0)
+            settings.ModelRequestPolicy(attempt_timeouts_seconds=(600,), max_attempts=1).worst_case_seconds, 600.0)
         self.assertEqual(
-            settings.ModelRequestPolicy(timeout_seconds=120, max_attempts=3).worst_case_seconds, 363.0)
+            settings.ModelRequestPolicy(attempt_timeouts_seconds=(120, 120, 120), max_attempts=3).worst_case_seconds, 363.0)
         with patch.dict("os.environ", {"ROBOARM_MODEL_TIMEOUT_SECONDS": "inf"}):
-            with self.assertRaisesRegex(ValueError, "ROBOARM_MODEL_TIMEOUT_SECONDS: model request timeout must be finite"):
+            with self.assertRaisesRegex(ValueError, "ROBOARM_MODEL_TIMEOUT_SECONDS: model request attempt timeout must be finite"):
                 settings.model_request_policy()
+
+    def test_settings_policy_attempt_timeout_sequence_and_env(self):
+        # Percentile basis pinned to the 2027-01-02 pooled probe (n=160):
+        # p50/p75/p90/p95/max below; owner formula gives the default tuple.
+        self.assertEqual(settings.MODEL_REQUEST_LATENCY_P50_SECONDS, 9.093)
+        self.assertEqual(settings.MODEL_REQUEST_LATENCY_P75_SECONDS, 19.468)
+        self.assertEqual(settings.MODEL_REQUEST_LATENCY_P90_SECONDS, 34.252)
+        self.assertEqual(settings.MODEL_REQUEST_LATENCY_P95_SECONDS, 44.651)
+        self.assertEqual(settings.MODEL_REQUEST_LATENCY_MAX_SECONDS, 58.294)
+        self.assertEqual(settings.MODEL_REQUEST_LATENCY_SAMPLE_COUNT, 160)
+        self.assertEqual(
+            settings.MODEL_REQUEST_ATTEMPT_TIMEOUTS_SECONDS,
+            (round(1.5 * 19.468, 3), 44.651, round(1.5 * 58.294, 3)),
+        )
+        self.assertGreaterEqual(
+            settings.MODEL_REQUEST_WORST_CASE_UPPER_BOUND_SECONDS,
+            settings.ModelRequestPolicy().worst_case_seconds,
+        )
+        # Normalisation: repeat-last extension and truncation.
+        self.assertEqual(
+            settings.ModelRequestPolicy(attempt_timeouts_seconds=(5,), max_attempts=3).attempt_timeouts_seconds,
+            (5.0, 5.0, 5.0))
+        self.assertEqual(
+            settings.ModelRequestPolicy(attempt_timeouts_seconds=(5, 10, 20, 30), max_attempts=2).attempt_timeouts_seconds,
+            (5.0, 10.0))
+        policy = settings.ModelRequestPolicy()
+        for bad in (3, -1, "0", True, 1.0):
+            with self.subTest(bad=bad), self.assertRaises(IndexError):
+                policy.attempt_timeout(bad)
+        # Scalar env override applies uniformly; sequence env wins over it.
+        with patch.dict("os.environ", {"ROBOARM_MODEL_TIMEOUT_SECONDS": "7.5"}):
+            self.assertEqual(settings.model_request_policy().attempt_timeouts_seconds, (7.5, 7.5, 7.5))
+        with patch.dict("os.environ", {
+            "ROBOARM_MODEL_TIMEOUT_SECONDS": "7.5",
+            "ROBOARM_MODEL_ATTEMPT_TIMEOUTS_SECONDS": "5,10,20",
+        }):
+            self.assertEqual(settings.model_request_policy().attempt_timeouts_seconds, (5.0, 10.0, 20.0))
+        with patch.dict("os.environ", {
+            "ROBOARM_MODEL_ATTEMPT_TIMEOUTS_SECONDS": "5,10",
+            "ROBOARM_MODEL_MAX_ATTEMPTS": "4",
+        }):
+            self.assertEqual(settings.model_request_policy().attempt_timeouts_seconds, (5.0, 10.0, 10.0, 10.0))
+        for raw in ("5,,10", "soon", "5,"):
+            with self.subTest(raw=raw), patch.dict(
+                    "os.environ", {"ROBOARM_MODEL_ATTEMPT_TIMEOUTS_SECONDS": raw}):
+                with self.assertRaisesRegex(ValueError, "ROBOARM_MODEL_ATTEMPT_TIMEOUTS_SECONDS"):
+                    settings.model_request_policy()
 
     @patch.dict("os.environ", {"OPENAI_API_KEY": "test"})
     @patch.object(intent.urllib.request, "urlopen")

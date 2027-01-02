@@ -1,0 +1,21 @@
+# Optional Perception v2 detector stack (docs/PERCEPTION_V2_DESIGN.md §6.1).
+# NEVER required by the default suite or CI: `requirements.txt` stays
+# numpy+pybullet only, and real detector tiers lazy-import inside
+# `roboarm/perception_v2.py`, failing informatively when absent.
+#
+# Version bounds (#267): ceilings guard the version-sensitive transformers
+# API surface. Tested-version status: transformers 5.27.1 / torch 2.16+cpu /
+# pillow 13.1 were INSTALLED during the PR #252 spike attempt, but the
+# Grounding DINO checkpoint download never completed, so the provider is
+# NOT verified against any version (residual #268). Re-pin from the spike
+# re-run's known-good stack before claiming compatibility.
+#
+# Install (CPU wheels for the spike; swap the index for a CUDA build
+# matching your GPU/driver for GPU inference):
+#   .venv/bin/pip install -r requirements-perception.txt
+# Weights download on first use into the Hugging Face cache
+# (~/.cache/huggingface, outside the repo — never commit weights).
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.2,<3.0
+transformers>=4.48,<6.0
+pillow>=10.0,<14.0

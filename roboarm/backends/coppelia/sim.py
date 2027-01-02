@@ -78,6 +78,9 @@ from ...constants import (
 from ...settings import COPPELIA_HOST_DEFAULT, COPPELIA_PORT_DEFAULT, load_local_env
 from ..common import (
     SimObject,
+    _aabbs_overlap,
+    _rehearsal_base_verdict,
+    _unsupported_rehearsal_verdict,
     _coerce_body_id,
     _is_real_not_bool,
     _move_accepted,
@@ -1712,6 +1715,104 @@ class CoppeliaTableSim:
         position, quaternion = self._session.ik_tip_pose(env, ik_tip)
         fingers = [self._session.joint_position(j) for j in self.gripper_joints]
         return (lowest_point_z(position, quaternion, pad_corners_in_ee(fingers)) - self.table_z) * 100
+
+    def preview_move(self, action: Action) -> dict:
+        """Shadow rehearsal verdict via the IK world (see ``TableSim.preview_move``).
+
+        The IK solve and the candidate forward kinematics run entirely in
+        the IK environment (synced from the scene joints, re-synced by the
+        next solve exactly as the fingertip guard already leaves IK joints
+        at its candidate); the scene itself is never written and no
+        simulation steps are taken. When the IK environment is unavailable
+        the verdict says so explicitly (``supported: False``) instead of
+        fabricating a prediction.
+        """
+        if self._ik is None:
+            return _unsupported_rehearsal_verdict(
+                action, "preview_move unsupported: CoppeliaSim IK environment is not available")
+        verdict = _rehearsal_base_verdict(action)
+        if action.kind != "move":
+            verdict["reasons"] = ["preview_move applies to move actions only"]
+            return verdict
+        if None in (action.x_cm, action.y_cm, action.z_cm):
+            verdict["workspace_ok"] = False
+            verdict["feasible"], verdict["would_reject"] = False, True
+            verdict["reachable"] = False
+            verdict["reasons"] = ["move requires x, y, z in workspace cm"]
+            return verdict
+        x, y, z = action.x_cm, action.y_cm, action.z_cm
+        verdict["workspace_ok"] = bool(
+            0 <= x <= self.width_cm and 0 <= y <= self.height_cm and 0 <= z <= WORKSPACE_MAX_Z_CM)
+        if not verdict["workspace_ok"]:
+            verdict["feasible"], verdict["would_reject"] = False, True
+            verdict["reachable"] = False
+            verdict["reasons"] = [
+                f"target is outside the {WORKSPACE_WIDTH_CM:g} x {WORKSPACE_HEIGHT_CM:g} "
+                f"x {WORKSPACE_MAX_Z_CM:g} cm workspace"]
+            return verdict
+        target = workspace_target_m(x, y, z, self.table_z)
+        orientation = self._orientation
+        try:
+            joints = self._solve_ik(target, orientation)
+            if len(joints) < len(self.arm_joints):
+                verdict["feasible"], verdict["would_reject"] = False, True
+                verdict["reachable"] = False
+                verdict["reasons"] = [f"inverse kinematics returned {len(joints)} joints "
+                                      f"(expected at least {len(self.arm_joints)})"]
+                return verdict
+            env, _group, ik_joints, ik_tip, _ik_target = self._ik
+            self._session.ik_set_joint_positions(
+                env, ik_joints, [float(q) for q in joints[:len(self.arm_joints)]])
+            ee_pos, ee_orn = self._session.ik_tip_pose(env, ik_tip)
+            min_tip_cm = self._predicted_min_tip_z_above_table_cm(joints)
+            fingers = [self._session.joint_position(j) for j in self.gripper_joints]
+            rotation = quat_to_matrix(ee_orn)
+            corners = []
+            for corner in pad_corners_in_ee(fingers):
+                rotated = rotation @ np.asarray(corner, dtype=float)
+                corners.append(tuple(float(ee_pos[i] + rotated[i]) for i in range(3)))
+            gripper_min = [min(corner[i] for corner in corners) for i in range(3)]
+            gripper_max = [max(corner[i] for corner in corners) for i in range(3)]
+            collisions = []
+            for obj in self.objects:
+                if obj is self.held:
+                    continue  # travels with the gripper; current AABB is not its candidate pose
+                obj_min, obj_max = self.p.getAABB(obj.body_id)
+                if _aabbs_overlap(gripper_min, gripper_max, obj_min, obj_max):
+                    collisions.append(obj.object_id)
+        except Exception as exc:
+            verdict["feasible"], verdict["would_reject"] = False, True
+            verdict["reachable"] = False
+            verdict["reasons"] = [f"rehearsal check failed ({type(exc).__name__}: {exc})"]
+            return verdict
+        position_error_m = math.dist(ee_pos, target)
+        orientation_error = _orientation_error_deg(ee_orn, orientation)
+        verdict["predicted_position_error_cm"] = round(position_error_m * 100, 3)
+        verdict["predicted_orientation_error_deg"] = round(orientation_error, 3)
+        verdict["reachable"] = _move_accepted(position_error_m, orientation_error,
+                                              self.move_tolerance_m,
+                                              self.move_orientation_tolerance_deg)
+        verdict["tip_clearance_cm"] = round(min_tip_cm, 3)
+        verdict["tip_guard_pass"] = bool(min_tip_cm >= self.min_tip_clearance_cm)
+        verdict["predicted_object_collisions"] = collisions
+        verdict["candidate_ee_world_m"] = [round(float(v), 6) for v in ee_pos]
+        verdict["candidate_gripper_aabb_world_m"] = [
+            [round(float(v), 6) for v in gripper_min],
+            [round(float(v), 6) for v in gripper_max]]
+        reasons = []
+        if position_error_m > self.move_tolerance_m:
+            reasons.append(f"predicted position error {position_error_m * 100:.2f} cm exceeds "
+                           f"{self.move_tolerance_m * 100:.1f} cm")
+        elif orientation_error > self.move_orientation_tolerance_deg:
+            reasons.append(f"predicted orientation error {orientation_error:.1f} deg exceeds "
+                           f"{self.move_orientation_tolerance_deg:.1f} deg")
+        if not verdict["tip_guard_pass"]:
+            reasons.append(f"predicted fingertip height {min_tip_cm:.2f} cm above the table "
+                           f"(minimum {self.min_tip_clearance_cm:.2f} cm)")
+        verdict["reasons"] = reasons
+        verdict["feasible"] = bool(verdict["reachable"] and verdict["tip_guard_pass"])
+        verdict["would_reject"] = not verdict["feasible"]
+        return verdict
 
     def execute(self, action: Action) -> ActionResult:
         """Same protocol, bounds, settle logic and detail strings as ``TableSim.execute``."""

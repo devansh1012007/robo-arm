@@ -27,12 +27,15 @@ from .settings import (
     load_local_env,
     model_request_policy,
 )
+from .perception_v2 import ObservationV2
 from .types import Action, Observation, grasp_z_for_height
 
 load_local_env()
 _SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "").strip() or str(uuid.uuid4())
 # Backwards-compatible aliases; the canonical policy lives in roboarm.settings
-# (60 s per attempt, 3 attempts, jittered exponential backoff; ~183 s/turn worst).
+# (percentile-based per-attempt timeout sequence, 3 attempts, jittered
+# exponential backoff). REQUEST_TIMEOUT_SECONDS is the first attempt's
+# timeout under the default policy.
 REQUEST_TIMEOUT_SECONDS = MODEL_REQUEST_TIMEOUT_SECONDS
 MAX_REQUEST_ATTEMPTS = MODEL_REQUEST_MAX_ATTEMPTS
 PROMPT_VERSION = "bounded-rgbd-next-action-v5"
@@ -48,6 +51,95 @@ def _summary_median_surface_cm(obj):
     without the field (and for no-valid-point estimates)."""
     median = getattr(obj, "median_surface_height_cm", None)
     return round(median, 1) if median is not None else None
+
+
+def _v1_details(observation):
+    return [{"id": o.object_id, "color": o.color, "workspace_cm": [round(o.x_cm, 1), round(o.y_cm, 1)],
+        "height_cm": round(o.height_cm, 1), "grasp_z_cm": round(grasp_z_for_height(o.height_cm), 1),
+        "width_cm": round(o.width_cm, 1), "depth_valid": o.depth_valid,
+        "segmentation_id": o.segmentation_id, "confidence": round(o.confidence, 2),
+        "source_frame": getattr(o, "source_frame", "primary"),
+        "visible_px": getattr(o, "visible_px", 0),
+        "depth_valid_fraction": round(getattr(o, "depth_valid_fraction", 1.0), 2),
+        "median_surface_cm": _summary_median_surface_cm(o)} for o in observation.objects]
+
+
+def _v2_object_dict(o) -> dict:
+    """One receipt object (§6.4): S# id, label, geometry + uncertainty fields.
+
+    Model-visible only — no simulator body ids / segmentation ids (§7.3 GT
+    barrier). ``grasp_z_cm`` is null unless the §7.1 eligibility rule passed.
+    """
+    return {
+        "id": o.id, "label": o.label, "label_score": round(o.label_score, 2),
+        "color_attr": o.color_attr,
+        "workspace_cm": [round(o.workspace_cm[0], 1), round(o.workspace_cm[1], 1)],
+        "height_cm": round(o.height_cm, 1),
+        "bottom_cm": round(o.bottom_cm, 1) if o.bottom_cm is not None else None,
+        "thickness_cm": round(o.thickness_cm, 1) if o.thickness_cm is not None else None,
+        "size_cm": [round(o.size_cm[0], 1), round(o.size_cm[1], 1)],
+        "yaw_deg": round(o.yaw_deg, 1) if o.yaw_deg is not None else None,
+        "grasp_z_cm": round(o.grasp_z_cm, 1) if o.grasp_z_cm is not None else None,
+        "pose_uncertainty_cm": round(o.pose_uncertainty_cm, 2),
+        "height_uncertainty_cm": round(o.height_uncertainty_cm, 2),
+        "geometry_valid": o.geometry_valid, "visibility": o.visibility,
+        "last_seen_turns_ago": o.last_seen_turns_ago,
+        "source_frame": o.source_frame, "centre_source": o.centre_source,
+        "geometry_quality": round(o.geometry_quality, 2),
+        "image_xy_1000": list(o.image_xy_1000) if o.image_xy_1000 else None,
+        "visible_px": o.visible_px,
+    }
+
+
+def _action_schema_text() -> str:
+    """Exact action shapes shared by the v1 and v2 prompts (#254)."""
+    return (
+        '{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number}, '
+        '{"kind":"gripper","state":"open"|"closed"}, or '
+        f'{{"actions":[{{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number}}, '
+        f'{{"kind":"gripper","state":"open"|"closed"}}, ...]}} with 1 to {MAX_BATCH_ACTIONS} actions'
+    )
+
+
+def _v2_prompt(force_single: bool) -> str:
+    return "".join([
+        "Choose actions for the simulated Franka Panda using the camera views and the perception receipt. ",
+        "Images follow image_order: clean workspace camera, annotated workspace camera (S# labels drawn on the "
+        "objects they name), then clean auxiliary (wrist) cameras. ",
+        f"Return JSON only: {_action_schema_text()}. A batch is executed in order without another model call or image "
+        "between its actions, so batch only short, predictable steps that do not need an intervening visual check. "
+        "Use one action when uncertain or when you need to inspect the result. ",
+        "Object ids are S# labels from THIS receipt and are drawn on the annotated image; refer to objects by "
+        "their S# id. Do not invent object coordinates: use workspace_cm from the receipt. ",
+        "Only objects with visibility \"visible\" and geometry_valid true may be grasped or named in done; "
+        "occluded/stale objects are remembered, not measured — re-observe instead of acting on them. "
+        "Treat low label_score and high pose_uncertainty_cm as unreliable: re-observe rather than grasp. ",
+        "grasp_z_cm is present only when the geometry supports it (support observed at the table, sufficient "
+        "thickness, low pose uncertainty); when it is null, do not substitute height_cm — re-observe from a "
+        "pose that sees the object's support, or use bottom_cm/thickness_cm to reason about stacking. "
+        "height_cm is the object top above the table; bottom_cm is its support height; thickness_cm is "
+        "height_cm - bottom_cm. Descend and close as separate checked steps near grasp. "
+        "Use the latest receipt and images as the source of truth; changes[] lists what appeared/moved/"
+        "was carried/became occluded since the last turn. If a claim or action was rejected, use its feedback "
+        "and return exactly one action. ",
+        "Recovery mode: return exactly one action for this response. " if force_single else "",
+        "Only when the requested object is visibly released at the requested destination, return "
+        "{\"kind\":\"done\",\"object_id\":\"S#\",\"goal_xy_cm\":[x,y]} with the S# id from this receipt. "
+        "The simulator independently verifies completion claims against physics state.",
+    ])
+
+
+def _v2_image_slots(observation):
+    """(order_name, rgb, ref_frame) slots: clean primary, annotated primary, clean wrist."""
+    frame = observation.frame
+    auxiliaries = list(getattr(frame, "auxiliary_frames", ()) or ())
+    annotated = {af.view: af.rgb for af in observation.annotated_frames}
+    slots = [("workspace_camera_clean", frame.rgb, frame)]
+    if "primary" in annotated:
+        slots.append(("workspace_camera_annotated", annotated["primary"], frame))
+    for index, aux in enumerate(auxiliaries):
+        slots.append((f"auxiliary_camera_{index}_clean", aux.rgb, aux))
+    return slots
 
 
 def _backoff_delay(policy, attempt: int, rng) -> float:
@@ -78,11 +170,12 @@ HTTP_ERROR_BODY_READ_BYTES = 2048
 RESPONSE_CHOICE_FIELD_LIMIT_BYTES = 2048
 
 
-def _attempt_record(attempt, started, outcome, status_code, error, http_error_body=None):
+def _attempt_record(attempt, started, outcome, status_code, error, http_error_body=None, timeout_s=None):
     """One uniform attempt record; backoff_s_after is filled in only if this
     attempt is actually followed by a retry sleep (0.0 otherwise)."""
     return {
         "attempt": attempt,
+        "timeout_s": timeout_s,
         "latency_s": _rounded_latency(started),
         "outcome": outcome,
         "status_code": status_code,
@@ -206,6 +299,30 @@ def _bounded_choice_value(value):
     }
 
 
+REASONING_MESSAGE_KEYS = ("reasoning_content", "reasoning", "thinking", "reasoning_details")
+
+
+def _reasoning_chars(response_message) -> int:
+    """Character-length proxy for provider reasoning in a message (no blob
+    retained): string fields count their length; structured values count
+    their JSON serialisation length. Cheap latency-correlation signal."""
+    if not isinstance(response_message, dict):
+        return 0
+    total = 0
+    for key in REASONING_MESSAGE_KEYS:
+        value = response_message.get(key)
+        if value in (None, "", [], {}):
+            continue
+        if isinstance(value, str):
+            total += len(value)
+        else:
+            try:
+                total += len(json.dumps(value, sort_keys=True, default=str))
+            except (TypeError, ValueError):
+                total += len(str(value))
+    return total
+
+
 def _response_choice_fields(choice):
     """choices[0] fields other than message/finish_reason (already traced
     separately), retained in bounded strict-JSON-safe form (#85)."""
@@ -271,7 +388,14 @@ def _parse_action(result: dict, observation: Observation) -> Action:
         if not isinstance(raw_id, str) or not raw_id:
             raise ValueError(f"completion object_id must be a non-empty string, got {raw_id!r}")
         object_id = raw_id
-        visible_ids = {o.object_id for o in observation.objects if o.depth_valid}
+        visible_ids = set()
+        for o in observation.objects:
+            visibility = getattr(o, "visibility", None)
+            if visibility is not None:  # v2 receipt objects: fresh + geometrically valid only
+                if visibility == "visible" and getattr(o, "geometry_valid", True):
+                    visible_ids.add(o.object_id)
+            elif o.depth_valid:
+                visible_ids.add(o.object_id)
         if object_id not in visible_ids:
             raise ValueError("completion target must be currently visible with valid depth")
         raw_goal = result["goal_xy_cm"]
@@ -325,23 +449,26 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         raise RuntimeError(f"{API_KEY_ENV} is not set; configure it in the environment or .env")
     policy = model_request_policy()
     if request_timeout_seconds is not None or max_request_attempts is not None:
+        # Explicit scalar request_timeout_seconds applies uniformly to every
+        # attempt (backward compatible): a one-element sequence is extended
+        # by ModelRequestPolicy normalisation. Without it the policy
+        # sequence is kept and truncated/extended to the attempt count.
+        effective_attempts = policy.max_attempts if max_request_attempts is None else max_request_attempts
         policy = replace(
             policy,
-            timeout_seconds=policy.timeout_seconds if request_timeout_seconds is None else request_timeout_seconds,
-            max_attempts=policy.max_attempts if max_request_attempts is None else max_request_attempts,
+            attempt_timeouts_seconds=(
+                policy.attempt_timeouts_seconds if request_timeout_seconds is None
+                else (request_timeout_seconds,)
+            ),
+            max_attempts=effective_attempts,
         )
     # Resolved at call time so tests can patch intent.time.sleep; injectable for unit tests.
     sleep_between_attempts = time.sleep if sleep is None else sleep
     rng = random.Random() if retry_rng is None else retry_rng
     frame = observation.frame
-    details = [{"id": o.object_id, "color": o.color, "workspace_cm": [round(o.x_cm, 1), round(o.y_cm, 1)],
-        "height_cm": round(o.height_cm, 1), "grasp_z_cm": round(grasp_z_for_height(o.height_cm), 1),
-        "width_cm": round(o.width_cm, 1), "depth_valid": o.depth_valid,
-        "segmentation_id": o.segmentation_id, "confidence": round(o.confidence, 2),
-        "source_frame": getattr(o, "source_frame", "primary"),
-        "visible_px": getattr(o, "visible_px", 0),
-        "depth_valid_fraction": round(getattr(o, "depth_valid_fraction", 1.0), 2),
-        "median_surface_cm": _summary_median_surface_cm(o)} for o in observation.objects]
+    is_v2 = isinstance(observation, ObservationV2)
+    details = ([_v2_object_dict(o) for o in observation.objects] if is_v2
+               else _v1_details(observation))
     seg_scheme = getattr(frame.camera, "segmentation_scheme", None) or "pybullet_body_link"
     seg_desc = _SEGMENTATION_SCHEME_DESCRIPTIONS.get(seg_scheme, f"{seg_scheme} segmentation IDs")
     camera = {"frame_id": frame.frame_id, "captured_at": frame.captured_at,
@@ -362,12 +489,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "image_order": ["workspace_camera", *[f"auxiliary_camera_{index}" for index in range(len(auxiliary_frames))]],
         "additional_cameras": auxiliary_cameras,
         "action_limits": {"x_cm": [0, int(WORKSPACE_WIDTH_CM)], "y_cm": [0, int(WORKSPACE_HEIGHT_CM)], "z_cm": [0, int(WORKSPACE_MAX_Z_CM)]}}
-    action_schema = (
-        '{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number}, '
-        '{"kind":"gripper","state":"open"|"closed"}, or '
-        f'{{"actions":[{{"kind":"move","x_cm":number,"y_cm":number,"z_cm":number}}, '
-        f'{{"kind":"gripper","state":"open"|"closed"}}, ...]}} with 1 to {MAX_BATCH_ACTIONS} actions'
-    )
+    action_schema = _action_schema_text()
     prompt = "".join([
         "Choose actions for the simulated Franka Panda using the current camera view(s) and sensor summary. ",
         "Images follow image_order: the fixed workspace camera first, then each additional (auxiliary) camera in order. ",
@@ -407,19 +529,43 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "{\"kind\":\"done\",\"object_id\":\"body-N\",\"goal_xy_cm\":[x,y]}. ",
         "The simulator independently verifies this completion claim against physics state. Completion claims are single actions.",
     ])
+    if is_v2:
+        # Receipt summary (§6.4): S# objects, relations/changes, mode stamp.
+        # No segmentation/body ids anywhere (§7.3 GT barrier).
+        camera_v2 = {"frame_id": frame.frame_id, "captured_at": frame.captured_at,
+            "width_px": frame.camera.width, "height_px": frame.camera.height,
+            "eye_m": frame.camera.eye_m, "target_m": frame.camera.target_m}
+        slots_v2 = _v2_image_slots(observation)
+        summary = {"task": task, "recent_turns": list(history)[-6:], "camera": camera_v2,
+            "perception_mode": observation.diagnostics.get("perception_mode", "unknown"),
+            "objects": details,
+            "relations": [{"subject_id": r.subject_id, "predicate": r.predicate,
+                           "object_id": r.object_id, "frame": r.frame,
+                           "delta_cm": r.delta_cm, "confidence": r.confidence,
+                           "inferred": r.inferred} for r in observation.relations],
+            "changes": [{"kind": c.kind, "id": c.id, "delta_cm": c.delta_cm}
+                        for c in observation.changes],
+            "image_order": [name for name, _rgb, _ref in slots_v2],
+            "additional_cameras": auxiliary_cameras,
+            "action_limits": {"x_cm": [0, int(WORKSPACE_WIDTH_CM)], "y_cm": [0, int(WORKSPACE_HEIGHT_CM)], "z_cm": [0, int(WORKSPACE_MAX_Z_CM)]}}
+        prompt = _v2_prompt(force_single)
+        image_slots = slots_v2
+    else:
+        image_slots = [(name, item.rgb, item) for name, item in
+                       zip(summary["image_order"], (frame, *auxiliary_frames))]
     image_frames = (frame, *auxiliary_frames)
     summary_text = json.dumps(summary, allow_nan=False)
     image_payloads = []
     image_refs = []
     if include_image:
-        for order_name, item in zip(summary["image_order"], image_frames):
-            png_data = _png_bytes(item.rgb)
+        for order_name, slot_rgb, item in image_slots:
+            png_data = _png_bytes(slot_rgb)
             image_payloads.append(
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64," +
                     base64.b64encode(png_data).decode("ascii")}})
             # Hash references only (never base64) so artifact loggers can link
             # this exact image to the saved per-turn PNG without duplicating it.
-            shape = getattr(item.rgb, "shape", None)
+            shape = getattr(slot_rgb, "shape", None)
             image_refs.append({
                 "type": "image_url",
                 "image_order": order_name,
@@ -446,9 +592,10 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "model": model_id,
         "prompt_version": PROMPT_VERSION,
         "frame_id": frame.frame_id,
-        "input_mode": ("rgb_multi_view_plus_sensor_summary" if len(image_frames) > 1 else "rgb_plus_sensor_summary")
+        "input_mode": ("rgb_annotated_receipt_v2" if is_v2 else
+                       ("rgb_multi_view_plus_sensor_summary" if len(image_frames) > 1 else "rgb_plus_sensor_summary"))
             if include_image else "sensor_summary_only",
-        "view_count": len(image_frames) if include_image else 0,
+        "view_count": len(image_slots) if include_image else 0,
         "structured_output": structured_output,
         "system_prompt": prompt,
         "user_text": summary_text,
@@ -456,9 +603,10 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "chat_request": {
             "model": model_id,
             "structured_output": structured_output,
-            "input_mode": ("rgb_multi_view_plus_sensor_summary" if len(image_frames) > 1 else "rgb_plus_sensor_summary")
+            "input_mode": ("rgb_annotated_receipt_v2" if is_v2 else
+                           ("rgb_multi_view_plus_sensor_summary" if len(image_frames) > 1 else "rgb_plus_sensor_summary"))
                 if include_image else "sensor_summary_only",
-            "view_count": len(image_frames) if include_image else 0,
+            "view_count": len(image_slots) if include_image else 0,
             "image_order": list(summary["image_order"]) if include_image else [],
             "recent_turns": list(summary["recent_turns"]),
             "messages": chat_messages,
@@ -471,6 +619,8 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "response_choice_fields": None,
         "reasoning_present": False,
         "response_reasoning_present": False,
+        "completion_tokens": None,
+        "reasoning_chars": 0,
         "raw_response": None,
         "parsed_action": None,
         "status_code": None,
@@ -479,6 +629,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "attempt_records": [],
         "retry_count": 0,
         "request_timeout_seconds": policy.timeout_seconds,
+        "attempt_timeouts_seconds": list(policy.attempt_timeouts_seconds),
         "max_attempts": policy.max_attempts,
         "backoff_base_seconds": policy.backoff_base_seconds,
         "backoff_max_seconds": policy.backoff_max_seconds,
@@ -501,8 +652,9 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         for attempt in range(policy.max_attempts):
             request_trace["attempts"] += 1
             attempt_started = time.perf_counter()
+            attempt_timeout = policy.attempt_timeout(attempt)
             try:
-                with urllib.request.urlopen(request, timeout=policy.timeout_seconds) as response:
+                with urllib.request.urlopen(request, timeout=attempt_timeout) as response:
                     status = getattr(response, "status", 200)
                     request_trace["status_code"] = status if isinstance(status, int) else 200
                     raw_body = response.read()
@@ -513,7 +665,8 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                     err_detail = _redact_detail(f"{type(exc).__name__}: {exc}")
                     request_trace["attempt_records"].append(_attempt_record(
                         attempt + 1, attempt_started, "invalid_response",
-                        request_trace["status_code"], err_detail))
+                        request_trace["status_code"], err_detail,
+                        timeout_s=attempt_timeout))
                     err_msg = _redact_detail(
                         f"model returned an invalid action: response body is not valid JSON: {exc}"
                     )
@@ -527,11 +680,12 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                     # content is shape-invalid (#13), not a successful "ok".
                     request_trace["attempt_records"].append(_attempt_record(
                         attempt + 1, attempt_started, "invalid_response",
-                        request_trace["status_code"], _redact_detail(f"{type(exc).__name__}: {exc}")))
+                        request_trace["status_code"], _redact_detail(f"{type(exc).__name__}: {exc}"),
+                        timeout_s=attempt_timeout))
                     raise
                 request_trace["attempt_records"].append(_attempt_record(
                     attempt + 1, attempt_started, "ok",
-                    request_trace["status_code"], None))
+                    request_trace["status_code"], None, timeout_s=attempt_timeout))
                 break
             except urllib.error.HTTPError as exc:
                 request_trace["status_code"] = exc.code
@@ -540,7 +694,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                 request_trace["attempt_errors"].append(error_text)
                 request_trace["attempt_records"].append(_attempt_record(
                     attempt + 1, attempt_started, "http_error", exc.code,
-                    error_text, http_error_body=_http_error_body_text(exc)))
+                    error_text, http_error_body=_http_error_body_text(exc), timeout_s=attempt_timeout))
                 if exc.code not in (408, 429, 500, 502, 503, 504) or attempt + 1 == policy.max_attempts:
                     break
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
@@ -551,7 +705,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                 request_trace["attempt_records"].append(_attempt_record(
                     attempt + 1, attempt_started,
                     "timeout" if _is_timeout_error(exc) else "transport_error",
-                    None, error_text))
+                    None, error_text, timeout_s=attempt_timeout))
                 if attempt + 1 == policy.max_attempts:
                     break
             delay = float(_backoff_delay(policy, attempt, rng))
@@ -564,9 +718,12 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         if body is None:
             safe_last_error = _redact_detail(str(last_error))
             request_trace["error"] = safe_last_error
+            timeouts_text = ", ".join(
+                f"{policy.attempt_timeout(index):g}s" for index in range(policy.max_attempts)
+            )
             budget = (
                 f"after {request_trace['attempts']} attempts "
-                f"(per-attempt timeout {policy.timeout_seconds:g}s, "
+                f"(per-attempt timeouts {timeouts_text}, "
                 f"nominal worst-case turn budget {policy.worst_case_seconds:g}s; "
                 f"per-attempt socket timeouts, not a total deadline)"
             )
@@ -579,6 +736,10 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
             exc.outcome_kind = "timeout" if verb == "timed out" else "transport_error"
             raise exc from last_error
         request_trace["usage"] = _strict_json_safe(body.get("usage")) if isinstance(body, dict) else None
+        _usage = request_trace["usage"]
+        if isinstance(_usage, dict) and isinstance(_usage.get("completion_tokens"), int) \
+                and not isinstance(_usage.get("completion_tokens"), bool):
+            request_trace["completion_tokens"] = _usage["completion_tokens"]
         # Preserve the provider message object verbatim (all fields, e.g.
         # reasoning_content/tool_calls when present) for artifact logging;
         # parsing below still uses only its content, exactly as before.
@@ -601,9 +762,10 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         request_trace["response_choice_fields"] = _response_choice_fields(choice)
         reasoning_present = isinstance(response_message, dict) and any(
             response_message.get(key) not in (None, "", [], {})
-            for key in ("reasoning_content", "reasoning", "thinking", "reasoning_details"))
+            for key in REASONING_MESSAGE_KEYS)
         request_trace["reasoning_present"] = reasoning_present
         request_trace["response_reasoning_present"] = reasoning_present
+        request_trace["reasoning_chars"] = _reasoning_chars(response_message)
         message = extracted_content
         request_trace["raw_response"] = _strict_json_safe(message)
         result = _strict_json_loads(message) if isinstance(message, str) else message

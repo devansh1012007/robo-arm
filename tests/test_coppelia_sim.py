@@ -1741,6 +1741,57 @@ class MoveTests(unittest.TestCase):
             result = self.sim.execute(Action("move", 35, 16, z_cm))
             self.assertTrue(result.accepted, result.detail)
 
+    def test_preview_move_feasible_and_side_effect_free(self):
+        before_steps = _steps(self.client)
+        before_joints = [self.sim._session.joint_position(j) for j in self.sim.arm_joints]
+        verdict = self.sim.preview_move(Action("move", 35, 16, 15.6))
+        self.assertTrue(verdict["supported"])
+        self.assertTrue(verdict["feasible"], verdict)
+        self.assertTrue(verdict["reachable"])
+        self.assertTrue(verdict["tip_guard_pass"])
+        self.assertGreaterEqual(verdict["tip_clearance_cm"], self.sim.min_tip_clearance_cm)
+        self.assertEqual(_steps(self.client), before_steps)
+        self.assertEqual([self.sim._session.joint_position(j) for j in self.sim.arm_joints],
+                         before_joints)
+        self.assertIsNotNone(verdict["candidate_gripper_aabb_world_m"])
+
+    def test_preview_predicts_tip_guard_and_far_corner_rejects(self):
+        low = self.sim.preview_move(Action("move", 35, 16, 2.0))
+        self.assertFalse(low["tip_guard_pass"])
+        self.assertTrue(low["reachable"])  # IK reaches it; the guard rejects it
+        self.assertFalse(low["feasible"])
+        far = self.sim.preview_move(Action("move", 60, 60, 15))
+        self.assertFalse(far["reachable"])
+        self.assertGreater(far["predicted_position_error_cm"], 2.0)
+        self.assertFalse(far["feasible"])
+        missing = self.sim.preview_move(Action("move", 35, 16, None))
+        self.assertFalse(missing["workspace_ok"])
+        self.assertFalse(missing["feasible"])
+        outside = self.sim.preview_move(Action("move", 90, 10, 10))
+        self.assertFalse(outside["workspace_ok"])
+        self.assertFalse(outside["feasible"])
+        self.assertEqual(_steps(self.client), 60)  # previews never step the scene
+
+    def test_preview_predicts_orientation_bias_failure(self):
+        sim, client = _build(FakeRemoteClient(ik_orientation_bias_deg=15.0))
+        try:
+            verdict = sim.preview_move(Action("move", 35, 16, 15))
+            self.assertTrue(verdict["supported"])
+            self.assertAlmostEqual(verdict["predicted_orientation_error_deg"], 15.0, places=1)
+            self.assertFalse(verdict["reachable"])
+            self.assertFalse(verdict["feasible"])
+            self.assertTrue(any("orientation" in r for r in verdict["reasons"]))
+            self.assertEqual(_steps(client), 60)
+        finally:
+            sim.close()
+
+    def test_preview_unsupported_without_ik_environment(self):
+        self.sim._ik = None
+        verdict = self.sim.preview_move(Action("move", 35, 16, 15.6))
+        self.assertFalse(verdict["supported"])  # explicit, never fabricated
+        self.assertIsNone(verdict["feasible"])
+        self.assertIn("not available", verdict["reasons"][0])
+
     def test_guard_failure_is_a_closed_rejection(self):
         # An IK world that cannot be read scores no candidate; the fingertip guard, which needs the
         # same read, then reports it as a closed rejection (the failure is persistent, as an
