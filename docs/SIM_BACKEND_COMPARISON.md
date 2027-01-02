@@ -416,8 +416,9 @@ PyBullet-aligned EE frame reporting, lift-first transport (PR #10), live
 follow-ups (PR #12), and backend-neutral placement verification + optional
 headless auto-launch (PR #13), the seven-scenario three-way scripted catalog
 was re-run on the exact same protocol (`--repeats 3 --variation-cm 2`,
-unchanged 5 cm catalog oracle and unchanged motion gates, headless CoppeliaSim
-Edu 4.10.0 rev0 under `LIBGL_ALWAYS_SOFTWARE=1 xvfb-run`).
+unchanged 5 cm catalog oracle and unchanged motion gates, Python `3.11.2`,
+numpy `2.4.6`, headless CoppeliaSim Edu 4.10.0 rev0 under
+`LIBGL_ALWAYS_SOFTWARE=1 xvfb-run`).
 
 | Scenario | PyBullet 3.2.7 / Bullet (track A) | CoppeliaSim 4.10.0 rev0 / Bullet (track B) | CoppeliaSim 4.10.0 rev0 / MuJoCo (track C) |
 | --- | --- | --- | --- |
@@ -462,9 +463,10 @@ ROBOARM_COPPELIA_ENGINE=bullet .venv/bin/python -m benchmarks.evaluation --sim-b
 ROBOARM_COPPELIA_ENGINE=mujoco .venv/bin/python -m benchmarks.evaluation --sim-backend coppeliasim --repeats 3 --variation-cm 2 --json-output docs/parity/2027-01-02/catalog-coppelia-mujoco.json
 ```
 
-Each command prints successes over episodes per scenario and overall; the
-three JSON reports are committed under `parity/2027-01-02/` and carry
-`environment` (see "Environment and versions" for what it records). Wall time
+Each command prints successes over episodes per scenario and overall; note
+that the committed `docs/parity/2027-01-02/catalog-*.json` files now hold
+the refreshed post-PR #10–#13 (`21/21`) re-run above rather than this
+historical pre-PR #10 baseline. Wall time
 for the 21 episodes including start-up: 8.6 s on track A, 279 s on track B
 and 297 s on track C.
 
