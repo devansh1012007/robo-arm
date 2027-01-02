@@ -190,6 +190,8 @@ Resolve by scene path/name with a per-robot profile; never hardcode integer indi
 - Replace fixed step counts with `_advance(seconds)`: in stepping mode call `sim.step()` until sim time advances the requested duration (reset 0.25 s, move 0.75 s, gripper 0.5 s), with a max-iteration guard.
 - Read EE world pose; compute the same Euclidean error; preserve the exact failure wording so harness categorization works.
 
+> **Implementation note (2027-01-02, PR #10 and PR #12).** `_advance(seconds)` landed as described (move 0.75 s blocks, gripper 0.5 s). The reset steps 0.25 s blocks until every arm joint is within 0.02 rad of the home pose, for at most 0.75 s, because the position controller carries the native model from its default pose; whether it converged is recorded in `home_settle_converged`. Every IK round solves from several seeds (current joints, previous accepted solution, home pose, `IK_SEEDS`) and keeps the candidate that converged, stays clear of the joint limits and moves the arm least (widest limit margin while holding); a single solve seeded from the current joints saturates the wrist joints. A lateral move that raises a held object by at least 1 cm is split into an in-place lift and the lateral move (`_lift_before_transport`), each stage judged by the same gate; a target straight above the end-effector is not split (PR #12). §7.7's implementation note is unchanged by these pull requests.
+
 ### 7.7 Gripper and grasp (weld, not naive parenting)
 - Command finger targets (calibrate Panda range; PyBullet uses 0.04 open / 0.0 closed).
 - After the 0.5 s close settle, detect contact/grasp candidate via contact info or a small gripper proximity sensor; preserve `grasp failed: gripper closed without contacting a scene object`.

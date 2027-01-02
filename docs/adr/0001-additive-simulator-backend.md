@@ -50,8 +50,9 @@ for every entry point.
 4. **Explicit selection.** `--sim-backend {pybullet,coppeliasim}` (default
    `pybullet`) and the matching `ROBOARM_SIM_BACKEND` setting choose the
    backend; `ROBOARM_COPPELIA_ENGINE` chooses the CoppeliaSim physics engine
-   (`mujoco` by default, also `bullet`, `ode`, `newton`; the value is
-   lower-cased before lookup).
+   (`mujoco` by default, also `bullet`; `ode` and `newton` are rejected by
+   `roboarm.settings.COPPELIA_ENGINES` until the backend implements them; the
+   value is matched case-insensitively and lower-cased before lookup).
 5. **Additive camera contract.** `CameraInfo.segmentation_scheme` names the
    mask semantics: `pybullet_body_link` (default, current behaviour) or
    `coded_handle`, where the mask carries CoppeliaSim object handles and
@@ -66,9 +67,15 @@ for every entry point.
    no velocity is ever zeroed.
 7. **Versioned reporting.** Every report and manifest records the simulator,
    its version, the physics engine and, for CoppeliaSim, the remote API client
-   version. These fields arrive with the backend wiring pull requests; until
-   then manifests record the Python, numpy and pybullet versions under
-   `versions`. CoppeliaSim results are a separate baseline and are never
+   version. These fields arrived with the backend wiring (PR #5, PR #7): every
+   manifest and report carries `sim_backend`, `simulator_version`,
+   `physics_engine` and `remote_api_version` next to the Python, numpy and
+   pybullet versions under `versions`; `simulator_version` is the installed
+   pybullet version on the default path and the application version (for
+   example `4.10.0 rev0`) on CoppeliaSim, in the harness manifest, the
+   scripted evaluation report and the parity traces alike (PR #11), and
+   `null` only in the static metadata that contacts no application.
+   CoppeliaSim results are a separate baseline and are never
    ranked against PyBullet results without the parity caveat.
 8. **Licensing and CI.** No CoppeliaSim binary and no Edu-authored `.ttt`
    scene is committed; the scene is built in code at run time. No public CI
@@ -101,6 +108,24 @@ example `"4.10.0 rev0"`) as `simulator_version`, so decision 7's
 static `simulator_metadata("coppeliasim")` keeps `None` because it contacts
 no application.
 
+Implementation status after PR #9, PR #10, PR #11 and PR #12: the parity
+harness and its PyBullet golden fixtures landed with PR #6, `compare` and
+`replay` report the initial state without gating it (PR #9), and the
+CoppeliaSim backend places the native Panda model so joint 2 sits where the
+URDF puts it, solves every IK round from several seeds ranked by convergence
+and joint-limit margin, settles the home pose to within 0.02 rad (recording
+the outcome in `home_settle_converged`), reports `read_state()` in PyBullet's
+EE-link convention at every pose reached through the IK, and lifts a held
+object in place before a lateral transport while a straight-up lift stays one
+move (PR #10, PR #12). The last two are motion-path differences that
+preserve PyBullet's action semantics, gates and detail strings; the oracle is
+unchanged on every backend, and PR #11 made every report and trace record
+`simulator_version`. The measured effect is in
+[`../SIM_BACKEND_COMPARISON.md`](../SIM_BACKEND_COMPARISON.md): on the final
+backend no replay rejects an action PyBullet accepts, and the scripted
+catalog scores 21/21 on both CoppeliaSim engines against 19/21 on PyBullet,
+the difference being two episodes PyBullet fails on its own IK gate.
+
 ## Consequences
 
 - **The default path is unchanged.** The zero-install test suite, CI and the
@@ -114,11 +139,16 @@ no application.
   must be made in both and checked by the parity test.
 - **Parity burden.** The oracle and motion thresholds were tuned on PyBullet.
   The comparability track keeps them unchanged on CoppeliaSim and reports the
-  engine change; a golden action-trace parity harness still has to be built,
-  and divergence between engines is expected and must be reported, not hidden.
+  engine change; the golden action-trace parity harness (`roboarm/parity.py`,
+  PR #6) reports divergence with exact numbers and exits 1 on any gated
+  divergence; divergence between engines is expected and must be reported,
+  not hidden.
 - **Throughput.** Stepping a remote application costs about 6.5-11 ms per
-  step, so a six-action episode takes an estimated 25-30 s of wall time
-  against 0.35 s on PyBullet. CoppeliaSim runs are slower and need a running
+  step, and the arm needs more simulation time than PyBullet's (first move
+  from home 1.50 s against 0.75 s; a rising transport while holding
+  1.50-3.0 s against 0.75 s). Measured on 2027-01-02: a six-action episode
+  takes about 20 s of wall time in the scripted catalog (16 s as a replay)
+  against 0.40 s on PyBullet. CoppeliaSim runs are slower and need a running
   application.
 - **Operational quirks.** Headless use needs the Qt `offscreen` platform with
   `-h` (`-H` is unavailable in the 4.10.0 rev0 build); the OpenGL3 coded
