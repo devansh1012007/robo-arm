@@ -52,7 +52,7 @@ except metadata.PackageNotFoundError:
     _CLIENT_VERSION = None
 _PYBULLET_VERSION = metadata.version("pybullet")
 _REPOSITORY = Path(__file__).resolve().parents[1]
-_SIMULATOR_VARIABLES = (SIM_BACKEND_ENV, COPPELIA_HOST_ENV, COPPELIA_PORT_ENV, "ROBOARM_COPPELIA_ENGINE")
+_SIMULATOR_VARIABLES = (SIM_BACKEND_ENV, COPPELIA_HOST_ENV, COPPELIA_PORT_ENV, "ROBOARM_COPPELIA_ENGINE", "ROBOARM_COPPELIA_AUTO_LAUNCH", "ROBOARM_COPPELIA_BIN")
 
 
 @contextmanager
@@ -702,6 +702,32 @@ class LazyImportTests(unittest.TestCase):
             "PYTHONPATH": str(_REPOSITORY), "PYTHONUTF8": "1"}, capture_output=True, text=True, timeout=120)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("lazy-import-ok", completed.stdout)
+
+
+class AutoLaunchWiringTests(unittest.TestCase):
+    def test_sim_factory_for_forwards_auto_launch_and_bin_when_configured(self):
+        captured = []
+        stub = ModuleType("roboarm.coppelia_sim")
+
+        class CoppeliaTableSim:
+            @classmethod
+            def from_scenario(cls, scene, *, gui=False, **kwargs):
+                captured.append(kwargs)
+                return SimpleNamespace(backend="coppeliasim", physics_engine=kwargs["engine"])
+
+        stub.CoppeliaTableSim = CoppeliaTableSim
+        cfg = CoppeliaSettings(host="127.0.0.1", port=23000, engine="mujoco",
+                               auto_launch=True, coppelia_bin="/opt/coppelia/coppeliaSim.sh")
+        with patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}):
+            factory = sim_factory_for("coppeliasim", settings=cfg)
+            factory(_SCENE)
+        self.assertEqual(captured, [{
+            "host": "127.0.0.1",
+            "port": 23000,
+            "engine": "mujoco",
+            "auto_launch": True,
+            "coppelia_bin": "/opt/coppelia/coppeliaSim.sh",
+        }])
 
 
 if __name__ == "__main__":

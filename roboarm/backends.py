@@ -122,5 +122,10 @@ def sim_factory_for(backend: str, settings: CoppeliaSettings | None = None) -> C
     _check_backend(backend)
     from .coppelia_sim import CoppeliaTableSim
     resolved = settings if settings is not None else coppelia_settings()
+    extra = {}
+    if resolved.auto_launch:
+        extra["auto_launch"] = True
+    if resolved.coppelia_bin:
+        extra["coppelia_bin"] = resolved.coppelia_bin
     return lambda scene, *, gui=False: CoppeliaTableSim.from_scenario(
-        scene, gui=gui, host=resolved.host, port=resolved.port, engine=resolved.engine)
+        scene, gui=gui, host=resolved.host, port=resolved.port, engine=resolved.engine, **extra)

@@ -371,6 +371,20 @@ class TableSim:
             raise ValueError(f"unknown body_id {body_id!r}") from exc
         return tuple(float(v) for v in linear), tuple(float(v) for v in angular)
 
+    def get_body_aabb(self, body_id: int) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        """World-frame axis-aligned bounding box ``(min_m, max_m)`` of a rigid body as plain floats.
+
+        Raises ``ValueError`` naming the id when the backend knows no such body
+        (same contract as :meth:`get_body_pose`).
+        """
+        try:
+            aabb_min, aabb_max = self.p.getAABB(body_id, -1, physicsClientId=self.client)
+        except self.p.error as exc:
+            if not self.p.isConnected(self.client):
+                raise  # a different failure (simulator closed): keep the backend's own error
+            raise ValueError(f"unknown body_id {body_id!r}") from exc
+        return tuple(float(v) for v in aabb_min), tuple(float(v) for v in aabb_max)
+
     @property
     def grasp_constraint_active(self) -> bool:
         """True while the gripper holds an object through the grasp constraint."""

@@ -253,5 +253,55 @@ class SafetyVerificationTests(unittest.TestCase):
         self.assertFalse(dragged.success)
 
 
+class NeutralVerificationTests(unittest.TestCase):
+    def test_verify_placement_uses_neutral_methods_without_pybullet_p_attribute(self):
+        steps = []
+
+        class NeutralSim:
+            table_z = TABLE_Z_M
+            held = None
+            grasp_constraint_active = False
+
+            def __init__(self):
+                self.objects = [SimpleNamespace(object_id="blue-cube", body_id=42, height_cm=5.0)]
+
+            def _step(self, count):
+                steps.append(count)
+
+            def get_body_pose(self, body_id):
+                assert body_id == 42
+                return (WORKSPACE_ORIGIN_M[0] + 0.30, WORKSPACE_ORIGIN_M[1] + 0.30, TABLE_Z_M + 0.025), (0, 0, 0, 1)
+
+            def get_body_velocity(self, body_id):
+                assert body_id == 42
+                return (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+
+            def get_body_aabb(self, body_id):
+                assert body_id == 42
+                return (0.0, 0.0, TABLE_Z_M), (0.05, 0.05, TABLE_Z_M + 0.05)
+
+        sim = NeutralSim()
+        outcome = verify_placement(sim, "blue-cube", (30.0, 30.0), settle_steps=10)
+        self.assertTrue(outcome.success, outcome.detail)
+        self.assertEqual(steps, [10])
+        sim.grasp_constraint_active = True
+        held = verify_placement(sim, "blue-cube", (30.0, 30.0), settle_steps=0)
+        self.assertFalse(held.released)
+        self.assertFalse(held.success)
+
+    def test_tablesim_get_body_aabb_returns_world_bounds_and_rejects_unknown_id(self):
+        sim = TableSim()
+        try:
+            aabb_min, aabb_max = sim.get_body_aabb(sim.objects[0].body_id)
+            self.assertEqual(len(aabb_min), 3)
+            self.assertEqual(len(aabb_max), 3)
+            self.assertLess(aabb_min[2], aabb_max[2])
+            self.assertAlmostEqual(aabb_min[2], sim.table_z, delta=0.01)
+            with self.assertRaisesRegex(ValueError, "unknown body_id"):
+                sim.get_body_aabb(999999)
+        finally:
+            sim.close()
+
+
 if __name__ == "__main__":
     unittest.main()
