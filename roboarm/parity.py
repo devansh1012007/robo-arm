@@ -465,7 +465,9 @@ def replay_trace(trace: Trace, *, sim_factory: Callable[..., Any]) -> Trace:
             outcome = TaskOutcome(trace.scenario, trace.seed, scene.target_id, False, False, False, False, True, 0,
                                   None, "no recorded actions to replay", ())
         else:
-            target = next(obj for obj in proxy.objects if obj.object_id == scene.target_id)
+            target = next((obj for obj in proxy.objects if obj.object_id == scene.target_id), None)
+            if target is None:
+                raise RuntimeError(f"target object {scene.target_id!r} not found in replayed scene")
             grasped = False
             action_count = 0
             outcome = None
@@ -488,6 +490,10 @@ def replay_trace(trace: Trace, *, sim_factory: Callable[..., Any]) -> Trace:
                               else "episode terminated; one or more manipulation stages failed")
                     outcome = TaskOutcome(trace.scenario, trace.seed, scene.target_id, success, grasped, released,
                                           placed, True, action_count, placement.distance_cm, detail, ())
+                elif action_count > SCRIPTED_ACTION_COUNT:
+                    outcome = TaskOutcome(trace.scenario, trace.seed, scene.target_id, False, grasped, False, False,
+                                          False, action_count, None,
+                                          f"unexpected action count ({action_count} > {SCRIPTED_ACTION_COUNT})", ())
                 else:
                     outcome = TaskOutcome(trace.scenario, trace.seed, scene.target_id, False, grasped, False, False,
                                           False, action_count, None,
@@ -713,12 +719,43 @@ def _workspace_cm(position_m: Iterable[float]) -> tuple[float, float, float]:
     return ((x - WORKSPACE_ORIGIN_M[0]) * 100, (y - WORKSPACE_ORIGIN_M[1]) * 100, (z - TABLE_Z_M) * 100)
 
 
+def _max_or_nan(values: Iterable[float]) -> float:
+    """Maximum of ``values``, returning ``0.0`` when empty and propagating NaN regardless of position."""
+    iterator = iter(values)
+    try:
+        best = next(iterator)
+    except StopIteration:
+        return 0.0
+    if math.isnan(best):
+        return best
+    for value in iterator:
+        if math.isnan(value):
+            return value
+        if value > best:
+            best = value
+    return best
+
+
 def _compare_state(state: str, action_index: int | None, reference: SimState, candidate: SimState,
                    tol: Tolerances) -> tuple[StateComparison, list[Violation]]:
     violations: list[Violation] = []
     errors: list[ObjectError] = []
-    by_id = {obj.object_id: obj for obj in candidate.objects}
+    by_id: dict[str, ObjectState] = {}
+    for obj in candidate.objects:
+        if obj.object_id in by_id:
+            violations.append(Violation(
+                "object_duplicate", state, action_index, obj.object_id, None, None, None, _workspace_cm(obj.position_m),
+                f"{state}: duplicate object {obj.object_id!r} in candidate"))
+            continue
+        by_id[obj.object_id] = obj
+    seen_ref: set[str] = set()
     for ref in reference.objects:
+        if ref.object_id in seen_ref:
+            violations.append(Violation(
+                "object_duplicate", state, action_index, ref.object_id, None, None, _workspace_cm(ref.position_m), None,
+                f"{state}: duplicate object {ref.object_id!r} in reference"))
+            continue
+        seen_ref.add(ref.object_id)
         cand = by_id.pop(ref.object_id, None)
         if cand is None:
             violations.append(Violation(
@@ -727,21 +764,37 @@ def _compare_state(state: str, action_index: int | None, reference: SimState, ca
             continue
         rx, ry, rz = _workspace_cm(ref.position_m)
         cx, cy, cz = _workspace_cm(cand.position_m)
-        xy = math.hypot(cx - rx, cy - ry)
-        z = abs(cz - rz)
+        ref_pos_finite = all(math.isfinite(v) for v in ref.position_m)
+        cand_pos_finite = all(math.isfinite(v) for v in cand.position_m)
+        if not ref_pos_finite or not cand_pos_finite:
+            xy = math.nan
+            z = math.nan
+        else:
+            xy = math.hypot(cx - rx, cy - ry)
+            z = abs(cz - rz)
         angle = _quaternion_angle_deg(ref.quaternion_xyzw, cand.quaternion_xyzw)
         errors.append(ObjectError(ref.object_id, xy, z, angle))
-        if xy > tol.object_xy_cm:
+        if not ref_pos_finite or not cand_pos_finite or not math.isfinite(xy):
+            violations.append(Violation(
+                "object_xy", state, action_index, ref.object_id, xy, tol.object_xy_cm, (rx, ry), (cx, cy),
+                f"{state} {ref.object_id}: XY error is non-finite ({xy}) "
+                f"(reference ({rx:.2f}, {ry:.2f}) cm, candidate ({cx:.2f}, {cy:.2f}) cm)"))
+        elif xy > tol.object_xy_cm:
             violations.append(Violation(
                 "object_xy", state, action_index, ref.object_id, xy, tol.object_xy_cm, (rx, ry), (cx, cy),
                 f"{state} {ref.object_id}: XY error {xy:.3f} cm exceeds {tol.object_xy_cm} cm "
                 f"(reference ({rx:.2f}, {ry:.2f}) cm, candidate ({cx:.2f}, {cy:.2f}) cm)"))
-        if z > tol.object_z_cm:
+        if not ref_pos_finite or not cand_pos_finite or not math.isfinite(z):
+            violations.append(Violation(
+                "object_z", state, action_index, ref.object_id, z, tol.object_z_cm, rz, cz,
+                f"{state} {ref.object_id}: Z error is non-finite ({z}) "
+                f"(reference {rz:.3f} cm, candidate {cz:.3f} cm above the table)"))
+        elif z > tol.object_z_cm:
             violations.append(Violation(
                 "object_z", state, action_index, ref.object_id, z, tol.object_z_cm, rz, cz,
                 f"{state} {ref.object_id}: Z error {z:.3f} cm exceeds {tol.object_z_cm} cm "
                 f"(reference {rz:.3f} cm, candidate {cz:.3f} cm above the table)"))
-        if angle > tol.object_angle_deg:
+        if not math.isfinite(angle) or angle > tol.object_angle_deg:
             violations.append(Violation(
                 "object_angle", state, action_index, ref.object_id, angle, tol.object_angle_deg, ref.quaternion_xyzw,
                 cand.quaternion_xyzw,
@@ -750,22 +803,32 @@ def _compare_state(state: str, action_index: int | None, reference: SimState, ca
         violations.append(Violation(
             "object_unexpected", state, action_index, object_id, None, None, None, _workspace_cm(obj.position_m),
             f"{state}: object {object_id!r} present only in candidate"))
-    ee = math.dist(reference.ee_position_m, candidate.ee_position_m) * 100
+    ee_ref_finite = all(math.isfinite(v) for v in reference.ee_position_m)
+    ee_cand_finite = all(math.isfinite(v) for v in candidate.ee_position_m)
+    if not ee_ref_finite or not ee_cand_finite:
+        ee = math.nan
+    else:
+        ee = math.dist(reference.ee_position_m, candidate.ee_position_m) * 100
     ee_angle = _quaternion_angle_deg(reference.ee_quaternion_xyzw, candidate.ee_quaternion_xyzw)
-    if ee > tol.ee_position_cm:
+    if not ee_ref_finite or not ee_cand_finite or not math.isfinite(ee):
+        violations.append(Violation(
+            "ee_position", state, action_index, None, ee, tol.ee_position_cm, _workspace_cm(reference.ee_position_m),
+            _workspace_cm(candidate.ee_position_m),
+            f"{state}: end-effector position error is non-finite ({ee})"))
+    elif ee > tol.ee_position_cm:
         violations.append(Violation(
             "ee_position", state, action_index, None, ee, tol.ee_position_cm, _workspace_cm(reference.ee_position_m),
             _workspace_cm(candidate.ee_position_m),
             f"{state}: end-effector position error {ee:.3f} cm exceeds {tol.ee_position_cm} cm"))
-    if ee_angle > tol.ee_orientation_deg:
+    if not math.isfinite(ee_angle) or ee_angle > tol.ee_orientation_deg:
         violations.append(Violation(
             "ee_orientation", state, action_index, None, ee_angle, tol.ee_orientation_deg, reference.ee_quaternion_xyzw,
             candidate.ee_quaternion_xyzw,
             f"{state}: end-effector orientation error {ee_angle:.2f} deg exceeds {tol.ee_orientation_deg} deg"))
     comparison = StateComparison(
         state, action_index, tuple(errors),
-        max((e.xy_cm for e in errors), default=0.0), max((e.z_cm for e in errors), default=0.0),
-        max((e.angle_deg for e in errors), default=0.0), ee, ee_angle)
+        _max_or_nan(e.xy_cm for e in errors), _max_or_nan(e.z_cm for e in errors),
+        _max_or_nan(e.angle_deg for e in errors), ee, ee_angle)
     return comparison, violations
 
 
@@ -1030,6 +1093,8 @@ def format_report(report: ParityReport) -> str:
         frames = f"not comparable ({report.captures[0]} reference / {report.captures[1]} candidate captures)"
     else:
         frames = f"{'identical' if report.frame_hashes_identical else 'different'} ({report.frames_compared} compared)"
+        if report.captures[0] != report.captures[1]:
+            frames += f"; capture count mismatch ({report.captures[0]} reference / {report.captures[1]} candidate)"
     lines.append(f"| frame hashes (informational) | {frames} | | |")
     lines.append("")
     if report.violations:
@@ -1051,10 +1116,23 @@ def _action_to_dict(action: Action) -> dict[str, Any]:
     return {name: getattr(action, name) for name in _ACTION_FIELDS if getattr(action, name) is not None}
 
 
-def _action_from_dict(data: dict[str, Any]) -> Action:
+def _action_from_dict(data: Any, *, context: str = "action") -> Action:
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid parity trace: expected object at {context}, got {type(data).__name__}")
+    kind = _req(data, "kind", context)
+    coords: dict[str, float | None] = {}
+    for coord in ("x_cm", "y_cm", "z_cm"):
+        raw = data.get(coord)
+        if raw is not None:
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+                raise ValueError(f"invalid parity trace: {context}.{coord} must be a finite number, got {raw!r}")
+            coords[coord] = float(raw)
+        else:
+            coords[coord] = None
     goal = data.get("goal_xy_cm")
-    return Action(data["kind"], data.get("x_cm"), data.get("y_cm"), data.get("z_cm"), data.get("state"),
-                  data.get("object_id"), None if goal is None else _floats(goal))
+    goal_pair = None if goal is None else _req_floats(data, "goal_xy_cm", context, length=2)
+    return Action(kind, coords["x_cm"], coords["y_cm"], coords["z_cm"], data.get("state"),
+                  data.get("object_id"), goal_pair)
 
 
 def trace_to_dict(trace: Trace) -> dict[str, Any]:
@@ -1128,6 +1206,36 @@ def _req_finite_number(data: dict[str, Any], key: str, context: str) -> float:
     return float(value)
 
 
+def _req_int(data: dict[str, Any], key: str, context: str) -> int:
+    value = _req(data, key, context)
+    if type(value) is not int:
+        raise ValueError(f"invalid parity trace: {context}.{key} must be an int, got {value!r}")
+    return value
+
+
+def _req_str(data: dict[str, Any], key: str, context: str) -> str:
+    value = _req(data, key, context)
+    if not isinstance(value, str):
+        raise ValueError(f"invalid parity trace: {context}.{key} must be a str, got {type(value).__name__}")
+    return value
+
+
+def _req_floats(data: dict[str, Any], key: str, context: str, *, length: int | None = None) -> tuple[float, ...]:
+    value = _req(data, key, context)
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"invalid parity trace: {context}.{key} must be a sequence, got {type(value).__name__}")
+    if length is not None and len(value) != length:
+        raise ValueError(f"invalid parity trace: {context}.{key} must have length {length}, got {len(value)}")
+    result: list[float] = []
+    for idx, item in enumerate(value):
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+            raise ValueError(
+                f"invalid parity trace: {context}.{key}[{idx}] must be a finite number, got {item!r}"
+            )
+        result.append(float(item))
+    return tuple(result)
+
+
 def _req_state_index(value: Any, state_count: int, context: str) -> int:
     if type(value) is not int:
         raise ValueError(
@@ -1141,17 +1249,8 @@ def _req_state_index(value: Any, state_count: int, context: str) -> int:
 
 
 def _req_xy_pair(data: dict[str, Any], key: str, context: str) -> tuple[float, float]:
-    value = _req(data, key, context)
-    if not isinstance(value, (list, tuple)) or len(value) != 2:
-        raise ValueError(f"invalid parity trace: {context}.{key} must be a length-2 sequence")
-    result = []
-    for idx, item in enumerate(value):
-        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
-            raise ValueError(
-                f"invalid parity trace: {context}.{key}[{idx}] must be a finite number, got {item!r}"
-            )
-        result.append(float(item))
-    return (result[0], result[1])
+    pair = _req_floats(data, key, context, length=2)
+    return (pair[0], pair[1])
 
 
 def _state_from_dict(data: dict[str, Any], *, context: str = "state") -> SimState:
@@ -1160,13 +1259,13 @@ def _state_from_dict(data: dict[str, Any], *, context: str = "state") -> SimStat
         raise ValueError(f"invalid parity trace: {context}.objects must be a list")
     objects = tuple(
         ObjectState(
-            int(_req(o, "body_id", f"{context}.objects[{i}]")),
+            _req_int(o, "body_id", f"{context}.objects[{i}]"),
             _req(o, "object_id", f"{context}.objects[{i}]"),
             _req(o, "color", f"{context}.objects[{i}]"),
-            _floats(_req(o, "position_m", f"{context}.objects[{i}]")),
-            _floats(_req(o, "quaternion_xyzw", f"{context}.objects[{i}]")),
-            _floats(_req(o, "linear_velocity", f"{context}.objects[{i}]")),
-            _floats(_req(o, "angular_velocity", f"{context}.objects[{i}]")),
+            _req_floats(o, "position_m", f"{context}.objects[{i}]", length=3),
+            _req_floats(o, "quaternion_xyzw", f"{context}.objects[{i}]", length=4),
+            _req_floats(o, "linear_velocity", f"{context}.objects[{i}]", length=3),
+            _req_floats(o, "angular_velocity", f"{context}.objects[{i}]", length=3),
             _req_bool(o, "held", f"{context}.objects[{i}]"),
         )
         for i, o in enumerate(raw_objects))
@@ -1174,23 +1273,31 @@ def _state_from_dict(data: dict[str, Any], *, context: str = "state") -> SimStat
     return SimState(
         _req(data, "backend", context),
         _req(data, "physics_engine", context),
-        float(_req(data, "sim_time_s", context)),
-        int(_req(data, "step_count", context)),
-        _floats(_req(data, "joint_positions_rad", context)),
-        _floats(_req(data, "finger_positions", context)),
-        _floats(_req(data, "ee_position_m", context)),
-        _floats(_req(data, "ee_quaternion_xyzw", context)),
+        _req_finite_number(data, "sim_time_s", context),
+        _req_int(data, "step_count", context),
+        _req_floats(data, "joint_positions_rad", context),
+        _req_floats(data, "finger_positions", context),
+        _req_floats(data, "ee_position_m", context, length=3),
+        _req_floats(data, "ee_quaternion_xyzw", context, length=4),
         objects,
-        None if held_id is None else int(held_id),
+        None if held_id is None else _req_int(data, "held_id", context),
     )
 
 
 def _frame_from_dict(data: dict[str, Any], *, context: str = "frame") -> FrameHashes:
+    raw_shape = _req(data, "shape", context)
+    if not isinstance(raw_shape, (list, tuple)):
+        raise ValueError(f"invalid parity trace: {context}.shape must be a sequence, got {type(raw_shape).__name__}")
+    shape: list[int] = []
+    for idx, dim in enumerate(raw_shape):
+        if type(dim) is not int:
+            raise ValueError(f"invalid parity trace: {context}.shape[{idx}] must be an int, got {dim!r}")
+        shape.append(dim)
     return FrameHashes(
-        tuple(int(n) for n in _req(data, "shape", context)),
-        _req(data, "rgb", context),
-        _req(data, "depth_m", context),
-        _req(data, "segmentation_ids", context),
+        tuple(shape),
+        _req_str(data, "rgb", context),
+        _req_str(data, "depth_m", context),
+        _req_str(data, "segmentation_ids", context),
     )
 
 
@@ -1252,19 +1359,35 @@ def _trace_from_validated(data: dict[str, Any]) -> Trace:
             outcome_kwargs[name] = raw_dist
         else:
             outcome_kwargs[name] = _req(raw_outcome, name, "outcome")
+    captures: list[CaptureHashes] = []
+    for i, capture in enumerate(data["captures"]):
+        capture_ctx = f"captures[{i}]"
+        raw_aux = _req(capture, "auxiliary", capture_ctx)
+        if not isinstance(raw_aux, (list, tuple)):
+            raise ValueError(
+                f"invalid parity trace: {capture_ctx}.auxiliary must be a sequence, got {type(raw_aux).__name__}"
+            )
+        captures.append(CaptureHashes(
+            _frame_from_dict(_req(capture, "primary", capture_ctx), context=f"{capture_ctx}.primary"),
+            tuple(_frame_from_dict(aux, context=f"{capture_ctx}.auxiliary[{j}]") for j, aux in enumerate(raw_aux)),
+        ))
+    raw_seed = data["seed"]
+    if type(raw_seed) is not int:
+        raise ValueError(f"trace.seed must be an int, got {raw_seed!r}")
     return Trace(
         schema_version=data["schema_version"], origin=data["origin"], recorded_at=data["recorded_at"],
-        scenario=data["scenario"], seed=int(data["seed"]), variation_cm=float(data["variation_cm"]),
-        max_actions=int(data["max_actions"]), environment=dict(environment), initial=states[0],
+        scenario=data["scenario"], seed=raw_seed,
+        variation_cm=_req_finite_number(data, "variation_cm", "trace"),
+        max_actions=_req_int(data, "max_actions", "trace"), environment=dict(environment), initial=states[0],
         actions=tuple(
             ActionRecord(
-                int(_req(item, "index", f"actions[{i}]")),
-                _action_from_dict(_req(item, "action", f"actions[{i}]")),
+                _req_int(item, "index", f"actions[{i}]"),
+                _action_from_dict(_req(item, "action", f"actions[{i}]"), context=f"actions[{i}].action"),
                 _req_bool(item, "accepted", f"actions[{i}]"),
                 _req(item, "detail", f"actions[{i}]"),
                 _req(item, "held_object_id", f"actions[{i}]"),
-                int(_req(item, "steps", f"actions[{i}]")),
-                float(_req(item, "sim_time_s", f"actions[{i}]")),
+                _req_int(item, "steps", f"actions[{i}]"),
+                _req_finite_number(item, "sim_time_s", f"actions[{i}]"),
                 # Wall time is not stored; a trace read from disk reports none.
                 None,
                 states[_req_state_index(_req(item, "before", f"actions[{i}]"), state_count, f"actions[{i}].before")],
@@ -1274,15 +1397,7 @@ def _trace_from_validated(data: dict[str, Any]) -> Trace:
         outcome=OutcomeRecord(**outcome_kwargs),
         placement=placement_obj,
         settled=settled_state,
-        captures=tuple(
-            CaptureHashes(
-                _frame_from_dict(_req(capture, "primary", f"captures[{i}]"), context=f"captures[{i}].primary"),
-                tuple(
-                    _frame_from_dict(aux, context=f"captures[{i}].auxiliary[{j}]")
-                    for j, aux in enumerate(_req(capture, "auxiliary", f"captures[{i}]"))
-                ),
-            )
-            for i, capture in enumerate(data["captures"])))
+        captures=tuple(captures))
 
 
 def trace_from_dict(data: Any) -> Trace:
@@ -1316,7 +1431,7 @@ def trace_from_dict(data: Any) -> Trace:
         if str(exc).startswith("invalid parity trace:"):
             raise
         raise ValueError(f"malformed parity trace: {type(exc).__name__}: {exc}") from exc
-    except (KeyError, IndexError, TypeError) as exc:
+    except (AttributeError, KeyError, IndexError, TypeError) as exc:
         raise ValueError(f"malformed parity trace: {type(exc).__name__}: {exc}") from exc
 
 

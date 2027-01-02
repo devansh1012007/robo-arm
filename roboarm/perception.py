@@ -82,7 +82,12 @@ def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> d
     """Per-frame estimates keyed by segmentation id, read per the camera's scheme."""
     rgb = np.asarray(frame.rgb)
     depth = np.asarray(frame.depth_m)
-    seg = np.asarray(frame.segmentation_ids, dtype=np.int32)
+    seg_raw = np.asarray(frame.segmentation_ids)
+    if not np.issubdtype(seg_raw.dtype, np.integer):
+        raise ValueError(
+            f"segmentation_ids must have an integer dtype, got {seg_raw.dtype}"
+        )
+    seg = seg_raw.astype(np.int32, copy=False)
     if (
         seg.ndim != 2
         or depth.shape != seg.shape
@@ -97,7 +102,10 @@ def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> d
     info = frame.camera
     view = np.asarray(info.view_matrix).reshape((4, 4), order="F")
     projection = np.asarray(info.projection_matrix).reshape((4, 4), order="F")
-    inverse = np.linalg.inv(projection @ view)
+    try:
+        inverse = np.linalg.inv(projection @ view)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError(f"singular camera projection-view matrix: {exc}") from exc
     near, far = info.near_m, info.far_m
     if (
         isinstance(near, bool)
@@ -112,7 +120,11 @@ def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> d
     rows, cols = np.indices((h, w))
     clip = np.stack((2 * (cols + .5) / w - 1, 1 - 2 * (rows + .5) / h, 2 * zbuf - 1, np.ones_like(zbuf)), axis=-1)
     world = clip @ inverse.T
-    world = world[..., :3] / world[..., 3:4]
+    w_comp = world[..., 3]
+    valid_w = np.isfinite(w_comp) & (np.abs(w_comp) > 1e-12)
+    safe_w = np.where(valid_w, w_comp, 1.0)[..., np.newaxis]
+    world = np.where(valid_w[..., np.newaxis], world[..., :3] / safe_w, np.nan)
+    world_finite = valid_w & np.all(np.isfinite(world), axis=-1)
     instances = seg & ((1 << 24) - 1)
     estimates: dict[int, ObjectEstimate] = {}
     scheme = info.segmentation_scheme
@@ -153,7 +165,7 @@ def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> d
         # Strictly inside (near, far): depths clamped at a plane are not
         # measurements of this object.  Emitted even when count is 0-4
         # (flagged below), so an object that passed the gate never vanishes.
-        valid = mask & np.isfinite(depth) & (depth > near) & (depth < far)
+        valid = mask & world_finite & np.isfinite(depth) & (depth > near) & (depth < far)
         count = int(valid.sum())
         depth_fraction = count / total_px if total_px else 0.0
         depth_valid = count >= _MIN_VALID_PX and depth_fraction >= _MIN_DEPTH_VALID_FRACTION

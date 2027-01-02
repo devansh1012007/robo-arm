@@ -1711,9 +1711,6 @@ class PyBulletFixtureTests(unittest.TestCase):
                 self.assertTrue(report.frame_hashes_identical)
                 self.assertEqual(_max_deltas(report), {field: 0.0 for field in _max_deltas(report)})
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class RecordingSimVersionSnapshotTests(unittest.TestCase):
     def test_version_survives_wrapped_sim_clearing_it_on_close(self):
@@ -1732,3 +1729,6 @@ class RecordingSimVersionSnapshotTests(unittest.TestCase):
         proxy.close()
         self.assertIsNone(raw.simulator_version)
         self.assertEqual(proxy.version, "4.10.0 rev0")
+
+if __name__ == "__main__":
+    unittest.main()

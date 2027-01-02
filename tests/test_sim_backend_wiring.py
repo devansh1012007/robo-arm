@@ -161,8 +161,8 @@ def manifest_writes(directory):
     """Count how often ``manifest.json`` was written under ``directory``."""
     original = session._write_json
 
-    def counting(path, value):
-        original(path, value)
+    def counting(path, value, **kwargs):
+        original(path, value, **kwargs)
         if path.name == "manifest.json":
             counting.manifests.append(path)
 
@@ -731,9 +731,6 @@ class AutoLaunchWiringTests(unittest.TestCase):
         }])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class EvaluateMatrixLiveVersionTests(unittest.TestCase):
     def test_evaluate_matrix_captures_live_coppelia_simulator_version(self):
@@ -750,3 +747,6 @@ class EvaluateMatrixLiveVersionTests(unittest.TestCase):
         self.assertEqual(report.environment["sim_backend"], "coppeliasim")
         self.assertEqual(report.environment["simulator_version"], "4.10.0 rev0")
         self.assertEqual(report.environment["physics_engine"], "mujoco")
+
+if __name__ == "__main__":
+    unittest.main()

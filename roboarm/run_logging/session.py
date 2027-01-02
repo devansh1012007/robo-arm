@@ -21,6 +21,7 @@ import os
 import platform
 import re
 import subprocess
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -76,11 +77,22 @@ def _model_request_policy_snapshot() -> dict[str, Any]:
         return {"available": False, "error_type": type(exc).__name__}
 
 
-def _write_json(path: Path, value: Any) -> None:
-    path.write_text(
-        json.dumps(sanitize(value), indent=2, sort_keys=True, default=json_default, allow_nan=False) + "\n",
-        encoding="utf-8",
+def _write_json(path: Path, value: Any, *, already_sanitized: bool = False) -> None:
+    payload = value if already_sanitized else sanitize(value)
+    text = (
+        json.dumps(payload, indent=2, sort_keys=True, default=json_default, allow_nan=False)
+        + "\n"
     )
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _git_revision() -> str | None:
@@ -309,7 +321,7 @@ class RunLogger:
             "timeout_policy_snapshot_source",
             "resolved_at_start_per_turn_trace_repeats_values")
         self.manifest = sanitize(manifest)
-        _write_json(self.directory / "manifest.json", self.manifest)
+        _write_json(self.directory / "manifest.json", self.manifest, already_sanitized=True)
         self._event_count = 0
         self._finished = False
         self._summary: dict[str, Any] | None = None
@@ -343,12 +355,17 @@ class RunLogger:
         self._cost_backoff_from_trace = False
         self._synthesized_model_events = 0
         self._events_sync_degraded = False
-        self._events = self.events_path.open("w", encoding="utf-8")
-        self._append("episode_start", None, {
-            "task": self.manifest.get("task"),
-            "task_prompt": self.manifest.get("task_prompt"),
-            "model_id": self.manifest.get("model_id"),
-        })
+        try:
+            self._events = self.events_path.open("w", encoding="utf-8")
+            self._append("episode_start", None, {
+                "task": self.manifest.get("task"),
+                "task_prompt": self.manifest.get("task_prompt"),
+                "model_id": self.manifest.get("model_id"),
+            })
+        except Exception:
+            if hasattr(self, "_events") and not self._events.closed:
+                self._events.close()
+            raise
 
     # -- low-level event writing -------------------------------------------
     def _append(self, kind: str, turn: int | None, payload: Mapping[str, Any] | None = None,
@@ -504,7 +521,7 @@ class RunLogger:
             chat = build_chat_artifact(trace, turn=turn, call_id=call_id, image_refs=image_refs)
             frame_part = f"-frame{_safe_path_component(frame_id)}" if frame_id is not None else ""
             chat_rel = f"chat/{turn_label}-call{self._call_count}{frame_part}.json"
-            _write_json(self.directory / chat_rel, chat)
+            _write_json(self.directory / chat_rel, chat, already_sanitized=True)
             chat_file = chat_rel
         except Exception as exc:
             chat_error = f"{type(exc).__name__}: {exc}"
@@ -756,7 +773,7 @@ class RunLogger:
                 updates[key] = value
         if updates:
             self.manifest = sanitize({**self.manifest, **updates})
-            _write_json(self.directory / "manifest.json", self.manifest)
+            _write_json(self.directory / "manifest.json", self.manifest, already_sanitized=True)
         return updates
 
     def log_rejection(self, turn: int, action: Any, reason: str, *,
@@ -873,10 +890,11 @@ class RunLogger:
         if (self.directory / "console.log").is_file():
             summary["console_file"] = "console.log"
         sanitized_summary = sanitize(summary)
-        _write_json(self.directory / "summary.json", sanitized_summary)
+        _write_json(self.directory / "summary.json", sanitized_summary, already_sanitized=True)
         (self.directory / "summary.md").write_text(
             self._render_summary_markdown(sanitized_summary), encoding="utf-8")
-        self._append("episode_end", None, sanitized_summary)
+        if not self._events.closed:
+            self._append("episode_end", None, sanitized_summary)
         self._summary = sanitized_summary
         self._finished = True
         self.close()

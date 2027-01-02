@@ -92,12 +92,13 @@ class _Tee:
         return getattr(self._streams[0], "encoding", None)
 
 
-def _workspace_pose(pos_m, table_z_m: float) -> dict:
+def _workspace_pose(pos_m, table_z_m: float, origin_m=None) -> dict:
+    origin = WORKSPACE_ORIGIN_M if origin_m is None else origin_m
     x, y, z = float(pos_m[0]), float(pos_m[1]), float(pos_m[2])
     return {
         "world_m": [x, y, z],
-        "workspace_cm": [round((x - WORKSPACE_ORIGIN_M[0]) * 100, 3),
-                         round((y - WORKSPACE_ORIGIN_M[1]) * 100, 3)],
+        "workspace_cm": [round((x - origin[0]) * 100, 3),
+                         round((y - origin[1]) * 100, 3)],
         "z_above_table_cm": round((z - table_z_m) * 100, 3),
     }
 
@@ -145,6 +146,8 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
     except (TypeError, ValueError):
         table_z = TABLE_Z_M
     gt["table_z_m"] = table_z
+    raw_origin = getattr(sim, "workspace_origin_m", WORKSPACE_ORIGIN_M)
+    origin_m = WORKSPACE_ORIGIN_M if raw_origin is None else raw_origin
 
     def plain_action(action):
         if action is None:
@@ -159,7 +162,7 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
         try:
             x, y, z = (float(commanded_action.x_cm), float(commanded_action.y_cm),
                        float(commanded_action.z_cm))
-            target_m = [WORKSPACE_ORIGIN_M[0] + x / 100, WORKSPACE_ORIGIN_M[1] + y / 100, table_z + z / 100 - 0.02]
+            target_m = [origin_m[0] + x / 100, origin_m[1] + y / 100, table_z + z / 100 - 0.02]
             commanded_move = {"workspace_cm": [x, y], "z_cm": z, "ee_target_world_m": target_m}
             commanded["move_target"] = commanded_move
             commanded["commanded_orientation_euler_rad"] = [math.pi, 0.0, 0.0]
@@ -177,7 +180,7 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
 
     def link_pose(link: int) -> dict:
         state = p.getLinkState(robot, link, computeForwardKinematics=True, physicsClientId=client)
-        pose = _workspace_pose(state[4], table_z)
+        pose = _workspace_pose(state[4], table_z, origin_m)
         pose["link"] = int(link)
         return pose
 
@@ -217,10 +220,10 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
         return {
             "min_world_m": [round(v, 6) for v in mn],
             "max_world_m": [round(v, 6) for v in mx],
-            "min_workspace_cm": [round((mn[0] - WORKSPACE_ORIGIN_M[0]) * 100, 3),
-                                 round((mn[1] - WORKSPACE_ORIGIN_M[1]) * 100, 3)],
-            "max_workspace_cm": [round((mx[0] - WORKSPACE_ORIGIN_M[0]) * 100, 3),
-                                 round((mx[1] - WORKSPACE_ORIGIN_M[1]) * 100, 3)],
+            "min_workspace_cm": [round((mn[0] - origin_m[0]) * 100, 3),
+                                 round((mn[1] - origin_m[1]) * 100, 3)],
+            "max_workspace_cm": [round((mx[0] - origin_m[0]) * 100, 3),
+                                 round((mx[1] - origin_m[1]) * 100, 3)],
             "min_z_above_table_cm": round((mn[2] - table_z) * 100, 3),
             "max_z_above_table_cm": round((mx[2] - table_z) * 100, 3),
             "top_z_above_table_cm": round((mx[2] - table_z) * 100, 3),
@@ -250,7 +253,7 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
                     "color": getattr(obj, "color", None),
                     "body_id": body_id,
                     "height_cm": getattr(obj, "height_cm", None),
-                    **_workspace_pose(pos, table_z),
+                    **_workspace_pose(pos, table_z, origin_m),
                     "orientation_quat_xyzw": [float(v) for v in orn] if orn is not None else None,
                 }
                 payload = aabb_or_error(entry, body_id)
@@ -301,7 +304,7 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
                 lowest = payload["min_world_m"]
                 tip_z = payload["min_z_above_table_cm"]
                 tip["lowest_point_world_m"] = lowest
-                tip["lowest_point"] = _workspace_pose(lowest, table_z)
+                tip["lowest_point"] = _workspace_pose(lowest, table_z, origin_m)
                 tip["tip_z_above_table_cm"] = tip_z
                 tip["z_above_table_cm"] = tip_z
                 tip_xy = tip["lowest_point"]["workspace_cm"]
@@ -432,7 +435,7 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
             if raw_pos is not None:
                 pos_list = [round(float(v), 6) for v in raw_pos]
                 point_entry["contact_position_world_m"] = pos_list
-                ws = _workspace_pose(pos_list, table_z)
+                ws = _workspace_pose(pos_list, table_z, origin_m)
                 point_entry["workspace_cm"] = ws["workspace_cm"]
                 point_entry["z_above_table_cm"] = ws["z_above_table_cm"]
             contact_points.append(point_entry)
@@ -846,6 +849,7 @@ def run_episode(
                 on_observation(turn, observation)
             objects = ", ".join(
                 f"{obj.color} id={obj.segmentation_id}@({obj.x_cm:.1f},{obj.y_cm:.1f},{obj.height_cm:.1f}cm)"
+                + ("" if getattr(obj, "depth_valid", True) else f" [depth_valid=false src={getattr(obj, 'source_frame', 'primary')}]")
                 for obj in observation.objects
             )
             print(f"turn={turn} frame={observation.frame.frame_id} objects={objects or 'no objects'}")

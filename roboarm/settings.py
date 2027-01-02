@@ -373,10 +373,13 @@ def load_local_env(path: str | Path = ".env") -> None:
     file = Path(path)
     if not file.is_file():
         return
-    for raw in file.read_text().splitlines():
+    for raw in file.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+        val = value.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        os.environ.setdefault(key.strip(), val)
 

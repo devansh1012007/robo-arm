@@ -12,14 +12,14 @@ import argparse
 import numpy as np
 
 from roboarm.perception import BACKGROUND_SEGMENTATION_ID, perceive
-from roboarm.settings import COPPELIA_ENGINES, COPPELIA_HOST_DEFAULT, COPPELIA_PORT_DEFAULT
+from roboarm.settings import COPPELIA_ENGINES, COPPELIA_HOST_DEFAULT, COPPELIA_PORT_DEFAULT, coppelia_settings
 
 HOST_DEFAULT = COPPELIA_HOST_DEFAULT
 PORT_DEFAULT = COPPELIA_PORT_DEFAULT
 ENGINES = COPPELIA_ENGINES
 
 
-def main(sim=None, *, host: str = HOST_DEFAULT, port: int = PORT_DEFAULT, engine: str = "mujoco") -> dict:
+def main(sim=None, *, host: str | None = None, port: int | None = None, engine: str | None = None) -> dict:
     """Build (unless ``sim`` is given), capture once and assert the frame contract.
 
     Asserts the RGB/depth/segmentation shapes and dtypes, finite metric depth with the far
@@ -31,7 +31,15 @@ def main(sim=None, *, host: str = HOST_DEFAULT, port: int = PORT_DEFAULT, engine
     if sim is None:
         from roboarm.backends.coppelia import CoppeliaTableSim   # lazy: no zmq import for --help
 
-        sim = CoppeliaTableSim(host=host, port=port, engine=engine)
+        cfg = coppelia_settings()
+        sim = CoppeliaTableSim(
+            host=cfg.host if host is None else host,
+            port=cfg.port if port is None else port,
+            engine=cfg.engine if engine is None else engine,
+            auto_launch=cfg.auto_launch,
+            coppelia_bin=cfg.coppelia_bin,
+        )
+    primary_exc: BaseException | None = None
     try:
         frame = sim.capture()
         rgb, depth, seg = frame.rgb, frame.depth_m, frame.segmentation_ids
@@ -39,7 +47,8 @@ def main(sim=None, *, host: str = HOST_DEFAULT, port: int = PORT_DEFAULT, engine
         assert depth.shape == seg.shape == (240, 320)
         assert depth.dtype == np.float32 and seg.dtype == np.int32
         assert np.isfinite(depth).all()
-        assert frame.auxiliary_frames[0].rgb.shape == (240, 320, 3)
+        if frame.auxiliary_frames:
+            assert frame.auxiliary_frames[0].rgb.shape == (240, 320, 3)
         known = set(sim._session.tree_objects(sim._session.sim.handle_scene))
         decoded = set(int(v) for v in np.unique(seg))
         assert decoded - {BACKGROUND_SEGMENTATION_ID} <= known, decoded - known   # every id is a known handle
@@ -73,16 +82,25 @@ def main(sim=None, *, host: str = HOST_DEFAULT, port: int = PORT_DEFAULT, engine
             print(f"perception: {item['object_id']} spawn_cm={item['spawn_cm']} perceived_cm={item['perceived_cm']} "
                   f"perceived_height_cm={item['perceived_height_cm']}")
         return summary
+    except BaseException as exc:
+        primary_exc = exc
+        raise
     finally:
         if owns_sim:
-            sim.close()
+            if primary_exc is not None:
+                try:
+                    sim.close()
+                except Exception:
+                    pass
+            else:
+                sim.close()
 
 
 def _parse_args(argv=None):
     parser = argparse.ArgumentParser(description="CoppeliaSim backend smoke check (needs a running CoppeliaSim 4.10).")
-    parser.add_argument("--host", default=HOST_DEFAULT, help="ZMQ remote API host (default: %(default)s)")
-    parser.add_argument("--port", type=int, default=PORT_DEFAULT, help="ZMQ remote API port (default: %(default)s)")
-    parser.add_argument("--engine", choices=ENGINES, default="mujoco", help="physics engine (default: %(default)s)")
+    parser.add_argument("--host", default=None, help="ZMQ remote API host (default: ROBOARM_COPPELIA_HOST or %(const)s)")
+    parser.add_argument("--port", type=int, default=None, help="ZMQ remote API port (default: ROBOARM_COPPELIA_PORT)")
+    parser.add_argument("--engine", choices=ENGINES, default=None, help="physics engine (default: ROBOARM_COPPELIA_ENGINE or mujoco)")
     return parser.parse_args(argv)
 
 

@@ -18,7 +18,7 @@ from roboarm import verification
 
 @dataclass(frozen=True)
 class RoboArmGolden:
-    """Expected RoboArm outcome, scored by its independent Bullet oracle."""
+    """Expected RoboArm outcome, scored by its independent backend placement oracle."""
 
     target_id: str = "blue-cube"
     goal_xy_cm: tuple[float, float] = (54.0, 8.0)
@@ -122,7 +122,7 @@ def run_case(case_id: str, *, seed: int = 0, variation_cm: float = 2.0,
         sim_backend=sim_backend,
     )
     resolved = resolve_sim_backend(sim_backend)
-    scorer = "Bullet" if resolved == "pybullet" else resolved
+    scorer = "bullet" if resolved == "pybullet" else resolved
     golden = {
         "case_id": case.case_id,
         "source_suite": case.suite,
@@ -162,7 +162,7 @@ def main() -> None:
         parser.error(str(exc))
     case = get_case(args.case)
     resolved = resolve_sim_backend(args.sim_backend)
-    scorer = "Bullet" if resolved == "pybullet" else resolved
+    scorer = "bullet" if resolved == "pybullet" else resolved
     print(f"translated_case={case.case_id} source_suite={case.suite} model={args.model}")
     print(f"source_instruction={case.source_instruction}")
     print(f"roboarm_instruction={case.adapted_instruction}")

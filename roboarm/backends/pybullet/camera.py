@@ -15,13 +15,20 @@ class BulletCamera:
                  table_z_m: float = TABLE_Z_M,
                  workspace_origin_m: tuple[float, float] = WORKSPACE_ORIGIN_M):
         if (
-            isinstance(near_m, bool)
-            or isinstance(far_m, bool)
+            isinstance(near_m, (bool, np.bool_))
+            or isinstance(far_m, (bool, np.bool_))
             or not (math.isfinite(near_m) and math.isfinite(far_m) and 0 < near_m < far_m)
         ):
             raise ValueError(
                 f"near_m and far_m must be finite with 0 < near_m < far_m "
                 f"(got near_m={near_m!r}, far_m={far_m!r})"
+            )
+        if (
+            isinstance(fov_deg, (bool, np.bool_))
+            or not (math.isfinite(fov_deg) and 0 < fov_deg < 180)
+        ):
+            raise ValueError(
+                f"fov_deg must be finite with 0 < fov_deg < 180 (got fov_deg={fov_deg!r})"
             )
         import pybullet as p
         self.p, self.client = p, client_id

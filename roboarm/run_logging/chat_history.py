@@ -211,7 +211,7 @@ def build_chat_artifact(trace: Mapping[str, Any], *, turn: int | None, call_id: 
         "view_count": trace.get("view_count"),
         "request_messages": messages,
         "recent_turns": _recent_turns(trace, chat_request),
-        "sensor_summary": sanitize(_sensor_summary(trace)) if _sensor_summary(trace) else None,
+        "sensor_summary": _sensor_summary(trace) or None,
         "perceived_object_ids": _object_ids(trace),
         "image_order": list(chat_request.get("image_order") or _sensor_summary(trace).get("image_order") or []),
         "response_message": response_message,

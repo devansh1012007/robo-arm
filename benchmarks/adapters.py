@@ -15,12 +15,33 @@ import numpy as np
 from roboarm.types import Action, Observation
 
 
+def _contains_bool(values: Any) -> bool:
+    if isinstance(values, (bool, np.bool_)):
+        return True
+    if isinstance(values, np.ndarray):
+        if np.issubdtype(values.dtype, np.bool_):
+            return True
+        if values.dtype == object:
+            return any(_contains_bool(item) for item in values.reshape(-1))
+        return False
+    if isinstance(values, (list, tuple)):
+        return any(_contains_bool(item) for item in values)
+    return False
+
+
+def _as_non_bool_float_array(values: Any, label: str) -> np.ndarray:
+    """Convert `values` to a 1-D float array while rejecting boolean entries."""
+    if _contains_bool(values):
+        raise ValueError(f"{label} must not contain boolean values")
+    try:
+        return np.asarray(values, dtype=float).reshape(-1)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must contain numeric coordinates") from exc
+
+
 def _finite_triple(values: Any, label: str) -> np.ndarray:
     """Return `values` as a shape-(3,) float array or raise ValueError."""
-    try:
-        arr = np.asarray(values, dtype=float).reshape(-1)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{label} must be three finite coordinates") from exc
+    arr = _as_non_bool_float_array(values, label)
     if arr.size != 3 or not np.isfinite(arr).all():
         raise ValueError(f"{label} must be three finite coordinates")
     return arr
@@ -40,7 +61,7 @@ class WorkspaceTransform:
             raise ValueError("workspace transform scale must be nonzero in every axis")
 
     def point(self, xyz_m: Any) -> tuple[float, float, float]:
-        xyz = np.asarray(xyz_m, dtype=float).reshape(-1)
+        xyz = _as_non_bool_float_array(xyz_m, "source-frame coordinates")
         if xyz.size < 3 or not np.isfinite(xyz[:3]).all():
             raise ValueError("expected three finite source-frame coordinates")
         out = (xyz[:3] - np.asarray(self.origin_m)) * np.asarray(self.scale)
@@ -96,7 +117,7 @@ def absolute_xyz_action(values: Any, transform: WorkspaceTransform) -> Action:
     Orientation is ignored because RoboArm's bounded action contract has no
     orientation. Handle the benchmark's gripper channel separately.
     """
-    a = np.asarray(values, dtype=float).reshape(-1)
+    a = _as_non_bool_float_array(values, "absolute action")
     if a.size < 3:
         raise ValueError("expected at least xyz values")
     x, y, z = transform.point(a[:3])
@@ -105,7 +126,7 @@ def absolute_xyz_action(values: Any, transform: WorkspaceTransform) -> Action:
 
 def delta_xyz_action(values: Any, current_cm: tuple[float, float, float]) -> Action:
     """Map a relative xyz controller output (metres) from LIBERO-like APIs."""
-    a = np.asarray(values, dtype=float).reshape(-1)
+    a = _as_non_bool_float_array(values, "delta action")
     if a.size < 3 or not np.isfinite(a[:3]).all():
         raise ValueError("expected three finite delta coordinates")
     current = _finite_triple(current_cm, "current point")
@@ -117,8 +138,8 @@ def delta_xyz_action(values: Any, current_cm: tuple[float, float, float]) -> Act
 
 def gripper_action(value: float) -> Action:
     """Convert a scalar gripper command to RoboArm's discrete gripper action."""
-    if not np.isfinite(value):
-        raise ValueError("gripper command must be finite")
+    if isinstance(value, (bool, np.bool_)) or not np.isfinite(value):
+        raise ValueError("gripper command must be a finite non-boolean number")
     return Action(kind="gripper", state="open" if value > 0 else "closed")
 
 

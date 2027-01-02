@@ -28,7 +28,10 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: requirements*.txt
+          cache-dependency-path: |
+            requirements.txt
+            requirements-pybullet.txt
+            requirements-common.txt
 
       - name: Install dependencies
         run: |
@@ -135,4 +138,4 @@ jobs:
           python -m pip install -r requirements-coppelia.txt
 
       - name: Verify CoppeliaSim runs without PyBullet
-        run: python -m unittest tests.test_backend_independence.BackendRuntimeIsolationTests.test_coppelia_system_runs_independently_with_pybullet_blocked -v
+        run: python -m unittest tests.test_backend_independence.BackendFolderLayoutTests tests.test_backend_independence.BackendRuntimeIsolationTests.test_coppelia_system_runs_independently_with_pybullet_blocked -v

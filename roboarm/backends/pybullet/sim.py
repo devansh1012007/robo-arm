@@ -7,7 +7,14 @@ import numbers
 
 import numpy as np
 
-from ..common import SimObject, _move_accepted, _orientation_error_deg
+from ..common import (
+    SimObject,
+    _coerce_body_id,
+    _is_real_not_bool,
+    _move_accepted,
+    _orientation_error_deg,
+    _validate_step_count,
+)
 from .camera import BulletCamera
 from ...constants import (
     COLORS,
@@ -93,7 +100,7 @@ class TableSim:
             # if _reset_arm is ever routed through _step. The class-level default
             # makes _step safe to call before this point.
             self.step_count = 0
-        except Exception:
+        except BaseException:
             self.close()
             raise
 
@@ -195,6 +202,8 @@ class TableSim:
             if None in (action.x_cm, action.y_cm, action.z_cm):
                 return ActionResult(False, "move requires x, y, z in workspace cm")
             x, y, z = action.x_cm, action.y_cm, action.z_cm
+            if not all(_is_real_not_bool(v) and math.isfinite(float(v)) for v in (x, y, z)):
+                return ActionResult(False, "move requires finite numeric x, y, z in workspace cm")
             if not (0 <= x <= self.width_cm and 0 <= y <= self.height_cm and 0 <= z <= WORKSPACE_MAX_Z_CM):
                 return ActionResult(False, f"target is outside the {WORKSPACE_WIDTH_CM:g} x {WORKSPACE_HEIGHT_CM:g} x {WORKSPACE_MAX_Z_CM:g} cm workspace")
             # Workspace origin is the front-left table corner; the robot receives metres.
@@ -325,9 +334,10 @@ class TableSim:
         self.held = None
 
     def _step(self, count):
-        for _ in range(count):
+        steps = _validate_step_count(count)
+        for _ in range(steps):
             self.p.stepSimulation(physicsClientId=self.client)
-        self.step_count += count
+        self.step_count += steps
 
     def read_state(self) -> SimState:
         """Backend-neutral snapshot of the simulator state (see roboarm.state).
@@ -367,18 +377,13 @@ class TableSim:
             held_id=held_id,
         )
 
-    def _coerce_body_id(self, body_id: int) -> int:
-        if isinstance(body_id, (bool, np.bool_)) or not isinstance(body_id, numbers.Integral):
-            raise ValueError(f"unknown body_id {body_id!r}")
-        return int(body_id)
-
     def get_body_pose(self, body_id: int) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
         """World-frame ``(position_m, quaternion_xyzw)`` of a rigid body as plain floats.
 
         Raises ``ValueError`` naming the id when the backend knows no such body,
         so callers need not handle a backend-specific exception type.
         """
-        bid = self._coerce_body_id(body_id)
+        bid = _coerce_body_id(body_id)
         try:
             position, quaternion = self.p.getBasePositionAndOrientation(bid, physicsClientId=self.client)
         except self.p.error as exc:
@@ -393,7 +398,7 @@ class TableSim:
         Raises ``ValueError`` naming the id when the backend knows no such body
         (same contract as :meth:`get_body_pose`).
         """
-        bid = self._coerce_body_id(body_id)
+        bid = _coerce_body_id(body_id)
         try:
             linear, angular = self.p.getBaseVelocity(bid, physicsClientId=self.client)
         except self.p.error as exc:
@@ -408,7 +413,7 @@ class TableSim:
         Raises ``ValueError`` naming the id when the backend knows no such body
         (same contract as :meth:`get_body_pose`).
         """
-        bid = self._coerce_body_id(body_id)
+        bid = _coerce_body_id(body_id)
         try:
             aabb_min, aabb_max = self.p.getAABB(bid, -1, physicsClientId=self.client)
         except self.p.error as exc:
@@ -432,3 +437,5 @@ class TableSim:
     def close(self):
         if self.p.isConnected(self.client):
             self.p.disconnect(physicsClientId=self.client)
+        self._grasp_constraint = None
+        self.held = None

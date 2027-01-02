@@ -32,7 +32,7 @@ from __future__ import annotations
 import math
 import os
 import re
-from dataclasses import asdict, fields, is_dataclass
+from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -118,6 +118,13 @@ _CREDENTIAL_ASSIGNMENT_RE = re.compile(
     r"|(?P<vsopen>\\?')(?P<vs>(?:[^'\\]|\\(?!'))*)(?P<vsclose>\\?')"
     r"|(?P<vb>\[[^\s\"',;&<>\]\)}]+\])"
     r"|(?P<vu>[^\s\"',;&<>\[\]\)}]{1,64}))"
+)
+_NEXT_ASSIGN_SEP_RE = re.compile(r"[:=]")
+_CREDENTIAL_ASSIGN_KEY_RE = re.compile(
+    r"(?P<prefix>\\?[\"']?)"
+    r"(?P<key>[A-Za-z][A-Za-z0-9_.\-~]{0,63})"
+    r"(?P<kquote>\\?[\"']?)"
+    r"\s*[:=]"
 )
 _UNQUOTED_VALUE_TAIL_RE = re.compile(r"[^\s\"',;&<>\[\]\)}]*")
 # `&` tail extension (issue #127): an unquoted `=` value cut at `&` keeps
@@ -249,7 +256,7 @@ def _secret_values() -> list[str]:
 
 
 def _normalize_key(key: Any) -> str:
-    return re.sub(r"[-.]", "_", str(key).lower())
+    return re.sub(r"[-.\s]", "_", str(key).lower())
 
 
 def _key_is_secret(key: Any) -> bool:
@@ -550,9 +557,25 @@ def _redact_credential_assignments(text: str) -> str:
     copied_until = 0
     cursor = 0
     while True:
-        match = _CREDENTIAL_ASSIGNMENT_RE.search(text, cursor)
-        if match is None:
+        sep_match = _NEXT_ASSIGN_SEP_RE.search(text, cursor)
+        if sep_match is None:
             break
+        # Back up past any whitespace before ':'/'=' and up to the max
+        # prefix(2) + key(64) + kquote(2) = 68 chars so no valid match
+        # ending at sep_match can be skipped.
+        sep_pos = sep_match.start()
+        scan_start = sep_pos
+        while scan_start > cursor and text[scan_start - 1].isspace():
+            scan_start -= 1
+        scan_start = max(cursor, scan_start - 68)
+        key_match = _CREDENTIAL_ASSIGN_KEY_RE.search(text, scan_start, sep_pos + 1)
+        if key_match is None:
+            cursor = sep_pos + 1
+            continue
+        match = _CREDENTIAL_ASSIGNMENT_RE.match(text, key_match.start())
+        if match is None:
+            cursor = sep_pos + 1
+            continue
         replacement, next_index = _credential_assignment_replacement(match, text)
         if replacement is None:
             # Do not consume a preserved match: an assignment nested in
@@ -770,8 +793,9 @@ def _redact_credential_path(match: re.Match) -> str:
 def redact_text(text: str) -> str:
     for secret in _secret_values():
         text = text.replace(secret, _REDACTED)
-    text = _URL_USERINFO_RE.sub(_redact_url_userinfo, text)
-    text = _redact_long_scheme_userinfo(text)
+    if "://" in text:
+        text = _URL_USERINFO_RE.sub(_redact_url_userinfo, text)
+        text = _redact_long_scheme_userinfo(text)
     text = _redact_credential_assignments(text)
     text = _AUTHORIZATION_RE.sub(_redact_authorization, text)
     text = _BEARER_RE.sub(f"Bearer {_REDACTED}", text)
@@ -952,6 +976,8 @@ def sanitize(
         # pre-existing generic keep preserved NaN/±Inf as floats, which
         # the recorder then emitted as non-strict JSON tokens.
         return _finite_float_or_marker(value) if isinstance(value, float) else value
+    if isinstance(value, BaseException):
+        return redact_text(str(value))
     if hasattr(value, "__dict__"):
         marker = id(value)
         if marker in _seen:
@@ -1004,7 +1030,8 @@ def json_default(value: Any) -> Any:
     if hasattr(value, "as_dict"):
         return _strict_json_safe(value.as_dict())
     if is_dataclass(value) and not isinstance(value, type):
-        return _strict_json_safe(asdict(value))
+        return _strict_json_safe(
+            {field.name: getattr(value, field.name) for field in fields(value)})
     if isinstance(value, np.generic):
         item = value.item()
         return _finite_float_or_marker(item) if isinstance(item, float) else item

@@ -76,7 +76,14 @@ from ...constants import (
     WORKSPACE_WIDTH_CM,
 )
 from ...settings import COPPELIA_HOST_DEFAULT, COPPELIA_PORT_DEFAULT, load_local_env
-from ..common import SimObject, _move_accepted, _orientation_error_deg
+from ..common import (
+    SimObject,
+    _coerce_body_id,
+    _is_real_not_bool,
+    _move_accepted,
+    _orientation_error_deg,
+    _validate_step_count,
+)
 from ...state import ObjectState, SimState
 from ...types import Action, ActionResult, CameraFrame, CameraInfo
 
@@ -372,7 +379,7 @@ def decode_coded_image(rgb: np.ndarray) -> np.ndarray:
 
 
 def engine_code(engine: str) -> int:
-    """Remote value of ``sim.intparam_dynamic_engine`` for ``"MuJoCo"`` or ``"Bullet"``."""
+    """Remote value of ``sim.intparam_dynamic_engine`` for ``"mujoco"`` or ``"bullet"``."""
     try:
         return ENGINES[str(engine).lower()]
     except KeyError:
@@ -687,15 +694,21 @@ class _CoppeliaSession:
     def engine_code(self) -> int:
         return int(self.sim.getInt32Param(self.sim.intparam_dynamic_engine))
 
-    @_remote
     def set_gravity(self, gravity: tuple[float, float, float] = (0.0, 0.0, -9.81)) -> None:
+        values = tuple(gravity)
+        if len(values) != 3 or not all(_is_real_not_bool(v) and math.isfinite(float(v)) for v in values):
+            raise ValueError(f"gravity must be 3 finite real numbers, got {gravity!r}")
+        target = [float(v) for v in values]
+        self._set_gravity_remote(target)
+
+    @_remote
+    def _set_gravity_remote(self, target: list[float]) -> None:
         param = getattr(self.sim, "arrayparam_gravity", None)
         setter = getattr(self.sim, "setArrayParam", None)
         if param is None or not callable(setter):
             raise RuntimeError(
                 "CoppeliaSim sim namespace does not expose arrayparam_gravity/setArrayParam; cannot configure gravity"
             )
-        target = [float(v) for v in gravity]
         setter(param, target)
         getter = getattr(self.sim, "getArrayParam", None)
         if callable(getter):
@@ -1278,7 +1291,7 @@ class CoppeliaTableSim:
             self._session.connect()
             self.simulator_version = self._session.version_string(*self._session.program_version())
             self._build()
-        except Exception as exc:
+        except BaseException as exc:
             self._teardown_after_failure(exc)
 
     @property
@@ -1485,8 +1498,9 @@ class CoppeliaTableSim:
     def _step(self, count: int, *, _check_running: bool = True) -> None:
         """Advance ``count`` physics steps of 1/240 s; the stepping choke point ``_advance``,
         the shim and the placement oracle's settle all go through (and it feeds ``step_count``)."""
-        self._raw_steps(count, _check_running=_check_running)
-        self.step_count += int(count)
+        steps = _validate_step_count(count)
+        self._raw_steps(steps, _check_running=_check_running)
+        self.step_count += steps
 
     def _advance(self, seconds: float, stepper=None) -> int:
         """Step until the simulation clock advances by ``seconds`` (guard: expected steps + 40)."""
@@ -1528,6 +1542,7 @@ class CoppeliaTableSim:
         comparable with the PyBullet backend's (the two models' joint zeros differ; see
         the module docstring).
         """
+        self._ensure_usable("read_state")
         position, quaternion = self._session.object_pose(self.ee_link)
         held_id = int(self.held.body_id) if self.held is not None else None
         objects = []
@@ -1555,8 +1570,10 @@ class CoppeliaTableSim:
         Raises ``ValueError`` naming the id when the application knows no such object and
         the session is still connected; a transport failure keeps its ``RuntimeError``.
         """
+        self._ensure_usable("get_body_pose")
+        bid = _coerce_body_id(body_id)
         try:
-            position, quaternion = self._session.object_pose(int(body_id))
+            position, quaternion = self._session.object_pose(bid)
         except RuntimeError as exc:
             if not self._session.open or "did not answer" in str(exc):
                 raise   # transport failure: keep the backend's own error
@@ -1566,8 +1583,10 @@ class CoppeliaTableSim:
     def get_body_velocity(self, body_id: int) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
         """World-frame ``(linear_m_s, angular_rad_s)`` of a scene object (same contract as
         :meth:`get_body_pose`)."""
+        self._ensure_usable("get_body_velocity")
+        bid = _coerce_body_id(body_id)
         try:
-            linear, angular = self._session.object_velocity(int(body_id))
+            linear, angular = self._session.object_velocity(bid)
         except RuntimeError as exc:
             if not self._session.open or "did not answer" in str(exc):
                 raise
@@ -1577,8 +1596,10 @@ class CoppeliaTableSim:
     def get_body_aabb(self, body_id: int) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
         """World-frame axis-aligned bounding box ``(min_m, max_m)`` of a scene shape
         (same contract as :meth:`get_body_pose`)."""
+        self._ensure_usable("get_body_aabb")
+        bid = _coerce_body_id(body_id)
         try:
-            return self.p.getAABB(int(body_id), -1)
+            return self.p.getAABB(bid, -1)
         except RuntimeError as exc:
             if not self._session.open or "did not answer" in str(exc):
                 raise
@@ -1592,6 +1613,7 @@ class CoppeliaTableSim:
     # -- sensing ----------------------------------------------------------------------
     def capture(self) -> CameraFrame:
         """Render the fixed workspace view and the EE-mounted wrist view (RGB, depth, coded handles)."""
+        self._ensure_usable("capture")
         position, quaternion = self._session.object_pose(self.ee_link)
         rotation = quat_to_matrix(quaternion)
         eye, target, up = (tuple(rotation @ np.asarray(WRIST_CAMERA[key])) for key in
@@ -1693,10 +1715,13 @@ class CoppeliaTableSim:
 
     def execute(self, action: Action) -> ActionResult:
         """Same protocol, bounds, settle logic and detail strings as ``TableSim.execute``."""
+        self._ensure_usable("execute")
         if action.kind == "move":
             if None in (action.x_cm, action.y_cm, action.z_cm):
                 return ActionResult(False, "move requires x, y, z in workspace cm")
             x, y, z = action.x_cm, action.y_cm, action.z_cm
+            if not all(_is_real_not_bool(v) and math.isfinite(float(v)) for v in (x, y, z)):
+                return ActionResult(False, "move requires finite numeric x, y, z in workspace cm")
             if not (0 <= x <= self.width_cm and 0 <= y <= self.height_cm and 0 <= z <= WORKSPACE_MAX_Z_CM):
                 return ActionResult(False, f"target is outside the {WORKSPACE_WIDTH_CM:g} x {WORKSPACE_HEIGHT_CM:g} x "
                                            f"{WORKSPACE_MAX_Z_CM:g} cm workspace")
@@ -1907,7 +1932,7 @@ class CoppeliaTableSim:
         if self._closed:
             raise RuntimeError(f"cannot {operation} a closed CoppeliaTableSim")
 
-    def _teardown_after_failure(self, exc: Exception) -> None:
+    def _teardown_after_failure(self, exc: BaseException) -> None:
         try:
             self._teardown()
         except RuntimeError as cleanup_exc:
@@ -1942,6 +1967,8 @@ class CoppeliaTableSim:
         self.arm_joints, self.gripper_joints, self.pads = [], [], []
         self._joint_limits, self._ik_solution = [], None
         self.camera = self.wrist_camera = None
+        self.p._robot_root = None
+        self.p._robot_shapes = set()
         if close_session and not errors:
             session.close()
         if errors:
@@ -1981,3 +2008,90 @@ class CoppeliaTableSim:
 
     def __exit__(self, *exc_info) -> None:
         self.close()
+
+
+__all__ = [
+    "ARM_MAX_FORCE_N",
+    "AUTO_LAUNCH_POLL_INTERVAL_S",
+    "AUTO_LAUNCH_TERM_TIMEOUT_S",
+    "AUTO_LAUNCH_TIMEOUT_S",
+    "BACKGROUND_SEGMENTATION_ID",
+    "CLIENT_PACKAGE",
+    "CODED_RENDER_MODE",
+    "CoppeliaTableSim",
+    "DEFAULT_HOST",
+    "DEFAULT_PORT",
+    "EE_IN_HAND_M",
+    "EE_PYBULLET_FRAME_QUATERNION",
+    "ENGINES",
+    "FINGER_JOINT_SIZES_M",
+    "FINGER_MAX_FORCE_N",
+    "FINGER_TRAVEL_M",
+    "FRAME_HEIGHT",
+    "FRAME_WIDTH",
+    "GRASP_SENSOR_IN_HAND_M",
+    "GRIPPER_CLOSED_M",
+    "GRIPPER_OPEN_M",
+    "GRIPPER_SETTLE_S",
+    "HAND_COLOR_RGB",
+    "HAND_MASS_KG",
+    "HAND_SIZES_M",
+    "HOME_JOINTS",
+    "IKCandidate",
+    "IK_DAMPING",
+    "IK_MAX_ITERATIONS",
+    "IK_METHOD",
+    "IK_MIN_LIMIT_MARGIN_RAD",
+    "IK_SEEDS",
+    "IK_SOLVE_TOLERANCE_DEG",
+    "IK_SOLVE_TOLERANCE_M",
+    "INSTALL_HINT",
+    "LIFT_FIRST_MIN_LATERAL_M",
+    "LIFT_FIRST_MIN_RISE_M",
+    "MOVE_BLOCK_S",
+    "OBJECT_MASS_KG",
+    "OBJECT_SIDE_M",
+    "PAD_CENTRE_IN_HAND_M",
+    "PAD_COLOR_RGB",
+    "PAD_MASS_KG",
+    "PAD_OFFSET_Y_M",
+    "PAD_SIZES_M",
+    "PAD_TIP_PAST_EE_M",
+    "PANDA_MODEL_ENV",
+    "PANDA_MODEL_RELATIVE_PATH",
+    "PANDA_ROOT_IN_URDF_BASE_M",
+    "PORT_CHECK_TIMEOUT_S",
+    "RECEIVE_TIMEOUT_MS",
+    "RESET_JOINT_TOLERANCE_RAD",
+    "RESET_SETTLE_MAX_S",
+    "RESET_SETTLE_S",
+    "ROBOT_BASE_M",
+    "ROBOT_ROOT_M",
+    "STOP_TIMEOUT_S",
+    "TABLE_CENTRE_M",
+    "TABLE_COLOR_RGB",
+    "TABLE_SIZES_M",
+    "TIME_STEP_S",
+    "WORKSPACE_CAMERA",
+    "WRIST_CAMERA",
+    "WRIST_SENSOR_QUATERNION",
+    "decode_coded_image",
+    "engine_code",
+    "euler_from_quaternion",
+    "invert_transform",
+    "look_at",
+    "lowest_point_z",
+    "matrix_to_quat",
+    "multiply_transforms",
+    "pad_corners_in_ee",
+    "perspective",
+    "port_open",
+    "quat_to_matrix",
+    "quaternion_conjugate",
+    "quaternion_multiply",
+    "rotate_vector",
+    "sensor_angle_rad",
+    "sensor_pose",
+    "target_orientation_quaternion",
+    "workspace_target_m",
+]

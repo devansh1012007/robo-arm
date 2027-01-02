@@ -129,6 +129,8 @@ def run_case(
     Model inference is real and requires the credentials configured by RoboArm.
     Callers should use one seed and no more than 12 turns for smoke runs.
     """
+    if modality != IMAGE_INPUT_MODALITY:
+        raise ValueError("image input is required for VLA evaluation")
     case = get_case(source_task_id)
     report = run_live_matrix(
         models=(model_id,),
@@ -169,7 +171,7 @@ def main() -> None:
         parser.error(str(exc))
     case = get_case(args.case)
     resolved = resolve_sim_backend(args.sim_backend)
-    scorer = "Bullet" if resolved == "pybullet" else resolved
+    scorer = "bullet" if resolved == "pybullet" else resolved
     print(f"translated_task={case.source_task_id} model={args.model}")
     print(f"prompt={case.prompt}")
     print(f"score=RoboArm {scorer} oracle; not an official SIMPLER score")

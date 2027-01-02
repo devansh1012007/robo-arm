@@ -3,6 +3,45 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import numbers
+import operator
+
+
+def _is_real_not_bool(value) -> bool:
+    """True for real numeric scalars excluding Python ``bool`` and NumPy ``bool_``."""
+    return (
+        isinstance(value, numbers.Real)
+        and not isinstance(value, bool)
+        and type(value).__name__ != "bool_"
+    )
+
+
+def _coerce_body_id(body_id) -> int:
+    """Validate and coerce an integral body id (excluding bool/float/str) to ``int``."""
+    if isinstance(body_id, bool) or type(body_id).__name__ == "bool_":
+        raise ValueError(f"unknown body_id {body_id!r}")
+    if isinstance(body_id, numbers.Integral):
+        return int(body_id)
+    try:
+        return operator.index(body_id)
+    except TypeError:
+        raise ValueError(f"unknown body_id {body_id!r}") from None
+
+
+def _validate_step_count(count) -> int:
+    """Validate a physics step count is a non-negative integer (excluding bool)."""
+    if isinstance(count, bool) or type(count).__name__ == "bool_":
+        raise ValueError(f"step count must be a non-negative integer, got {count!r}")
+    if isinstance(count, numbers.Integral):
+        value = int(count)
+    else:
+        try:
+            value = operator.index(count)
+        except TypeError:
+            raise ValueError(f"step count must be a non-negative integer, got {count!r}") from None
+    if value < 0:
+        raise ValueError(f"step count must be a non-negative integer, got {count!r}")
+    return value
 
 
 def _orientation_error_deg(actual, commanded) -> float:
@@ -60,4 +99,11 @@ class SimObject:
     height_cm: float    # static body dimension
 
 
-__all__ = ["SimObject", "_move_accepted", "_orientation_error_deg"]
+__all__ = [
+    "SimObject",
+    "_coerce_body_id",
+    "_is_real_not_bool",
+    "_move_accepted",
+    "_orientation_error_deg",
+    "_validate_step_count",
+]

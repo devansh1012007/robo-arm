@@ -83,12 +83,13 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
     selects its factory through :func:`roboarm.backends.sim_factory_for`
     when no ``sim_factory`` is given; an explicit ``sim_factory`` wins.
     """
-    if max_actions < 1:
-        raise ValueError("max_actions must be positive")
+    if isinstance(max_actions, bool) or not isinstance(max_actions, int) or max_actions < 1:
+        raise ValueError("max_actions must be a positive integer")
     scene = make_scenario(name, seed, variation_cm)
     if sim_factory is None:
         sim_factory = sim_factory_for(resolve_sim_backend(sim_backend))
     sim = sim_factory(scene, gui=gui)
+    primary_exc: BaseException | None = None
     try:
         target = next(obj for obj in sim.objects if obj.object_id == scene.target_id)
         obs = perceive(sim.capture())
@@ -135,8 +136,17 @@ def evaluate_scenario(name: str, *, seed: int = 0, variation_cm: float = 0.0, gu
                   else "episode terminated; one or more manipulation stages failed")
         return TaskOutcome(name, seed, scene.target_id, success, grasped, released, placed, terminated,
                            action_count, score.distance_cm, detail, tuple(trace))
+    except BaseException as exc:
+        primary_exc = exc
+        raise
     finally:
-        sim.close()
+        if primary_exc is not None:
+            try:
+                sim.close()
+            except Exception:
+                pass
+        else:
+            sim.close()
 
 
 def run_catalog(*, seed: int = 0, variation_cm: float = 0.0, max_tasks: int | None = None,
@@ -149,8 +159,8 @@ def run_catalog(*, seed: int = 0, variation_cm: float = 0.0, max_tasks: int | No
     """
     names = scenario_names()
     if max_tasks is not None:
-        if max_tasks < 1:
-            raise ValueError("max_tasks must be positive")
+        if isinstance(max_tasks, bool) or not isinstance(max_tasks, int) or max_tasks < 1:
+            raise ValueError("max_tasks must be a positive integer")
         names = names[:max_tasks]
     return tuple(evaluate_scenario(name, seed=seed, variation_cm=variation_cm,
                                    sim_factory=sim_factory, sim_backend=sim_backend)

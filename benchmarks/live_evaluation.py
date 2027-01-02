@@ -512,6 +512,8 @@ def run_live_matrix(
         raise ValueError("models, scenarios, and seeds must be non-empty")
     if len(set(model_list)) != len(model_list) or len(set(scenario_list)) != len(scenario_list):
         raise ValueError("models and scenarios must not contain duplicates")
+    if any(isinstance(seed, bool) or not isinstance(seed, int) for seed in seed_list):
+        raise ValueError("seeds must be integers")
     if len(set(seed_list)) != len(seed_list):
         raise ValueError("seeds must not contain duplicates")
     if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1:

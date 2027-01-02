@@ -92,6 +92,13 @@ def _attempt_record(attempt, started, outcome, status_code, error, http_error_bo
     }
 
 
+def _redact_detail(text: str | None) -> str | None:
+    if text is None:
+        return None
+    from .run_logging.sanitize import redact_text
+    return redact_text(str(text))
+
+
 def _http_error_body_text(exc):
     """First HTTP_ERROR_BODY_LIMIT_CHARS chars of an HTTP error body, or
     None when there is none. Reads HTTP_ERROR_BODY_READ_BYTES bytes, decodes
@@ -114,7 +121,8 @@ def _http_error_body_text(exc):
             text = str(raw)
         except Exception:
             return None
-    return text[:HTTP_ERROR_BODY_LIMIT_CHARS] or None
+    truncated = text[:HTTP_ERROR_BODY_LIMIT_CHARS]
+    return _redact_detail(truncated) if truncated else None
 
 
 def _extract_choice_message(body):
@@ -123,10 +131,11 @@ def _extract_choice_message(body):
     Shape-invalid (``invalid_response``) means the envelope cannot yield a
     content value: body is not a JSON object, ``choices`` is missing/not a
     non-empty array, the choice or message is not an object, ``content`` is
-    missing, or content is neither a string nor an object. Failures while
-    parsing that content as JSON or validating action fields afterwards are
-    a separate invalid-action path: the attempt stays ``ok`` (transport and
-    envelope shape succeeded). Returns (choice, message, content).
+    missing, or content is neither a string, an object, nor a list with at
+    least one text block. Failures while parsing that content as JSON or
+    validating action fields afterwards are a separate invalid-action path:
+    the attempt stays ``ok`` (transport and envelope shape succeeded).
+    Returns (choice, message, content).
     """
     if not isinstance(body, dict):
         raise ValueError(f"response body must be a JSON object, got {type(body).__name__}")
@@ -140,7 +149,16 @@ def _extract_choice_message(body):
     if not isinstance(response_message, dict):
         raise ValueError("response message must be a JSON object")
     content = response_message["content"]
-    if not isinstance(content, (str, dict)):
+    if isinstance(content, list):
+        parts = [
+            block["text"]
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        ]
+        if not parts:
+            raise ValueError("response message content list contains no usable text blocks")
+        content = "".join(parts)
+    elif not isinstance(content, (str, dict)):
         raise ValueError(
             f"response message content must be a string or object, got {type(content).__name__}"
         )
@@ -492,13 +510,15 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                     raw_text = raw_body.decode("utf-8") if isinstance(raw_body, (bytes, bytearray)) else raw_body
                     body = json.loads(raw_text, object_pairs_hook=_reject_duplicate_json_keys)
                 except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, ValueError, TypeError) as exc:
+                    err_detail = _redact_detail(f"{type(exc).__name__}: {exc}")
                     request_trace["attempt_records"].append(_attempt_record(
                         attempt + 1, attempt_started, "invalid_response",
-                        request_trace["status_code"], f"{type(exc).__name__}: {exc}"))
-                    request_trace["error"] = f"model returned an invalid action: response body is not valid JSON: {exc}"
-                    raise InvalidModelActionError(
+                        request_trace["status_code"], err_detail))
+                    err_msg = _redact_detail(
                         f"model returned an invalid action: response body is not valid JSON: {exc}"
-                    ) from exc
+                    )
+                    request_trace["error"] = err_msg
+                    raise InvalidModelActionError(err_msg) from exc
                 try:
                     extracted_choice, extracted_message, extracted_content = (
                         _extract_choice_message(body))
@@ -507,7 +527,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                     # content is shape-invalid (#13), not a successful "ok".
                     request_trace["attempt_records"].append(_attempt_record(
                         attempt + 1, attempt_started, "invalid_response",
-                        request_trace["status_code"], f"{type(exc).__name__}: {exc}"))
+                        request_trace["status_code"], _redact_detail(f"{type(exc).__name__}: {exc}")))
                     raise
                 request_trace["attempt_records"].append(_attempt_record(
                     attempt + 1, attempt_started, "ok",
@@ -516,17 +536,17 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
             except urllib.error.HTTPError as exc:
                 request_trace["status_code"] = exc.code
                 last_error = exc
-                error_text = f"HTTP {exc.code}: {exc.reason}"
+                error_text = _redact_detail(f"HTTP {exc.code}: {exc.reason}")
                 request_trace["attempt_errors"].append(error_text)
                 request_trace["attempt_records"].append(_attempt_record(
                     attempt + 1, attempt_started, "http_error", exc.code,
                     error_text, http_error_body=_http_error_body_text(exc)))
-                if exc.code not in (429, 500, 502, 503, 504) or attempt + 1 == policy.max_attempts:
+                if exc.code not in (408, 429, 500, 502, 503, 504) or attempt + 1 == policy.max_attempts:
                     break
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
                 last_error = exc
                 reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-                error_text = f"{type(reason).__name__}: {reason}"
+                error_text = _redact_detail(f"{type(reason).__name__}: {reason}")
                 request_trace["attempt_errors"].append(error_text)
                 request_trace["attempt_records"].append(_attempt_record(
                     attempt + 1, attempt_started,
@@ -542,7 +562,8 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
             sleep_between_attempts(delay)
         request_trace["latency_seconds"] = time.perf_counter() - request_started
         if body is None:
-            request_trace["error"] = str(last_error)
+            safe_last_error = _redact_detail(str(last_error))
+            request_trace["error"] = safe_last_error
             budget = (
                 f"after {request_trace['attempts']} attempts "
                 f"(per-attempt timeout {policy.timeout_seconds:g}s, "
@@ -554,10 +575,10 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                 exc.outcome_kind = "http_error"
                 raise exc from last_error
             verb = "timed out" if _is_timeout_error(last_error) else "failed"
-            exc = RuntimeError(f"OpenCode vision action request {verb} {budget}: {last_error}")
+            exc = RuntimeError(f"OpenCode vision action request {verb} {budget}: {safe_last_error}")
             exc.outcome_kind = "timeout" if verb == "timed out" else "transport_error"
             raise exc from last_error
-        request_trace["usage"] = body.get("usage") if isinstance(body, dict) else None
+        request_trace["usage"] = _strict_json_safe(body.get("usage")) if isinstance(body, dict) else None
         # Preserve the provider message object verbatim (all fields, e.g.
         # reasoning_content/tool_calls when present) for artifact logging;
         # parsing below still uses only its content, exactly as before.
@@ -565,7 +586,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         # (see _extract_choice_message), so extraction cannot fail here.
         choice = extracted_choice
         response_message = extracted_message
-        request_trace["response_message"] = response_message
+        request_trace["response_message"] = _strict_json_safe(response_message)
         request_trace["response_finish_reason"] = choice.get("finish_reason") if isinstance(choice, dict) else None
         request_trace["response_id"] = body.get("id") if isinstance(body, dict) else None
         fingerprint = body.get("system_fingerprint") if isinstance(body, dict) else None
@@ -584,7 +605,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         request_trace["reasoning_present"] = reasoning_present
         request_trace["response_reasoning_present"] = reasoning_present
         message = extracted_content
-        request_trace["raw_response"] = message
+        request_trace["raw_response"] = _strict_json_safe(message)
         result = _strict_json_loads(message) if isinstance(message, str) else message
         if isinstance(result, dict) and "actions" in result:
             if set(result) != {"actions"} or not isinstance(result["actions"], list):
@@ -606,8 +627,9 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
             request_trace["parsed_action"] = asdict(actions[0])
         return actions
     except (KeyError, TypeError, ValueError, IndexError, RecursionError) as exc:
-        request_trace["error"] = str(exc)
-        raise InvalidModelActionError(f"model returned an invalid action: {exc}") from exc
+        safe_err = _redact_detail(str(exc))
+        request_trace["error"] = safe_err
+        raise InvalidModelActionError(f"model returned an invalid action: {safe_err}") from exc
     finally:
         if on_request is not None:
             if request_trace["latency_seconds"] is None:

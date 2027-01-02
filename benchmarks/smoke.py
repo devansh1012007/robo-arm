@@ -1,11 +1,14 @@
 """Capture one real RoboArm frame and exercise local benchmark bridges."""
 from __future__ import annotations
 
+import argparse
+
 import numpy as np
 
+from roboarm.backends import resolve_sim_backend, sim_factory_for
 from roboarm.constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from roboarm.perception import perceive
-from roboarm.backends.pybullet import TableSim
+from roboarm.settings import SIM_BACKENDS
 from roboarm.types import Action
 from benchmarks.adapters import (
     WorkspaceTransform,
@@ -18,8 +21,14 @@ from benchmarks.adapters import (
 )
 
 
-def main() -> None:
-    sim = TableSim()
+def main(sim_backend: str | None = None, *, sim_factory=None) -> None:
+    if sim_factory is None:
+        sim_factory = sim_factory_for(resolve_sim_backend(sim_backend))
+    from roboarm.scenarios import make_scenario
+
+    scene = make_scenario("two_object_sort", seed=0, variation_cm=0.0)
+    sim = sim_factory(scene, gui=False)
+    primary_exc: BaseException | None = None
     try:
         observation = perceive(sim.capture())
         adapters = (libero_observation, calvin_observation, maniskill_observation)
@@ -52,9 +61,20 @@ def main() -> None:
         assert gripper_action(-1).state == "closed"
         print(f"camera adapters OK: {len(shapes)}; shape={shapes[0]}")
         print("absolute/delta/gripper action mappings OK")
+    except BaseException as exc:
+        primary_exc = exc
+        raise
     finally:
-        sim.close()
+        if primary_exc is not None:
+            try:
+                sim.close()
+            except Exception:
+                pass
+        else:
+            sim.close()
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Capture one RoboArm frame and exercise benchmark bridges.")
+    parser.add_argument("--sim-backend", choices=list(SIM_BACKENDS), default=None)
+    main(sim_backend=parser.parse_args().sim_backend)
