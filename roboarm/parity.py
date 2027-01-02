@@ -69,7 +69,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import replace, asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -1206,7 +1206,7 @@ def _sim_factory(backend: str | None, engine: str | None) -> tuple[str, Callable
     if resolved != "coppeliasim":
         raise ValueError("--engine applies to --sim-backend coppeliasim only")
     current = coppelia_settings()
-    settings = CoppeliaSettings(host=current.host, port=current.port, engine=engine)
+    settings = replace(current, engine=engine)
     return resolved, sim_factory_for(resolved, settings)
 
 

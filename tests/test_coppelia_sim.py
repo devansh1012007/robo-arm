@@ -2308,6 +2308,7 @@ class NeutralAABBAndAutoLaunchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fake_bin = Path(tmp) / "coppeliaSim.sh"
             fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
             self.assertEqual(cs._resolve_coppelia_binary(str(fake_bin)), str(fake_bin))
             with self.assertRaisesRegex(RuntimeError, "ROBOARM_COPPELIA_BIN"):
                 cs._resolve_coppelia_binary(str(Path(tmp) / "missing.sh"))
@@ -2351,6 +2352,36 @@ class NeutralAABBAndAutoLaunchTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "exited with code 1"):
                 session.connect()
         self.assertIsNone(session._proc)
+
+    def test_auto_launch_rejects_non_loopback_host(self):
+        session = cs._CoppeliaSession(host="10.0.0.5", port=23000, auto_launch=True)
+        with patch.dict(sys.modules, {cs.CLIENT_PACKAGE: SimpleNamespace(RemoteAPIClient=FakeRemoteClient)}),                 patch.object(cs, "port_open", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "loopback"):
+                session.connect()
+
+    def test_auto_launch_passes_non_default_port_flag_and_escalates_to_sigkill(self):
+        client = FakeRemoteClient()
+        port_states = iter([False, True])
+        killed = []
+        waits = [cs.subprocess.TimeoutExpired(cmd=["coppeliaSim.sh"], timeout=5.0), 0]
+
+        class StubbornProc:
+            pid = 424244
+            def poll(self):
+                return None
+            def wait(self, timeout=None):
+                res = waits.pop(0)
+                if isinstance(res, Exception):
+                    raise res
+                return res
+
+        popen_cmds = []
+        session = cs._CoppeliaSession(host="127.0.0.1", port=23050, auto_launch=True)
+        with patch.dict(sys.modules, {cs.CLIENT_PACKAGE: SimpleNamespace(RemoteAPIClient=lambda host, port: client)}),                 patch.object(cs, "port_open", side_effect=lambda *a, **kw: next(port_states)),                 patch.object(cs, "_resolve_coppelia_binary", return_value="/fake/coppeliaSim.sh"),                 patch.object(cs.subprocess, "Popen", side_effect=lambda cmd, **kw: (popen_cmds.append(cmd), StubbornProc())[1]),                 patch.object(cs.os, "killpg", side_effect=lambda pid, sig: killed.append((pid, sig))):
+            session.connect()
+            self.assertEqual(popen_cmds, [["/fake/coppeliaSim.sh", "-h", "-GzmqRemoteApi.rpcPort=23050"]])
+            session.close()
+        self.assertEqual(killed, [(424244, cs.signal.SIGTERM), (424244, cs.signal.SIGKILL)])
 
 if __name__ == "__main__":
     unittest.main()

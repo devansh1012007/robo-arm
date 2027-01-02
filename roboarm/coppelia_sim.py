@@ -379,7 +379,7 @@ def _resolve_coppelia_binary(coppelia_bin: str = "") -> str:
     explicit = coppelia_bin.strip()
     if explicit:
         expanded = Path(explicit).expanduser()
-        if expanded.is_file():
+        if expanded.is_file() and os.access(expanded, os.X_OK):
             return str(expanded)
         found = shutil.which(explicit)
         if found:
@@ -443,6 +443,10 @@ class _CoppeliaSession:
 
     def _launch_headless(self) -> None:
         """Spawn a headless CoppeliaSim process in its own session and wait for its ZMQ port."""
+        if self.host.strip().lower() not in ("127.0.0.1", "localhost", "::1"):
+            raise RuntimeError(
+                f"ROBOARM_COPPELIA_AUTO_LAUNCH only supports loopback hosts, got {self.host!r}"
+            )
         binary = _resolve_coppelia_binary(self.coppelia_bin)
         cmd = [binary, "-h"]
         if self.port != DEFAULT_PORT:
@@ -458,18 +462,22 @@ class _CoppeliaSession:
             raise RuntimeError(
                 f"could not auto-launch CoppeliaSim via {binary!r}: {type(exc).__name__}: {exc}"
             ) from exc
-        deadline = time.monotonic() + AUTO_LAUNCH_TIMEOUT_S
-        while time.monotonic() < deadline:
-            if port_open(self.host, self.port, timeout=AUTO_LAUNCH_POLL_INTERVAL_S):
-                return
-            code = self._proc.poll()
-            if code is not None:
-                self._proc = None
-                raise RuntimeError(
-                    f"auto-launched CoppeliaSim ({binary!r}) exited with code {code} "
-                    f"before {self.host}:{self.port} opened"
-                )
-            time.sleep(AUTO_LAUNCH_POLL_INTERVAL_S)
+        try:
+            deadline = time.monotonic() + AUTO_LAUNCH_TIMEOUT_S
+            while time.monotonic() < deadline:
+                if port_open(self.host, self.port, timeout=AUTO_LAUNCH_POLL_INTERVAL_S):
+                    return
+                code = self._proc.poll()
+                if code is not None:
+                    self._proc = None
+                    raise RuntimeError(
+                        f"auto-launched CoppeliaSim ({binary!r}) exited with code {code} "
+                        f"before {self.host}:{self.port} opened"
+                    )
+                time.sleep(AUTO_LAUNCH_POLL_INTERVAL_S)
+        except BaseException:
+            self._terminate_proc()
+            raise
         self._terminate_proc()
         raise RuntimeError(
             f"auto-launched CoppeliaSim ({binary!r}) did not open {self.host}:{self.port} "
@@ -526,8 +534,13 @@ class _CoppeliaSession:
                                    f"{type(exc).__name__}: {exc}") from exc
             self.client.socket.RCVTIMEO = RECEIVE_TIMEOUT_MS
             self._owns_client = True
-        self.sim = self._require("sim")
-        self.simIK = self._require("simIK")
+        try:
+            self.sim = self._require("sim")
+            self.simIK = self._require("simIK")
+        except Exception:
+            if self._proc is not None:
+                self._terminate_proc()
+            raise
         self._open = True
 
     def _require(self, name):
