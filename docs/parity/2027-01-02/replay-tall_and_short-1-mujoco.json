@@ -1,7 +1,7 @@
 {
  "schema_version": 1,
  "origin": "replay",
- "recorded_at": "2027-01-02T04:56:51+00:00",
+ "recorded_at": "2027-01-02T05:58:00+00:00",
  "scenario": "tall_and_short",
  "seed": 1,
  "variation_cm": 2.0,

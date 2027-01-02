@@ -99,7 +99,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.525721772437874,
+      "distance_cm": 0.5854093717653202,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -140,7 +140,7 @@
           "z_cm": 15,
           "state": null,
           "accepted": true,
-          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
         },
         {
           "index": 4,
@@ -174,7 +174,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.5059542217836778,
+      "distance_cm": 0.5900564042311891,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -249,7 +249,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.22709848166863417,
+      "distance_cm": 0.24358714686785396,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -324,7 +324,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.12378028490725286,
+      "distance_cm": 0.0773569333762104,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -375,7 +375,7 @@
           "z_cm": 5.0,
           "state": null,
           "accepted": true,
-          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
         },
         {
           "index": 5,
@@ -399,7 +399,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.355079719483891,
+      "distance_cm": 0.5604323105183556,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -450,7 +450,7 @@
           "z_cm": 5.0,
           "state": null,
           "accepted": true,
-          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
         },
         {
           "index": 5,
@@ -474,7 +474,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 1.053027302655026,
+      "distance_cm": 0.509115032421364,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -549,7 +549,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 1.2428641120333834,
+      "distance_cm": 1.062127882504214,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -590,7 +590,7 @@
           "z_cm": 15,
           "state": null,
           "accepted": true,
-          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
         },
         {
           "index": 4,
@@ -624,7 +624,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.5479295476451527,
+      "distance_cm": 1.0996560395079544,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -699,7 +699,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.5625097451983536,
+      "distance_cm": 0.5228653695294004,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -740,7 +740,7 @@
           "z_cm": 15,
           "state": null,
           "accepted": true,
-          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
         },
         {
           "index": 4,
@@ -774,7 +774,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.23043877277878208,
+      "distance_cm": 0.08490858757831267,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -849,7 +849,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.9441827768398596,
+      "distance_cm": 1.4593833460585484,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -890,7 +890,7 @@
           "z_cm": 15,
           "state": null,
           "accepted": true,
-          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
         },
         {
           "index": 4,
@@ -924,7 +924,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.8925520425803402,
+      "distance_cm": 0.5051438135635202,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -999,7 +999,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.7801110424863786,
+      "distance_cm": 1.2190810661576343,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -1050,7 +1050,7 @@
           "z_cm": 5.0,
           "state": null,
           "accepted": true,
-          "detail": "Panda arm reached target (position error 0.0 cm, orientation error 0.1 deg)"
+          "detail": "Panda arm reached target (position error 0.1 cm, orientation error 0.1 deg)"
         },
         {
           "index": 5,
@@ -1074,7 +1074,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.2738331377637105,
+      "distance_cm": 0.6031815317329426,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -1149,7 +1149,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.11514263644368873,
+      "distance_cm": 0.5053856461916021,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -1224,7 +1224,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.21894041171093126,
+      "distance_cm": 0.3765970557321928,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -1299,7 +1299,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.14468012421469148,
+      "distance_cm": 0.19252422430079638,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -1350,7 +1350,7 @@
           "z_cm": 5.0,
           "state": null,
           "accepted": true,
-          "detail": "Panda arm reached target (position error 0.3 cm, orientation error 0.3 deg)"
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
         },
         {
           "index": 5,
@@ -1374,7 +1374,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.24634419967627555,
+      "distance_cm": 0.30172374986314193,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -1449,7 +1449,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 0.4026589966521086,
+      "distance_cm": 0.6864481071737752,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -1524,7 +1524,7 @@
       "placed": true,
       "terminated": true,
       "action_count": 6,
-      "distance_cm": 1.524012243814345,
+      "distance_cm": 0.14314828795186504,
       "detail": "grasped, released, and placed within tolerance",
       "trace": [
         {
@@ -1565,7 +1565,7 @@
           "z_cm": 15,
           "state": null,
           "accepted": true,
-          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.3 deg)"
+          "detail": "Panda arm reached target (position error 0.4 cm, orientation error 0.4 deg)"
         },
         {
           "index": 4,

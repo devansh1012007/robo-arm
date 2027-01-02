@@ -1657,8 +1657,8 @@
     "simulator_version": "4.10.0 rev0",
     "physics_engine": "mujoco",
     "remote_api_version": "2.0.4",
-    "python": "3.11.2",
-    "numpy": "2.4.6",
+    "python": "3.12.16",
+    "numpy": "2.6.0",
     "pybullet": "3.2.7"
   }
 }
