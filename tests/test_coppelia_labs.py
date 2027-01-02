@@ -263,6 +263,8 @@ class DockerConfigTests(unittest.TestCase):
         self.assertNotIn(":latest", compose)
         self.assertIn("@sha256:", compose)
         self.assertIn("../artifacts:/app/artifacts", compose)
+        self.assertIn('"127.0.0.1:23000:23000"', compose)
+        self.assertNotIn('"23000:23000"', compose)
 
     def test_entrypoint_syntax_is_valid(self) -> None:
         entrypoint = REPO_ROOT / "docker" / "entrypoint.sh"

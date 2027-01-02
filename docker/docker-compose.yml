@@ -9,8 +9,9 @@ services:
     image: robo-arm-coppelia:4.10.0
     # Override ROBOARM_UID/ROBOARM_GID on Linux hosts if ../artifacts is owned by a different UID.
     user: "${ROBOARM_UID:-10001}:${ROBOARM_GID:-10001}"
+    # Bind the unauthenticated CoppeliaSim ZMQ Remote API to loopback only.
     ports:
-      - "23000:23000"
+      - "127.0.0.1:23000:23000"
     environment:
       ROBOARM_SIM_BACKEND: coppeliasim
       ROBOARM_COPPELIA_ENGINE: ${ROBOARM_COPPELIA_ENGINE:-mujoco}
