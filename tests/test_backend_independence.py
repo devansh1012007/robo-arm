@@ -28,9 +28,7 @@ COPPELIA_DIR = BACKENDS_DIR / "coppelia"
 def _resolve_import_targets(py_file: Path, *, top_level_only: bool = False) -> set[str]:
     """Return every dotted module name imported by ``py_file`` (resolving relative imports)."""
     rel_parts = py_file.relative_to(REPO_ROOT).with_suffix("").parts
-    pkg_parts = rel_parts[:-1] if rel_parts[-1] != "__init__" else rel_parts[:-1]
-    if rel_parts[-1] == "__init__":
-        pkg_parts = rel_parts[:-1]
+    pkg_parts = rel_parts[:-1]
 
     tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
     nodes = tree.body if top_level_only else list(ast.walk(tree))

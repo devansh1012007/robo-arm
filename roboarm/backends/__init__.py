@@ -6,9 +6,10 @@ at CALL time instead of capturing the bound class method as a default
 argument value: the test suite intercepts simulator construction with
 ``patch.object(harness.TableSim, "from_scenario")`` (class-attribute patch)
 and ``patch("roboarm.evaluation.TableSim.execute")``, and a method bound at
-definition time would bypass both.  ``TableSim`` is imported at module level
-because ``pybullet`` is a default dependency; alternative backends are
-supplied by the caller through ``sim_factory`` or selected by name through
+definition time would bypass both.  ``TableSim`` is imported lazily inside
+:func:`default_sim_factory` (and via module ``__getattr__``) so alternative
+backends never import ``pybullet``; alternative backends are supplied by the
+caller through ``sim_factory`` or selected by name through
 :func:`sim_factory_for` and are never imported here at module level.
 
 :func:`sim_factory_for` maps a backend name (``settings.SIM_BACKENDS``) to
@@ -19,7 +20,7 @@ evaluate_scenario` and, through it, ``run_catalog`` and
 run_live_matrix`` all accept a ``sim_backend`` name and thread it through
 this seam; :func:`resolve_sim_backend` applies the ``ROBOARM_SIM_BACKEND``
 setting wherever a caller passes ``None``.  The optional CoppeliaSim
-backend (``roboarm.coppelia_sim``) is imported lazily, inside its own
+backend (``roboarm.backends.coppelia.sim``) is imported lazily, inside its own
 branch, so neither it nor its ZeroMQ client is ever imported by the default
 suite or CI (design spec ``docs/superpowers/specs/2027-01-01-coppeliasim-
 backend-design.md`` sections 7.10-7.11).

@@ -54,6 +54,7 @@ floor) are skipped.  Any other scheme raises ``ValueError``.  The
 estimate semantics above are the same under both schemes; only the
 gate that decides whether an instance is a scene object differs.
 """
+import math
 from typing import Literal
 
 import numpy as np
@@ -82,12 +83,30 @@ def _estimates_from_frame(frame, source_frame: Literal["primary", "wrist"]) -> d
     rgb = np.asarray(frame.rgb)
     depth = np.asarray(frame.depth_m)
     seg = np.asarray(frame.segmentation_ids, dtype=np.int32)
+    if (
+        seg.ndim != 2
+        or depth.shape != seg.shape
+        or rgb.ndim != 3
+        or rgb.shape[:2] != seg.shape
+        or rgb.shape[2] < 3
+    ):
+        raise ValueError(
+            f"frame shape mismatch: rgb={rgb.shape}, depth={depth.shape}, seg={seg.shape}"
+        )
     h, w = seg.shape
     info = frame.camera
     view = np.asarray(info.view_matrix).reshape((4, 4), order="F")
     projection = np.asarray(info.projection_matrix).reshape((4, 4), order="F")
     inverse = np.linalg.inv(projection @ view)
     near, far = info.near_m, info.far_m
+    if (
+        isinstance(near, bool)
+        or isinstance(far, bool)
+        or not (math.isfinite(near) and math.isfinite(far) and 0 < near < far)
+    ):
+        raise ValueError(
+            f"camera depth range must be finite with 0 < near < far, got near={near!r}, far={far!r}"
+        )
     safe_depth = np.where(np.isfinite(depth) & (depth > near) & (depth < far), depth, far)
     zbuf = (far - far * near / safe_depth) / (far - near)
     rows, cols = np.indices((h, w))
@@ -192,18 +211,22 @@ def perceive(frame) -> Observation:
     for aux_frame in getattr(frame, "auxiliary_frames", ()) or ():
         for body_id, estimate in _estimates_from_frame(aux_frame, "wrist").items():
             auxiliary.setdefault(body_id, []).append(estimate)
+    def _fusion_rank(item: ObjectEstimate) -> tuple[bool, bool, int]:
+        return (item.depth_valid, _primary_is_healthy(item), item.visible_px)
+
     fused = []
     for body_id in sorted(set(primary) | set(auxiliary)):
         primary_estimate = primary.get(body_id)
         aux_estimates = auxiliary.get(body_id, [])
         if primary_estimate is None:
-            fused.append(max(aux_estimates, key=lambda item: item.visible_px))
+            fused.append(max(aux_estimates, key=_fusion_rank))
         elif not aux_estimates or _primary_is_healthy(primary_estimate):
             fused.append(primary_estimate)
         else:
-            best_auxiliary = max(aux_estimates, key=lambda item: item.visible_px)
+            best_auxiliary = max(aux_estimates, key=_fusion_rank)
             fused.append(
-                best_auxiliary if best_auxiliary.visible_px > primary_estimate.visible_px
+                best_auxiliary
+                if _fusion_rank(best_auxiliary) > _fusion_rank(primary_estimate)
                 else primary_estimate
             )
     return Observation(frame, tuple(fused))

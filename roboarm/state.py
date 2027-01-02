@@ -16,7 +16,7 @@ class ObjectState:
     """One scene object at the instant of the snapshot.
 
     ``body_id`` is the backend's rigid-body identifier (the PyBullet body id).
-    ``object_id`` matches :class:`roboarm.sim.SimObject.object_id` (the spec's
+    ``object_id`` matches :class:`roboarm.backends.common.SimObject.object_id` (the spec's
     ``"name"``). ``position_m`` is the world-frame body origin in metres and
     ``quaternion_xyzw`` its world-frame orientation. ``linear_velocity`` is in
     m/s and ``angular_velocity`` in rad/s, both world-frame. ``held`` is True
@@ -32,6 +32,10 @@ class ObjectState:
     linear_velocity: tuple[float, float, float]      # m/s, world frame
     angular_velocity: tuple[float, float, float]     # rad/s, world frame
     held: bool
+
+    def __post_init__(self) -> None:
+        if isinstance(self.body_id, bool) or not isinstance(self.body_id, int):
+            raise ValueError(f"ObjectState.body_id must be an int, got {self.body_id!r}")
 
 
 @dataclass(frozen=True)
@@ -54,7 +58,7 @@ class SimState:
     frame's axis directions), so the same reached target reads the same
     quaternion under either backend -- the CoppeliaSim backend composes its EE
     dummy's orientation with a 180 degree rotation about the approach axis (see
-    ``roboarm.coppelia_sim``). That composition aligns axis directions only:
+    ``roboarm.backends.coppelia.sim``). That composition aligns axis directions only:
     the native model's joint zero conventions differ from the URDF's, so
     ``joint_positions_rad`` and the orientation reported at the home pose are
     NOT comparable across backends (the CoppeliaSim home pose is about 135
@@ -73,3 +77,9 @@ class SimState:
     ee_quaternion_xyzw: tuple[float, float, float, float]
     objects: tuple[ObjectState, ...]
     held_id: int | None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.step_count, bool) or not isinstance(self.step_count, int):
+            raise ValueError(f"SimState.step_count must be an int, got {self.step_count!r}")
+        if self.held_id is not None and (isinstance(self.held_id, bool) or not isinstance(self.held_id, int)):
+            raise ValueError(f"SimState.held_id must be an int or None, got {self.held_id!r}")

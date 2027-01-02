@@ -1,4 +1,5 @@
 """Virtual camera backed by PyBullet's renderer for the live simulation state."""
+import math
 import time
 
 import numpy as np
@@ -13,6 +14,15 @@ class BulletCamera:
                  near_m=0.05, far_m=2.0,
                  table_z_m: float = TABLE_Z_M,
                  workspace_origin_m: tuple[float, float] = WORKSPACE_ORIGIN_M):
+        if (
+            isinstance(near_m, bool)
+            or isinstance(far_m, bool)
+            or not (math.isfinite(near_m) and math.isfinite(far_m) and 0 < near_m < far_m)
+        ):
+            raise ValueError(
+                f"near_m and far_m must be finite with 0 < near_m < far_m "
+                f"(got near_m={near_m!r}, far_m={far_m!r})"
+            )
         import pybullet as p
         self.p, self.client = p, client_id
         self.width, self.height = width, height

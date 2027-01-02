@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -108,6 +109,8 @@ def main() -> None:
     if args.evaluate_catalog:
         if args.model:
             parser.error("--evaluate-catalog is offline; omit --model")
+        if args.gui:
+            print("warning: --gui is ignored for --evaluate-catalog (catalog runs are headless)", file=sys.stderr)
         if args.artifact_dir is not None and not args.disable_run_artifacts:
             print("warning: --artifact-dir is ignored for --evaluate-catalog (scripted runs are not logged)")
         outcomes = run_catalog(seed=args.seed, variation_cm=args.variation_cm, max_tasks=args.max_tasks,
@@ -120,6 +123,8 @@ def main() -> None:
         passed = sum(item.success for item in outcomes)
         print(f"summary: {passed}/{len(outcomes)} successful")
         return
+    if args.max_tasks is not None:
+        print("warning: --max-tasks is only used with --evaluate-catalog; ignoring --max-tasks", file=sys.stderr)
     run(
         args.task,
         gui=args.gui,

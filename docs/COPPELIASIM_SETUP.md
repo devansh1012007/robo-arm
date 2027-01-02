@@ -259,8 +259,7 @@ the backend does not implement them). The name is matched case-insensitively
 on both paths: `roboarm.settings` lower-cases `ROBOARM_COPPELIA_ENGINE`, and
 `CoppeliaTableSim(engine=...)` accepts either case and keeps the lower-case
 name, which it reports back as `physics_engine` (`"mujoco"` or `"bullet"`;
-`TableSim` reports `"Bullet"`, so consumers comparing engines should fold
-case). Every report and manifest records the engine next to the simulator
+`TableSim` reports `"bullet"`, matching lower-case convention). Every report and manifest records the engine next to the simulator
 and the remote API client version (`sim_backend`, `physics_engine`,
 `remote_api_version`). `simulator_version` is the installed `pybullet`
 version on the default path; on CoppeliaSim the static pre-connect metadata starts as `null`

@@ -137,8 +137,15 @@ def _termination_category(error: str | None, success: bool, *, outcome_kind=None
             stripped = remainder
         else:
             break
-    if stripped.startswith("model did not complete within") or "max_turns" in text:
+    if stripped.startswith("model did not complete within"):
         return "action_budget_exhausted"
+    # Check explicit feedback branches before generic timeout/transport tokens so
+    # mixed messages like "completion claim rejected: placement timeout" or
+    # "InvalidModelActionError: invalid JSON (http error 500)" classify accurately.
+    if "invalid action" in text or "invalid json" in text:
+        return "invalid_model_action"
+    if "completion claim" in text:
+        return "verification_failure"
     # F2: strip the budget parenthetical, then verb/transport terms. The
     # parenthetical embeds "per-attempt timeout ..." for every exhausted
     # request, so strip it before matching. Ordering (#129): the
@@ -165,13 +172,17 @@ def _termination_category(error: str | None, success: bool, *, outcome_kind=None
         return "provider_transport_error"
     if "timeout" in without_parenthetical:
         return "inference_timeout"
-    if "move failed" in text or "grasp" in text or "simulator" in text:
-        return "simulator_action_failure"
-    # F3: existing feedback branches on the original text.
+    if "max_turns" in text:
+        return "action_budget_exhausted"
+    # F3: explicit feedback branches run before bare "grasp" so messages like
+    # "invalid action: grasp ..." or "completion claim ... grasp ..." classify
+    # accurately rather than falling into simulator_action_failure.
     if "invalid action" in text or "invalid json" in text or "json object" in text or "expecting value" in text:
         return "invalid_model_action"
     if "completion claim" in text or "verification" in text or "placement" in text:
         return "verification_failure"
+    if "move failed" in text or "grasp" in text or "simulator" in text:
+        return "simulator_action_failure"
     return "episode_error"
 
 
@@ -503,8 +514,11 @@ def run_live_matrix(
         raise ValueError("models and scenarios must not contain duplicates")
     if len(set(seed_list)) != len(seed_list):
         raise ValueError("seeds must not contain duplicates")
-    if max_turns < 1 or not 0 <= variation_cm <= 6:
-        raise ValueError("max_turns must be positive and variation_cm must be in [0, 6]")
+    if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1:
+        raise ValueError("max_turns must be a positive integer")
+    if (isinstance(variation_cm, bool) or not isinstance(variation_cm, (int, float))
+            or not math.isfinite(variation_cm) or not 0 <= variation_cm <= 6):
+        raise ValueError("variation_cm must be a finite number in [0, 6]")
     missing = [model for model in model_list if model not in modality_by_model]
     if missing:
         raise ValueError(f"missing input modality for models: {missing}")

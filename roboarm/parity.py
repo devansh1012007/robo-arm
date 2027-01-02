@@ -384,7 +384,7 @@ def _environment(sim: RecordingSim) -> dict[str, str | None]:
     versions."""
     initial = sim.initial
     if initial.backend in SIM_BACKENDS:
-        if initial.backend == "coppeliasim" and initial.physics_engine:
+        if initial.backend == "coppeliasim" and initial.physics_engine in COPPELIA_ENGINES:
             metadata = simulator_metadata(initial.backend, settings=CoppeliaSettings(engine=initial.physics_engine))
         else:
             metadata = simulator_metadata(initial.backend)
@@ -553,7 +553,8 @@ class Violation:
     ``ee_position``, ``ee_orientation`` (metric kinds: ``error`` against
     ``tolerance``, the per-backend values in ``reference``/``candidate``),
     ``object_missing``/``object_unexpected`` (object set), ``stage_accepted``,
-    ``stage_held``, ``action_missing`` (stage), or ``final_<field>`` (an
+    ``stage_held``, ``action_missing`` (stage), ``settled_missing`` (settled
+    snapshot), or ``final_<field>`` (an
     outcome boolean; ``reference``/``candidate`` are the two values).
     ``state`` names the snapshot (``initial``, ``action <i>``, ``settled``,
     or ``final``) and ``action_index`` the action for action-scoped kinds.
@@ -690,14 +691,20 @@ def _quaternion_angle_deg(a: Iterable[float], b: Iterable[float]) -> float:
     a_t, b_t = tuple(a), tuple(b)
     if len(a_t) != 4 or len(b_t) != 4 or not all(math.isfinite(v) for v in a_t + b_t):
         return 180.0
-    norm_a = math.hypot(*a_t)
-    norm_b = math.hypot(*b_t)
-    if norm_a == 0.0 or norm_b == 0.0:
+    scale_a = max(abs(v) for v in a_t)
+    scale_b = max(abs(v) for v in b_t)
+    if scale_a == 0.0 or scale_b == 0.0:
         return 180.0
     if a_t == b_t:
         return 0.0
-    dot = abs(sum(x * y for x, y in zip(a_t, b_t)))
-    return math.degrees(2.0 * math.acos(min(1.0, dot / (norm_a * norm_b))))
+    scaled_a = tuple(v / scale_a for v in a_t)
+    scaled_b = tuple(v / scale_b for v in b_t)
+    norm_a = math.hypot(*scaled_a)
+    norm_b = math.hypot(*scaled_b)
+    ua = tuple(v / norm_a for v in scaled_a)
+    ub = tuple(v / norm_b for v in scaled_b)
+    dot = abs(sum(x * y for x, y in zip(ua, ub)))
+    return math.degrees(2.0 * math.acos(min(1.0, dot)))
 
 
 def _workspace_cm(position_m: Iterable[float]) -> tuple[float, float, float]:
@@ -819,6 +826,12 @@ def compare_traces(reference: Trace, candidate: Trace, *, tolerances: Tolerances
     if reference.settled is not None and candidate.settled is not None:
         settled, found = _compare_state("settled", None, reference.settled, candidate.settled, tolerances)
         violations += found
+    elif reference.settled is not None or candidate.settled is not None:
+        present = "reference" if candidate.settled is None else "candidate"
+        violations.append(Violation(
+            "settled_missing", "settled", None, None, None, None,
+            reference.settled is not None, candidate.settled is not None,
+            f"settled: present in {present} only"))
     final = FinalComparison(
         reference.outcome, candidate.outcome, reference.outcome.distance_cm, candidate.outcome.distance_cm,
         reference.mean_sim_time_s(), candidate.mean_sim_time_s(), reference.mean_wall_time_s(),
@@ -1089,12 +1102,56 @@ def _floats(values: Iterable[Any]) -> tuple[float, ...]:
     return tuple(float(v) for v in values)
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"invalid parity trace: non-finite JSON constant {token!r}")
+
+
 def _req(data: Any, key: str, context: str) -> Any:
     if not isinstance(data, dict):
         raise ValueError(f"invalid parity trace: expected object at {context}, got {type(data).__name__}")
     if key not in data:
         raise ValueError(f"invalid parity trace: missing required field {context}.{key!r}")
     return data[key]
+
+
+def _req_bool(data: dict[str, Any], key: str, context: str) -> bool:
+    value = _req(data, key, context)
+    if not isinstance(value, bool):
+        raise ValueError(f"invalid parity trace: {context}.{key} must be a bool, got {type(value).__name__}")
+    return value
+
+
+def _req_finite_number(data: dict[str, Any], key: str, context: str) -> float:
+    value = _req(data, key, context)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"invalid parity trace: {context}.{key} must be a finite number, got {value!r}")
+    return float(value)
+
+
+def _req_state_index(value: Any, state_count: int, context: str) -> int:
+    if type(value) is not int:
+        raise ValueError(
+            f"invalid parity trace: {context} must be a non-bool int state index, got {value!r}"
+        )
+    if not (0 <= value < state_count):
+        raise IndexError(
+            f"{context} state index {value} out of range [0, {state_count})"
+        )
+    return value
+
+
+def _req_xy_pair(data: dict[str, Any], key: str, context: str) -> tuple[float, float]:
+    value = _req(data, key, context)
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError(f"invalid parity trace: {context}.{key} must be a length-2 sequence")
+    result = []
+    for idx, item in enumerate(value):
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+            raise ValueError(
+                f"invalid parity trace: {context}.{key}[{idx}] must be a finite number, got {item!r}"
+            )
+        result.append(float(item))
+    return (result[0], result[1])
 
 
 def _state_from_dict(data: dict[str, Any], *, context: str = "state") -> SimState:
@@ -1110,7 +1167,7 @@ def _state_from_dict(data: dict[str, Any], *, context: str = "state") -> SimStat
             _floats(_req(o, "quaternion_xyzw", f"{context}.objects[{i}]")),
             _floats(_req(o, "linear_velocity", f"{context}.objects[{i}]")),
             _floats(_req(o, "angular_velocity", f"{context}.objects[{i}]")),
-            bool(_req(o, "held", f"{context}.objects[{i}]")),
+            _req_bool(o, "held", f"{context}.objects[{i}]"),
         )
         for i, o in enumerate(raw_objects))
     held_id = _req(data, "held_id", context)
@@ -1141,9 +1198,22 @@ _TRACE_KEYS = ("origin", "recorded_at", "scenario", "seed", "variation_cm", "max
                "states", "actions", "outcome", "placement", "settled", "captures")
 
 
+_OUTCOME_BOOL_FIELDS = ("success", "grasped", "released", "placed", "terminated")
+_PLACEMENT_BOOL_FIELDS = ("success", "released", "at_target", "on_table", "stationary")
+_PLACEMENT_XY_FIELDS = ("target_xy_cm", "actual_xy_cm")
+_PLACEMENT_NUMBER_FIELDS = ("distance_cm", "tolerance_cm")
+
+
 def _trace_from_validated(data: dict[str, Any]) -> Trace:
+    environment = data["environment"]
+    if not isinstance(environment, dict):
+        raise ValueError(f"invalid parity trace: expected object at environment, got {type(environment).__name__}")
     states = [_state_from_dict(item, context=f"states[{i}]") for i, item in enumerate(data["states"])]
+    state_count = len(states)
+    raw_settled = data["settled"]
+    settled_state = None if raw_settled is None else states[_req_state_index(raw_settled, state_count, "settled")]
     placement = data["placement"]
+    placement_obj: PlacementEvaluation | None = None
     if placement is not None:
         if not isinstance(placement, dict):
             raise ValueError(f"invalid parity trace: expected object at placement, got {type(placement).__name__}")
@@ -1152,35 +1222,58 @@ def _trace_from_validated(data: dict[str, Any]) -> Trace:
             # omit it; every parity recording path applies the catalog default.
             placement = {**placement,
                          "tolerance_cm": PlacementEvaluation.__dataclass_fields__["tolerance_cm"].default}
+        placement_kwargs: dict[str, Any] = {}
+        for name in PlacementEvaluation.__dataclass_fields__:
+            if name in _PLACEMENT_XY_FIELDS:
+                placement_kwargs[name] = _req_xy_pair(placement, name, "placement")
+            elif name in _PLACEMENT_BOOL_FIELDS:
+                placement_kwargs[name] = _req_bool(placement, name, "placement")
+            elif name in _PLACEMENT_NUMBER_FIELDS:
+                placement_kwargs[name] = _req_finite_number(placement, name, "placement")
+            else:
+                placement_kwargs[name] = _req(placement, name, "placement")
+        placement_obj = PlacementEvaluation(**placement_kwargs)
     raw_outcome = data["outcome"]
     if not isinstance(raw_outcome, dict):
         raise ValueError(f"invalid parity trace: expected object at outcome, got {type(raw_outcome).__name__}")
-    outcome_kwargs = {name: _req(raw_outcome, name, "outcome") for name in OutcomeRecord.__dataclass_fields__}
+    outcome_kwargs: dict[str, Any] = {}
+    for name in OutcomeRecord.__dataclass_fields__:
+        if name in _OUTCOME_BOOL_FIELDS:
+            outcome_kwargs[name] = _req_bool(raw_outcome, name, "outcome")
+        elif name == "distance_cm":
+            raw_dist = _req(raw_outcome, name, "outcome")
+            if raw_dist is not None:
+                if (isinstance(raw_dist, bool) or not isinstance(raw_dist, (int, float))
+                        or not math.isfinite(raw_dist)):
+                    raise ValueError(
+                        f"invalid parity trace: outcome.distance_cm must be None or a finite number, got {raw_dist!r}"
+                    )
+                raw_dist = float(raw_dist)
+            outcome_kwargs[name] = raw_dist
+        else:
+            outcome_kwargs[name] = _req(raw_outcome, name, "outcome")
     return Trace(
         schema_version=data["schema_version"], origin=data["origin"], recorded_at=data["recorded_at"],
         scenario=data["scenario"], seed=int(data["seed"]), variation_cm=float(data["variation_cm"]),
-        max_actions=int(data["max_actions"]), environment=dict(data["environment"]), initial=states[0],
+        max_actions=int(data["max_actions"]), environment=dict(environment), initial=states[0],
         actions=tuple(
             ActionRecord(
                 int(_req(item, "index", f"actions[{i}]")),
                 _action_from_dict(_req(item, "action", f"actions[{i}]")),
-                bool(_req(item, "accepted", f"actions[{i}]")),
+                _req_bool(item, "accepted", f"actions[{i}]"),
                 _req(item, "detail", f"actions[{i}]"),
                 _req(item, "held_object_id", f"actions[{i}]"),
                 int(_req(item, "steps", f"actions[{i}]")),
                 float(_req(item, "sim_time_s", f"actions[{i}]")),
                 # Wall time is not stored; a trace read from disk reports none.
                 None,
-                states[_req(item, "before", f"actions[{i}]")],
-                states[_req(item, "after", f"actions[{i}]")],
+                states[_req_state_index(_req(item, "before", f"actions[{i}]"), state_count, f"actions[{i}].before")],
+                states[_req_state_index(_req(item, "after", f"actions[{i}]"), state_count, f"actions[{i}].after")],
             )
             for i, item in enumerate(data["actions"])),
         outcome=OutcomeRecord(**outcome_kwargs),
-        placement=None if placement is None else PlacementEvaluation(
-            *(tuple(_req(placement, name, "placement")) if name in ("target_xy_cm", "actual_xy_cm")
-              else _req(placement, name, "placement")
-              for name in PlacementEvaluation.__dataclass_fields__)),
-        settled=None if data["settled"] is None else states[data["settled"]],
+        placement=placement_obj,
+        settled=settled_state,
         captures=tuple(
             CaptureHashes(
                 _frame_from_dict(_req(capture, "primary", f"captures[{i}]"), context=f"captures[{i}].primary"),
@@ -1205,11 +1298,16 @@ def trace_from_dict(data: Any) -> Trace:
     if not isinstance(data, dict):
         raise ValueError(f"not a parity trace: expected a JSON object, got {type(data).__name__}")
     version = data.get("schema_version")
-    if version != TRACE_SCHEMA_VERSION:
+    if type(version) is not int or version != TRACE_SCHEMA_VERSION:
         raise ValueError(f"unsupported trace schema_version {version!r}; expected {TRACE_SCHEMA_VERSION}")
     missing = [key for key in _TRACE_KEYS if key not in data]
     if missing:
         raise ValueError(f"not a parity trace: missing {', '.join(repr(key) for key in missing)}")
+    for key in ("states", "actions", "captures"):
+        if not isinstance(data[key], (list, tuple)):
+            raise ValueError(
+                f"invalid parity trace: {key!r} must be a list or tuple, got {type(data[key]).__name__}"
+            )
     if not data["states"]:
         raise ValueError("not a parity trace: 'states' is empty (states[0] is the initial state)")
     try:
@@ -1259,7 +1357,9 @@ def write_trace(trace: Trace, path: str | Path) -> None:
 
 def read_trace(path: str | Path) -> Trace:
     """Read a trace written by :func:`write_trace`."""
-    return trace_from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+    return trace_from_dict(
+        json.loads(Path(path).read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+    )
 
 
 def fixture_name(scenario: str, seed: int) -> str:

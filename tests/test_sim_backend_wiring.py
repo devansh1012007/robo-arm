@@ -262,8 +262,8 @@ class SimFactoryTests(unittest.TestCase):
                     self.assertEqual(list(Path(tempdir).iterdir()), [])
 
     def test_label_comes_from_the_simulator_with_pybullet_defaults(self):
-        self.assertEqual(harness._simulator_label(SimpleNamespace()), "pybullet/Bullet")
-        self.assertEqual(harness._simulator_label(Mock()), "pybullet/Bullet")
+        self.assertEqual(harness._simulator_label(SimpleNamespace()), "pybullet/bullet")
+        self.assertEqual(harness._simulator_label(Mock()), "pybullet/bullet")
         self.assertEqual(harness._simulator_label(
             SimpleNamespace(backend="coppeliasim", physics_engine="mujoco")), "coppeliasim/mujoco")
 
@@ -288,7 +288,7 @@ class HarnessWiringTests(unittest.TestCase):
         self.assertIn("remote_api_version", manifest)
         for key in backends.SIMULATOR_METADATA_KEYS:
             self.assertEqual(summary[key], manifest[key])
-        self.assertIn("Simulation: pybullet/Bullet DIRECT", episode.stdout.getvalue())
+        self.assertIn("Simulation: pybullet/bullet DIRECT", episode.stdout.getvalue())
         self.assertIn("- Simulator: `pybullet` version=", markdown)
         episode.verify.assert_called_once()
 

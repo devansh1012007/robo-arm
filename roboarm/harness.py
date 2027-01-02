@@ -54,7 +54,7 @@ class _Tee:
     episode -- the harness's logging invariant) and flushes per write so
     the file is live-readable mid-episode, like ``events.jsonl``; the
     caller's stream keeps plain-print semantics, including propagating
-    its errors. ``console.log`` is unsanitized verbatim stdout by design
+    its errors. ``console.log`` is sanitized before writing
     (scope: Python stdout only -- stderr and native PyBullet output are
     not captured); file-first ordering means the artifact copy survives
     a broken-pipe caller stdout. ``fileno`` is deliberately not
@@ -65,10 +65,10 @@ class _Tee:
         self._streams = streams
 
     def write(self, text):
-        from .run_logging.sanitize import sanitize as _sanitize_log
-        safe_text = _sanitize_log(text) if isinstance(text, str) else text
         for stream in self._streams[1:]:  # artifact file(s)
             try:
+                from .run_logging.sanitize import sanitize as _sanitize_log
+                safe_text = _sanitize_log(text) if isinstance(text, str) else text
                 stream.write(safe_text)
                 stream.flush()
             except Exception:
@@ -518,16 +518,17 @@ def _observation_payload(observation) -> dict:
 def _simulator_label(sim) -> str:
     """``backend/engine`` as the constructed simulator reports it.
 
-    Alternative backends declare ``backend`` and ``physics_engine``; the
-    PyBullet ``TableSim`` declares neither, so the PyBullet defaults stand
-    in (design spec section 7.11: the startup print names backend + engine).
-    Only non-empty strings count, so a stand-in without the attributes --
-    or a ``Mock``, whose every attribute exists -- still yields a real label.
+    Alternative backends declare ``backend`` and ``physics_engine``; when
+    omitted, defaults to ``pybullet/bullet`` (matching
+    ``TableSim.physics_engine``; design spec section 7.11: the startup
+    print names backend + engine). Only non-empty strings count, so a
+    stand-in without the attributes -- or a ``Mock``, whose every
+    attribute exists -- still yields a real label.
     """
     def text(name: str, default: str) -> str:
         value = getattr(sim, name, None)
         return value if isinstance(value, str) and value else default
-    return f"{text('backend', 'pybullet')}/{text('physics_engine', 'Bullet')}"
+    return f"{text('backend', 'pybullet')}/{text('physics_engine', 'bullet')}"
 
 
 def run_episode(
@@ -711,7 +712,7 @@ def run_episode(
         _console_fh = None
         try:
             _console_fh = open(Path(logger_directory) / "console.log", "w",
-                               encoding="utf-8", buffering=1)
+                               encoding="utf-8", errors="replace", buffering=1)
         except Exception as exc:
             print(f"warning: console.log disabled for {logger_directory}: {exc}")
         if _console_fh is not None:
@@ -726,6 +727,7 @@ def run_episode(
     perception_total_s = 0.0
     inference_total_s = 0.0
     simulation_total_s = 0.0
+    episode_failed = False
     try:
         # Inside the episode try (#148): a start-print failure (e.g. a
         # broken-pipe caller stdout) must run the finally below, which
@@ -910,8 +912,21 @@ def run_episode(
                         force_single_next = True
                         replan = True
                         break
-                    distance = ((action.goal_xy_cm[0] - scene.goal_xy_cm[0]) ** 2 +
-                                (action.goal_xy_cm[1] - scene.goal_xy_cm[1]) ** 2) ** 0.5
+                    goal_xy = action.goal_xy_cm
+                    if (
+                        not isinstance(goal_xy, (tuple, list))
+                        or len(goal_xy) != 2
+                        or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in goal_xy)
+                    ):
+                        reject_turn(
+                            turn, action,
+                            f"completion claim must include a 2-element numeric goal_xy_cm; {expected_goal}",
+                        )
+                        force_single_next = True
+                        replan = True
+                        break
+                    distance = ((goal_xy[0] - scene.goal_xy_cm[0]) ** 2 +
+                                (goal_xy[1] - scene.goal_xy_cm[1]) ** 2) ** 0.5
                     if not (math.isfinite(distance) and distance <= STRICT_PLACEMENT_TOLERANCE_CM):
                         reject_turn(
                             turn, action,
@@ -1016,6 +1031,7 @@ def run_episode(
             reason += f"; last rejected decision: {last_recovery_feedback}"
         raise RuntimeError(reason)
     except BaseException as exc:
+        episode_failed = True
         outcome_kind = (
             "max_turns_exhausted"
             if isinstance(exc, RuntimeError) and str(exc).startswith("model did not complete within")
@@ -1034,18 +1050,24 @@ def run_episode(
         raise
     finally:
         # Nested finally (#96): the console tee is restored on every exit
-        # path even if sim.close() raises (the one unguarded call here).
+        # path even if sim.close() raises.
         try:
             try:
                 if sim is not None:
-                    sim.close()
+                    try:
+                        sim.close()
+                    except Exception as exc:
+                        if episode_failed:
+                            print(f"warning: simulator close failed during error cleanup: {exc}")
+                        else:
+                            raise
             finally:
                 try:
                     logger.close()
                 except Exception as exc:
                     print(f"warning: run artifact close failed: {exc}")
-            if logger_directory is not None:
-                print(f"run_artifacts={logger_directory}")
+                if logger_directory is not None:
+                    print(f"run_artifacts={logger_directory}")
         finally:
             _console_stack.close()
 

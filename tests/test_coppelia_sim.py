@@ -148,6 +148,7 @@ class _Const:
     intparam_dynamic_engine, intparam_program_full_version = 8, 39
     intparam_program_version, intparam_program_revision = 1, 30
     floatparam_simulation_time_step = 1
+    arrayparam_gravity = 0
     stringparam_application_path = 0
 
 
@@ -314,6 +315,7 @@ class _FakeSim:
         self._next_handle = 1
         self.state = _Const.simulation_stopped
         self.time, self.dt, self.stepping, self.engine = 0.0, 0.05, 0, 0
+        self.gravity = [0.0, 0.0, -9.81]
         self.int_params = {_Const.intparam_program_full_version: 4010000, _Const.intparam_program_version: 41000,
                            _Const.intparam_program_revision: 0}
         self.string_params = {_Const.stringparam_application_path: os.path.join(client.app_dir, "coppeliaSim")}
@@ -467,6 +469,16 @@ class _FakeSim:
 
     def getInt32Param(self, param):
         return self.engine if param == _Const.intparam_dynamic_engine else self.int_params[param]
+
+    def setArrayParam(self, param, value):
+        if param != _Const.arrayparam_gravity:
+            raise Exception("unknown array parameter")
+        self.gravity = [float(v) for v in value]
+
+    def getArrayParam(self, param):
+        if param != _Const.arrayparam_gravity:
+            raise Exception("unknown array parameter")
+        return list(self.gravity)
 
     def getStringParam(self, param):
         return self.string_params[param]

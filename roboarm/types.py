@@ -30,6 +30,9 @@ class CameraInfo:
     instance_colors: tuple[tuple[int, str], ...] = ()
 
     def __post_init__(self) -> None:
+        for field_name, value in (("width", self.width), ("height", self.height)):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"CameraInfo.{field_name} must be a positive int, got {value!r}")
         # Fail closed on a malformed map, mirroring ``perception``'s rejection
         # of unknown schemes: each entry is an (instance id, colour) tuple
         # pair with an int id (bool excluded) that names exactly one

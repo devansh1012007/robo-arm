@@ -22,7 +22,7 @@ from roboarm.constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from roboarm.harness import _Tee
 from roboarm.run_logging.session import RunLogger
 from roboarm.types import Action, CameraFrame, CameraInfo, Observation
-from tests.test_coppelia_sim import APP_DIR, DEFAULT_SCENE, FakeRemoteClient, _Const
+from tests.test_coppelia_sim import DEFAULT_SCENE, FakeRemoteClient, _Const
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -125,31 +125,53 @@ class PyBulletHardeningTests(unittest.TestCase):
 
 
 class CoppeliaHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="roboarm-audit-coppelia-")
+        self.app_dir = self._tmpdir.name
+        model = os.path.join(self.app_dir, cs.PANDA_MODEL_RELATIVE_PATH)
+        os.makedirs(os.path.dirname(model), exist_ok=True)
+        open(model, "wb").close()
+        open(os.path.join(self.app_dir, "coppeliaSim"), "wb").close()
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
     def test_build_sets_gravity_and_checks_engine_readback(self):
-        client = FakeRemoteClient(app_dir=APP_DIR)
-        gravity_calls = []
-        client.sim.arrayparam_gravity = 999
-        client.sim.setArrayParam = lambda param, val: gravity_calls.append((param, list(val)))
-        sim = cs.CoppeliaTableSim(DEFAULT_SCENE, gui=False, client=client, engine="mujoco")
-        try:
-            self.assertIn((999, [0.0, 0.0, -9.81]), gravity_calls)
-        finally:
-            sim.close()
+        with tempfile.TemporaryDirectory(prefix="roboarm-gravity-test-") as tmp:
+            model = os.path.join(tmp, cs.PANDA_MODEL_RELATIVE_PATH)
+            os.makedirs(os.path.dirname(model), exist_ok=True)
+            open(model, "wb").close()
+            open(os.path.join(tmp, "coppeliaSim"), "wb").close()
 
-        bad_client = FakeRemoteClient(app_dir=APP_DIR)
-        orig_get_int = bad_client.sim.getInt32Param
+            client = FakeRemoteClient(app_dir=tmp)
+            gravity_calls = []
+            orig_set_array = client.sim.setArrayParam
 
-        def wrong_engine(param):
-            if param == bad_client.sim.intparam_dynamic_engine:
-                return bad_client.sim.physics_bullet
-            return orig_get_int(param)
+            def record_gravity(param, val):
+                gravity_calls.append((param, list(val)))
+                orig_set_array(param, val)
 
-        bad_client.sim.getInt32Param = wrong_engine
-        with self.assertRaisesRegex(RuntimeError, "engine"):
-            cs.CoppeliaTableSim(DEFAULT_SCENE, gui=False, client=bad_client, engine="mujoco")
+            client.sim.setArrayParam = record_gravity
+            sim = cs.CoppeliaTableSim(DEFAULT_SCENE, gui=False, client=client, engine="mujoco")
+            try:
+                self.assertIn((client.sim.arrayparam_gravity, [0.0, 0.0, -9.81]), gravity_calls)
+            finally:
+                sim.close()
+
+            bad_client = FakeRemoteClient(app_dir=tmp)
+            orig_get_int = bad_client.sim.getInt32Param
+
+            def wrong_engine(param):
+                if param == bad_client.sim.intparam_dynamic_engine:
+                    return cs.ENGINES["bullet"]
+                return orig_get_int(param)
+
+            bad_client.sim.getInt32Param = wrong_engine
+            with self.assertRaisesRegex(RuntimeError, "engine"):
+                cs.CoppeliaTableSim(DEFAULT_SCENE, gui=False, client=bad_client, engine="mujoco")
 
     def test_session_close_clears_owned_client(self):
-        client = FakeRemoteClient(app_dir=APP_DIR)
+        client = FakeRemoteClient(app_dir=self.app_dir)
         session = cs._CoppeliaSession(client=None)
         session.client = client
         session._owns_client = True
@@ -166,7 +188,7 @@ class CoppeliaHardeningTests(unittest.TestCase):
         with patch.object(cs.os, "killpg", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "SIGKILL"):
                 session._terminate_proc()
-        self.assertIsNone(session._proc)
+        self.assertIs(session._proc, proc)
 
     def test_ik_setup_erases_environment_on_partial_failure(self):
         erased = []
@@ -181,7 +203,7 @@ class CoppeliaHardeningTests(unittest.TestCase):
             def eraseEnvironment(self, env):
                 erased.append(env)
 
-        session = cs._CoppeliaSession(client=FakeRemoteClient(app_dir=APP_DIR))
+        session = cs._CoppeliaSession(client=FakeRemoteClient(app_dir=self.app_dir))
         session.simIK = _FailingSimIK()
         with self.assertRaisesRegex(RuntimeError, "group failed"):
             session.ik_setup(1, 2, 3, [4, 5])
@@ -201,7 +223,7 @@ class CoppeliaHardeningTests(unittest.TestCase):
                 sim.close()
 
     def test_vision_image_and_depth_reject_non_positive_resolution(self):
-        client = FakeRemoteClient(app_dir=APP_DIR)
+        client = FakeRemoteClient(app_dir=self.app_dir)
         client.sim.getVisionSensorImg = lambda _h: (b"", [0, 0])
         client.sim.getVisionSensorDepth = lambda _h, _f: (b"", [0, 0])
         session = cs._CoppeliaSession(client=client)
@@ -212,7 +234,7 @@ class CoppeliaHardeningTests(unittest.TestCase):
             session.vision_depth(1)
 
     def test_contact_pairs_is_bounded_and_guards_short_tuples(self):
-        client = FakeRemoteClient(app_dir=APP_DIR)
+        client = FakeRemoteClient(app_dir=self.app_dir)
         client.sim.getContactInfo = lambda _all, _h, _idx: ([1], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
         session = cs._CoppeliaSession(client=client)
         session.connect()
@@ -226,7 +248,7 @@ class CoppeliaHardeningTests(unittest.TestCase):
             calls += 1
             return ([1, 2], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
 
-        client2 = FakeRemoteClient(app_dir=APP_DIR)
+        client2 = FakeRemoteClient(app_dir=self.app_dir)
         client2.sim.getContactInfo = runaway_contacts
         session2 = cs._CoppeliaSession(client=client2)
         session2.connect()

@@ -11,7 +11,8 @@ from pathlib import Path
 
 from benchmarks.converted.common import validate_image_model, write_golden_sidecars
 from benchmarks.live_evaluation import IMAGE_INPUT_MODALITY, run_live_matrix
-from roboarm.settings import MODEL
+from roboarm.backends import resolve_sim_backend
+from roboarm.settings import MODEL, SIM_BACKENDS
 from roboarm import verification
 
 
@@ -103,7 +104,8 @@ def run_case(case_id: str, *, seed: int = 0, variation_cm: float = 2.0,
              max_turns: int = 12, model_id: str = MODEL,
              include_image: bool = True,
              artifact_root: str | Path = "artifacts/libero-agentic",
-             episode_runner=None):
+             episode_runner=None,
+             sim_backend: str | None = None):
     """Run one translated case with RoboArm's LLM action loop and oracle."""
     if not include_image:
         raise ValueError("image input is required for VLA evaluation")
@@ -117,14 +119,17 @@ def run_case(case_id: str, *, seed: int = 0, variation_cm: float = 2.0,
         modality_by_model={label: modality},
         model_ids_by_label={label: model_id},
         variation_cm=variation_cm, max_turns=max_turns,
+        sim_backend=sim_backend,
     )
+    resolved = resolve_sim_backend(sim_backend)
+    scorer = "Bullet" if resolved == "pybullet" else resolved
     golden = {
         "case_id": case.case_id,
         "source_suite": case.suite,
         "source_task_id": case.source_task_id,
         "source_instruction": case.source_instruction,
         "official_libero_score": False,
-        "scorer": "RoboArm independent Bullet placement oracle",
+        "scorer": f"RoboArm independent {scorer} placement oracle",
         "expected_target_id": case.golden.target_id,
         "expected_goal_xy_cm": case.golden.goal_xy_cm,
         "requires_release": case.golden.requires_release,
@@ -146,6 +151,8 @@ def main() -> None:
                         help=f"image-capable model ID: configured default {MODEL!r} "
                              "or a current free catalog vision model")
     parser.add_argument("--artifact-root", type=Path, default=Path("artifacts/libero-agentic"))
+    parser.add_argument("--sim-backend", choices=list(SIM_BACKENDS), default=None,
+                        help="simulator backend (defaults to ROBOARM_SIM_BACKEND / pybullet)")
     args = parser.parse_args()
     if args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
         parser.error("--max-turns must be positive and --variation-cm must be in [0, 6]")
@@ -154,13 +161,16 @@ def main() -> None:
     except ValueError as exc:
         parser.error(str(exc))
     case = get_case(args.case)
+    resolved = resolve_sim_backend(args.sim_backend)
+    scorer = "Bullet" if resolved == "pybullet" else resolved
     print(f"translated_case={case.case_id} source_suite={case.suite} model={args.model}")
     print(f"source_instruction={case.source_instruction}")
     print(f"roboarm_instruction={case.adapted_instruction}")
-    print("score=RoboArm Bullet release/goal/table/stability oracle; not an official LIBERO score")
+    print(f"score=RoboArm {scorer} release/goal/table/stability oracle; not an official LIBERO score")
     report = run_case(args.case, seed=args.seed, variation_cm=args.variation_cm,
                       max_turns=args.max_turns, model_id=args.model,
-                      include_image=True, artifact_root=args.artifact_root)
+                      include_image=True, artifact_root=args.artifact_root,
+                      sim_backend=args.sim_backend)
     print(f"success_rate={report.success_rate_by_model}")
     print(f"episodes={len(report.episodes)} artifacts={args.artifact_root / report.run_id}")
 

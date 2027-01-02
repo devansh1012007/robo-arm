@@ -54,6 +54,7 @@ from dataclasses import dataclass, replace
 import functools
 import glob
 import math
+import numbers
 import os
 from pathlib import Path
 import shutil
@@ -74,7 +75,7 @@ from ...constants import (
     WORKSPACE_ORIGIN_M,
     WORKSPACE_WIDTH_CM,
 )
-from ...settings import COPPELIA_HOST_DEFAULT, COPPELIA_PORT_DEFAULT
+from ...settings import COPPELIA_HOST_DEFAULT, COPPELIA_PORT_DEFAULT, load_local_env
 from ..common import SimObject, _move_accepted, _orientation_error_deg
 from ...state import ObjectState, SimState
 from ...types import Action, ActionResult, CameraFrame, CameraInfo
@@ -442,7 +443,9 @@ class _CoppeliaSession:
 
     def __init__(self, client=None, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, *,
                  auto_launch: bool = False, coppelia_bin: str = ""):
-        self.host, self.port = host, int(port)
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            raise ValueError(f"port must be an int in 1..65535, got {port!r}")
+        self.host, self.port = host, port
         self.client = client
         self.auto_launch = bool(auto_launch)
         self.coppelia_bin = str(coppelia_bin)
@@ -485,7 +488,10 @@ class _CoppeliaSession:
                     )
                 time.sleep(AUTO_LAUNCH_POLL_INTERVAL_S)
         except BaseException:
-            self._terminate_proc()
+            try:
+                self._terminate_proc()
+            except Exception:
+                pass
             raise
         self._terminate_proc()
         raise RuntimeError(
@@ -498,8 +504,8 @@ class _CoppeliaSession:
         proc = self._proc
         if proc is None:
             return
-        self._proc = None
         if proc.poll() is not None:
+            self._proc = None
             return
         try:
             if hasattr(os, "killpg"):
@@ -507,9 +513,16 @@ class _CoppeliaSession:
             else:
                 proc.terminate()
         except ProcessLookupError:
+            try:
+                proc.wait(timeout=0)
+            except (subprocess.TimeoutExpired, ChildProcessError):
+                pass
+            if proc.poll() is not None:
+                self._proc = None
             return
         try:
             proc.wait(timeout=AUTO_LAUNCH_TERM_TIMEOUT_S)
+            self._proc = None
         except subprocess.TimeoutExpired:
             try:
                 if hasattr(os, "killpg"):
@@ -517,9 +530,16 @@ class _CoppeliaSession:
                 else:
                     proc.kill()
             except ProcessLookupError:
+                try:
+                    proc.wait(timeout=0)
+                except (subprocess.TimeoutExpired, ChildProcessError):
+                    pass
+                if proc.poll() is not None:
+                    self._proc = None
                 return
             try:
                 proc.wait(timeout=AUTO_LAUNCH_TERM_TIMEOUT_S)
+                self._proc = None
             except subprocess.TimeoutExpired as exc:
                 raise RuntimeError(
                     f"auto-launched CoppeliaSim pid {proc.pid} did not exit after SIGKILL"
@@ -671,8 +691,19 @@ class _CoppeliaSession:
     def set_gravity(self, gravity: tuple[float, float, float] = (0.0, 0.0, -9.81)) -> None:
         param = getattr(self.sim, "arrayparam_gravity", None)
         setter = getattr(self.sim, "setArrayParam", None)
-        if param is not None and callable(setter):
-            setter(param, [float(v) for v in gravity])
+        if param is None or not callable(setter):
+            raise RuntimeError(
+                "CoppeliaSim sim namespace does not expose arrayparam_gravity/setArrayParam; cannot configure gravity"
+            )
+        target = [float(v) for v in gravity]
+        setter(param, target)
+        getter = getattr(self.sim, "getArrayParam", None)
+        if callable(getter):
+            actual = [float(v) for v in getter(param)]
+            if len(actual) != len(target) or any(not math.isclose(a, t, abs_tol=1e-4) for a, t in zip(actual, target)):
+                raise RuntimeError(
+                    f"CoppeliaSim refused gravity {target!r} (active gravity {actual!r})"
+                )
 
     @_remote
     def program_version(self) -> tuple[int, int]:
@@ -876,6 +907,8 @@ class _CoppeliaSession:
         segmentation pixel-aligned with the PyBullet frames.
         """
         data, resolution = self.sim.getVisionSensorImg(int(handle))
+        if resolution is None or len(resolution) < 2:
+            raise RuntimeError(f"vision sensor {handle} returned invalid resolution {resolution!r}")
         width, height = int(resolution[0]), int(resolution[1])
         if width <= 0 or height <= 0:
             raise RuntimeError(f"vision sensor {handle} returned invalid resolution {width}x{height}")
@@ -888,6 +921,8 @@ class _CoppeliaSession:
     def vision_depth(self, handle: int) -> np.ndarray:
         """Planar camera-space depth in metres, ``(height, width)`` float32, row 0 at the top; background = far."""
         data, resolution = self.sim.getVisionSensorDepth(int(handle), 1)
+        if resolution is None or len(resolution) < 2:
+            raise RuntimeError(f"vision sensor {handle} returned invalid depth resolution {resolution!r}")
         width, height = int(resolution[0]), int(resolution[1])
         if width <= 0 or height <= 0:
             raise RuntimeError(f"vision sensor {handle} returned invalid depth resolution {width}x{height}")
@@ -908,7 +943,7 @@ class _CoppeliaSession:
             coll, _point, _force, _normal = self.sim.getContactInfo(self.sim.handle_all, int(handle), index)
             if not coll or coll[0] is None or int(coll[0]) < 0:
                 return pairs
-            if len(coll) < 2:
+            if len(coll) < 2 or coll[1] is None or int(coll[1]) < 0:
                 raise RuntimeError(f"getContactInfo returned malformed contact tuple {coll!r} at index {index}")
             pairs.append((int(coll[0]), int(coll[1])))
             index += 1
@@ -1053,6 +1088,9 @@ class _PyBulletShim:
         """
         shapes_a = self._contact_shapes(bodyA, linkIndexA)
         shapes_b = self._contact_shapes(bodyB, linkIndexB)
+        if not shapes_a and shapes_b:
+            shapes_a, shapes_b = shapes_b, []
+        seen: set[tuple[tuple[int, int], tuple[int, int]]] = set()
         points = []
         for shape in shapes_a:
             for first, second in self._session.contact_pairs(shape):
@@ -1061,6 +1099,12 @@ class _PyBulletShim:
                 shape_handle, other = (first, second) if first == shape else (second, first)
                 body_a, link_a = self._body_and_link(shape_handle)
                 body_b, link_b = self._body_and_link(other)
+                pair_a = (body_a, link_a)
+                pair_b = (body_b, link_b)
+                key = (pair_a, pair_b) if pair_a <= pair_b else (pair_b, pair_a)
+                if key in seen:
+                    continue
+                seen.add(key)
                 points.append((0, body_a, body_b, link_a, link_b, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),
                                (0.0, 0.0, 0.0), 0.0, 0.0, 0.0, (0.0, 0.0, 0.0), 0.0, (0.0, 0.0, 0.0)))
         return points
@@ -1257,7 +1301,8 @@ class CoppeliaTableSim:
             self._tracked.remove(int(handle))
 
     def _panda_model_path(self) -> str:
-        path = self._panda_model or os.environ.get(PANDA_MODEL_ENV, "")
+        load_local_env()
+        path = (self._panda_model or os.environ.get(PANDA_MODEL_ENV, "")).strip()
         if not path:
             app_path = self._session.string_param("stringparam_application_path")
             base = os.path.dirname(app_path) if os.path.isfile(app_path) else app_path
@@ -1429,15 +1474,18 @@ class CoppeliaTableSim:
         self._clock_origin_s = self._session.simulation_time()
 
     # -- stepping ---------------------------------------------------------------------
-    def _raw_steps(self, count: int) -> None:
+    def _raw_steps(self, count: int, *, _check_running: bool = True) -> None:
         """Trigger ``count`` remote simulation steps without touching the step clock."""
-        for _ in range(int(count)):
+        steps = int(count)
+        if _check_running and steps > 0 and not (self._session.simulation_state() & self._session.sim.simulation_advancing):
+            raise RuntimeError("CoppeliaSim simulation is not running; cannot step simulation")
+        for _ in range(steps):
             self._session.step()
 
-    def _step(self, count: int) -> None:
+    def _step(self, count: int, *, _check_running: bool = True) -> None:
         """Advance ``count`` physics steps of 1/240 s; the stepping choke point ``_advance``,
         the shim and the placement oracle's settle all go through (and it feeds ``step_count``)."""
-        self._raw_steps(count)
+        self._raw_steps(count, _check_running=_check_running)
         self.step_count += int(count)
 
     def _advance(self, seconds: float, stepper=None) -> int:
@@ -1446,14 +1494,22 @@ class CoppeliaTableSim:
         if seconds > 0 and not (self._session.simulation_state() & self._session.sim.simulation_advancing):
             raise RuntimeError("CoppeliaSim simulation is not running; cannot advance simulation clock")
         start = self._session.simulation_time()
+        last_time = start
         limit = int(seconds / TIME_STEP_S) + 40
         steps = 0
-        while self._session.simulation_time() - start < seconds - 1e-9 and steps < limit:
-            if not (self._session.simulation_state() & self._session.sim.simulation_advancing):
-                raise RuntimeError("CoppeliaSim simulation stopped while advancing")
-            stepper(1)
+        while last_time - start < seconds - 1e-9 and steps < limit:
+            if stepper in (self._step, self._raw_steps):
+                stepper(1, _check_running=False)
+            else:
+                stepper(1)
             steps += 1
-        if seconds > 0 and steps > 0 and self._session.simulation_time() <= start:
+            now = self._session.simulation_time()
+            if now <= last_time:
+                if not (self._session.simulation_state() & self._session.sim.simulation_advancing):
+                    raise RuntimeError("CoppeliaSim simulation stopped while advancing")
+                raise RuntimeError(f"CoppeliaSim simulation clock did not advance after step {steps}")
+            last_time = now
+        if seconds > 0 and steps > 0 and last_time <= start:
             raise RuntimeError(f"CoppeliaSim simulation clock did not advance after {steps} steps")
         return steps
 
@@ -1473,7 +1529,7 @@ class CoppeliaTableSim:
         the module docstring).
         """
         position, quaternion = self._session.object_pose(self.ee_link)
-        held_id = self.held.body_id if self.held is not None else None
+        held_id = int(self.held.body_id) if self.held is not None else None
         objects = []
         for obj in self.objects:
             obj_position, obj_quaternion = self.get_body_pose(obj.body_id)
@@ -1715,16 +1771,32 @@ class CoppeliaTableSim:
         orientation_error = math.inf
         for _round in range(self.move_max_rounds):
             joints = self._solve_ik(target, orientation)
-            if len(joints) >= len(self.arm_joints):
-                try:
-                    min_tip_cm = self._predicted_min_tip_z_above_table_cm(joints)
-                except Exception as exc:  # fail closed: the guard is a safety invariant
-                    return ActionResult(False, f"move rejected: fingertip clearance check failed "
-                                               f"({type(exc).__name__}: {exc})")
-                if min_tip_cm < self.min_tip_clearance_cm:
-                    return ActionResult(False,
-                        f"move rejected before execution: predicted fingertip height {min_tip_cm:.2f} cm "
-                        f"above the table (minimum {self.min_tip_clearance_cm:.2f} cm); increase z_cm")
+            if (
+                joints is None
+                or len(joints) < len(self.arm_joints)
+                or not all(
+                    isinstance(q, numbers.Real) and not isinstance(q, (bool, np.bool_)) and math.isfinite(float(q))
+                    for q in joints[:len(self.arm_joints)]
+                )
+            ):
+                return ActionResult(
+                    False,
+                    "move rejected before execution: IK returned incomplete or non-finite joint solution",
+                )
+            try:
+                min_tip_cm = self._predicted_min_tip_z_above_table_cm(joints)
+            except Exception as exc:  # fail closed: the guard is a safety invariant
+                return ActionResult(False, f"move rejected: fingertip clearance check failed "
+                                           f"({type(exc).__name__}: {exc})")
+            if not math.isfinite(min_tip_cm):
+                return ActionResult(
+                    False,
+                    f"move rejected before execution: predicted fingertip height is non-finite ({min_tip_cm!r})",
+                )
+            if min_tip_cm < self.min_tip_clearance_cm:
+                return ActionResult(False,
+                    f"move rejected before execution: predicted fingertip height {min_tip_cm:.2f} cm "
+                    f"above the table (minimum {self.min_tip_clearance_cm:.2f} cm); increase z_cm")
             for joint, q in zip(self.arm_joints, joints[:len(self.arm_joints)]):
                 self._session.set_joint_target(joint, q)
             prev_block_err_m = None
@@ -1749,7 +1821,7 @@ class CoppeliaTableSim:
             if prev_round_err_m is not None and (prev_round_err_m - error) * 100 < self.move_stall_cm:
                 break  # re-IK stopped helping -> reject below
             prev_round_err_m = error
-        if error > self.move_tolerance_m:
+        if not math.isfinite(error) or error > self.move_tolerance_m:
             return ActionResult(False, f"move failed: end-effector position error {error * 100:.1f} cm "
                                        f"exceeds 2.0 cm")
         return ActionResult(False, f"move failed: end-effector orientation error {orientation_error:.1f} deg "
@@ -1771,9 +1843,17 @@ class CoppeliaTableSim:
         """Rigidly carry ``obj`` through a force sensor parented to the hand; returns the sensor handle."""
         session = self._session
         sensor = session.create_force_sensor(track=self._track)
-        session.set_object_parent(sensor, self.hand, False)
-        session.set_object_position(sensor, GRASP_SENSOR_IN_HAND_M, self.hand)
-        session.set_object_parent(obj.body_id, sensor, True)
+        try:
+            session.set_object_parent(sensor, self.hand, False)
+            session.set_object_position(sensor, GRASP_SENSOR_IN_HAND_M, self.hand)
+            session.set_object_parent(obj.body_id, sensor, True)
+        except Exception:
+            try:
+                session.remove_objects([sensor])
+            except Exception:
+                pass
+            self._untrack(sensor)
+            raise
         self._attached_body_id = int(obj.body_id)
         return sensor
 

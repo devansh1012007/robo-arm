@@ -6,7 +6,12 @@ import math
 import random
 
 from .constants import CUBE_SIDE_CM, WORKSPACE_HEIGHT_CM, WORKSPACE_WIDTH_CM
-from .verification import CATALOG_PLACEMENT_TOLERANCE_CM, PLACEMENT_SETTLE_STEPS, verify_placement
+from .verification import (
+    CATALOG_PLACEMENT_TOLERANCE_CM,
+    PLACEMENT_SETTLE_STEPS,
+    _require_non_negative_finite,
+    verify_placement,
+)
 
 
 # Jitter-validity constants (spawn rules only; placement-success tolerances
@@ -100,7 +105,8 @@ def make_scenario(name: str = "two_object_sort", seed: int = 0, variation_cm: fl
     """
     if name not in _BASE:
         raise ValueError(f"unknown scenario {name!r}; choose from {', '.join(_BASE)}")
-    if not math.isfinite(variation_cm) or variation_cm < 0 or variation_cm > 6:
+    variation_cm = _require_non_negative_finite("variation_cm", variation_cm)
+    if variation_cm > 6:
         raise ValueError("variation_cm must be between 0 and 6")
     base = _base_scenario(name)
     if variation_cm == 0:
@@ -175,8 +181,7 @@ def evaluate_placement(sim, object_id: str, target_xy_cm: tuple[float, float],
     not comparable (see
     the ``verification.py`` module docstring).
     """
-    if isinstance(tolerance_cm, bool) or not isinstance(tolerance_cm, (int, float)) or not math.isfinite(tolerance_cm) or tolerance_cm < 0:
-        raise ValueError(f"tolerance_cm must be a finite non-negative number, got {tolerance_cm!r}")
+    tolerance_cm = _require_non_negative_finite("tolerance_cm", tolerance_cm)
     verified = verify_placement(sim, object_id, target_xy_cm, level="catalog",
                                 tolerance_cm=tolerance_cm, settle_steps=settle_steps)
     return PlacementEvaluation(object_id, target_xy_cm, verified.actual_xy_cm, verified.distance_cm,

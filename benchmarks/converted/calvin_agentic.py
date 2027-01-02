@@ -16,7 +16,7 @@ from typing import Callable, Iterable, Mapping
 
 from benchmarks.converted.common import validate_image_model, write_golden_sidecars
 from benchmarks.live_evaluation import IMAGE_INPUT_MODALITY, LiveMatrixReport, run_live_matrix
-from roboarm.settings import MODEL
+from roboarm.settings import MODEL, SIM_BACKENDS
 from roboarm import verification
 from roboarm.scenarios import make_scenario
 
@@ -111,6 +111,7 @@ def run_calvin_agentic_cases(
     max_turns: int = 12,
     include_image: bool = True,
     episode_runner: Callable[..., object] | None = None,
+    sim_backend: str | None = None,
 ) -> LiveMatrixReport:
     """Evaluate converted cases with the normal RoboArm live action loop.
 
@@ -156,6 +157,7 @@ def run_calvin_agentic_cases(
         model_ids_by_label={model_id: model_id},
         variation_cm=variation_cm,
         max_turns=max_turns,
+        sim_backend=sim_backend,
     )
     write_golden_sidecars(report, lambda episode: harness_gold(episode.scenario))
     return report
@@ -174,6 +176,8 @@ def main() -> None:
     parser.add_argument("--variation-cm", type=float, default=2.0)
     parser.add_argument("--max-turns", type=int, default=12)
     parser.add_argument("--artifact-root", default="artifacts/calvin-agentic")
+    parser.add_argument("--sim-backend", choices=list(SIM_BACKENDS), default=None,
+                        help="simulator backend (defaults to ROBOARM_SIM_BACKEND / pybullet)")
     args = parser.parse_args()
     if args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
         parser.error("--max-turns must be positive and --variation-cm in [0, 6]")
@@ -186,6 +190,7 @@ def main() -> None:
         seeds=(args.seed,), artifact_root=args.artifact_root,
         variation_cm=args.variation_cm, max_turns=args.max_turns,
         include_image=True,
+        sim_backend=args.sim_backend,
     )
     for episode in report.episodes:
         print(f"case={episode.scenario} model={episode.model_id} seed={episode.seed} "

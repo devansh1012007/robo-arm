@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 import math
+import numbers
+
+import numpy as np
 
 from ..common import SimObject, _move_accepted, _orientation_error_deg
 from .camera import BulletCamera
@@ -16,7 +19,7 @@ from ...constants import (
     WORKSPACE_WIDTH_CM,
 )
 from ...state import ObjectState, SimState
-from ...types import Action, ActionResult
+from ...types import Action, ActionResult, CameraFrame
 
 
 class TableSim:
@@ -205,22 +208,33 @@ class TableSim:
             error = math.inf
             orientation_error = math.inf
             for _round in range(self.move_max_rounds):
-                joints = p.calculateInverseKinematics(self.robot, self.ee_link, target, orientation, maxNumIterations=100, residualThreshold=1e-4, physicsClientId=self.client)
+                try:
+                    joints = p.calculateInverseKinematics(self.robot, self.ee_link, target, orientation, maxNumIterations=100, residualThreshold=1e-4, physicsClientId=self.client)
+                except (self.p.error, TypeError) as exc:
+                    return ActionResult(False, f"move rejected: IK failed ({type(exc).__name__}: {exc})")
+                if joints is None:
+                    return ActionResult(False, "move rejected: IK returned None")
                 if len(joints) < len(self.arm_joints):
                     return ActionResult(
                         False,
                         f"move rejected: IK returned {len(joints)} joints, expected at least {len(self.arm_joints)}",
                     )
-                if True:
-                    try:
-                        min_tip_cm = self._predicted_min_tip_z_above_table_cm(joints)
-                    except Exception as exc:  # fail closed: guard is a safety invariant
-                        return ActionResult(False, f"move rejected: fingertip clearance check failed ({type(exc).__name__}: {exc})")
-                    if min_tip_cm < self.min_tip_clearance_cm:
-                        return ActionResult(False,
-                            f"move rejected before execution: predicted fingertip height {min_tip_cm:.2f} cm "
-                            f"above the table (minimum {self.min_tip_clearance_cm:.2f} cm); increase z_cm")
-                for j, q in zip(self.arm_joints, joints[:7]):
+                if not all(
+                    isinstance(q, numbers.Real) and not isinstance(q, (bool, np.bool_)) and math.isfinite(float(q))
+                    for q in joints[:len(self.arm_joints)]
+                ):
+                    return ActionResult(False, "move rejected: IK returned non-finite joint values")
+                try:
+                    min_tip_cm = self._predicted_min_tip_z_above_table_cm(joints)
+                except Exception as exc:  # fail closed: guard is a safety invariant
+                    return ActionResult(False, f"move rejected: fingertip clearance check failed ({type(exc).__name__}: {exc})")
+                if not math.isfinite(min_tip_cm):
+                    return ActionResult(False, f"move rejected: predicted fingertip height is non-finite ({min_tip_cm!r} cm)")
+                if min_tip_cm < self.min_tip_clearance_cm:
+                    return ActionResult(False,
+                        f"move rejected before execution: predicted fingertip height {min_tip_cm:.2f} cm "
+                        f"above the table (minimum {self.min_tip_clearance_cm:.2f} cm); increase z_cm")
+                for j, q in zip(self.arm_joints, joints[:len(self.arm_joints)]):
                     p.setJointMotorControl2(self.robot, j, p.POSITION_CONTROL, targetPosition=q, force=120, maxVelocity=1.5, physicsClientId=self.client)
                 prev_block_err_m = None
                 for _block in range(self.move_settle_blocks):
@@ -245,7 +259,7 @@ class TableSim:
                 if prev_round_err_m is not None and (prev_round_err_m - error) * 100 < self.move_stall_cm:
                     break  # re-IK stopped helping -> reject below
                 prev_round_err_m = error
-            if error > self.move_tolerance_m:
+            if not math.isfinite(error) or error > self.move_tolerance_m:
                 return ActionResult(False, f"move failed: end-effector position error {error * 100:.1f} cm exceeds 2.0 cm")
             return ActionResult(False, f"move failed: end-effector orientation error {orientation_error:.1f} deg "
                                        f"exceeds {self.move_orientation_tolerance_deg:.1f} deg "
@@ -327,7 +341,7 @@ class TableSim:
         p = self.p
         link_state = p.getLinkState(self.robot, self.ee_link, computeForwardKinematics=True,
                                     physicsClientId=self.client)
-        held_id = self.held.body_id if self.held is not None else None
+        held_id = int(self.held.body_id) if self.held is not None else None
         objects = []
         for obj in self.objects:
             position, quaternion = self.get_body_pose(obj.body_id)
@@ -353,14 +367,20 @@ class TableSim:
             held_id=held_id,
         )
 
+    def _coerce_body_id(self, body_id: int) -> int:
+        if isinstance(body_id, (bool, np.bool_)) or not isinstance(body_id, numbers.Integral):
+            raise ValueError(f"unknown body_id {body_id!r}")
+        return int(body_id)
+
     def get_body_pose(self, body_id: int) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
         """World-frame ``(position_m, quaternion_xyzw)`` of a rigid body as plain floats.
 
         Raises ``ValueError`` naming the id when the backend knows no such body,
         so callers need not handle a backend-specific exception type.
         """
+        bid = self._coerce_body_id(body_id)
         try:
-            position, quaternion = self.p.getBasePositionAndOrientation(body_id, physicsClientId=self.client)
+            position, quaternion = self.p.getBasePositionAndOrientation(bid, physicsClientId=self.client)
         except self.p.error as exc:
             if not self.p.isConnected(self.client):
                 raise  # a different failure (simulator closed): keep the backend's own error
@@ -373,8 +393,9 @@ class TableSim:
         Raises ``ValueError`` naming the id when the backend knows no such body
         (same contract as :meth:`get_body_pose`).
         """
+        bid = self._coerce_body_id(body_id)
         try:
-            linear, angular = self.p.getBaseVelocity(body_id, physicsClientId=self.client)
+            linear, angular = self.p.getBaseVelocity(bid, physicsClientId=self.client)
         except self.p.error as exc:
             if not self.p.isConnected(self.client):
                 raise  # a different failure (simulator closed): keep the backend's own error
@@ -387,8 +408,9 @@ class TableSim:
         Raises ``ValueError`` naming the id when the backend knows no such body
         (same contract as :meth:`get_body_pose`).
         """
+        bid = self._coerce_body_id(body_id)
         try:
-            aabb_min, aabb_max = self.p.getAABB(body_id, -1, physicsClientId=self.client)
+            aabb_min, aabb_max = self.p.getAABB(bid, -1, physicsClientId=self.client)
         except self.p.error as exc:
             if not self.p.isConnected(self.client):
                 raise  # a different failure (simulator closed): keep the backend's own error
@@ -399,6 +421,13 @@ class TableSim:
     def grasp_constraint_active(self) -> bool:
         """True while the gripper holds an object through the grasp constraint."""
         return self._grasp_constraint is not None
+
+    def __enter__(self) -> TableSim:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.close()
+        return False
 
     def close(self):
         if self.p.isConnected(self.client):

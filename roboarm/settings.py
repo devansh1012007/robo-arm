@@ -196,6 +196,7 @@ class CoppeliaSettings:
     def __post_init__(self) -> None:
         if not isinstance(self.host, str) or not self.host.strip():
             raise ValueError(f"coppelia host must be a non-empty string, got {self.host!r}")
+        object.__setattr__(self, "host", self.host.strip())
         port = self.port
         if isinstance(port, bool) or not isinstance(port, int):
             raise ValueError(f"coppelia port must be an integer, got {self.port!r}")
@@ -204,7 +205,7 @@ class CoppeliaSettings:
                 f"coppelia port must be between 1 and {COPPELIA_PORT_UPPER_BOUND}, got {port!r}")
         # Case-insensitive: the value is normalised to the canonical
         # lower-case name, whichever spelling the caller or the environment used.
-        engine = self.engine.lower() if isinstance(self.engine, str) else self.engine
+        engine = self.engine.strip().lower() if isinstance(self.engine, str) else self.engine
         if engine not in COPPELIA_ENGINES:
             raise ValueError(f"coppelia engine must be one of {COPPELIA_ENGINES}, got {self.engine!r}")
         object.__setattr__(self, "engine", engine)
@@ -212,6 +213,7 @@ class CoppeliaSettings:
             raise ValueError(f"coppelia auto_launch must be a boolean, got {self.auto_launch!r}")
         if not isinstance(self.coppelia_bin, str):
             raise ValueError(f"coppelia bin must be a string, got {self.coppelia_bin!r}")
+        object.__setattr__(self, "coppelia_bin", self.coppelia_bin.strip())
 
 
 def _env_float(name: str, default: float) -> float:

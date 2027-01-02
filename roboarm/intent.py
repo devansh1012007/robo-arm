@@ -390,7 +390,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "The simulator independently verifies this completion claim against physics state. Completion claims are single actions.",
     ])
     image_frames = (frame, *auxiliary_frames)
-    summary_text = json.dumps(summary)
+    summary_text = json.dumps(summary, allow_nan=False)
     image_payloads = []
     image_refs = []
     if include_image:
@@ -470,7 +470,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "error": None,
         "callback_error": None,
     }
-    request = urllib.request.Request(BASE_URL.rstrip("/") + "/chat/completions", data=json.dumps(payload).encode(), headers={
+    request = urllib.request.Request(BASE_URL.rstrip("/") + "/chat/completions", data=json.dumps(payload, allow_nan=False).encode(), headers={
         "Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "roboarm-demo/1.0",
         "x-opencode-session": session_id or _SESSION_ID})
     request_started = time.perf_counter()
@@ -489,8 +489,9 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
                     request_trace["status_code"] = status if isinstance(status, int) else 200
                     raw_body = response.read()
                 try:
-                    body = json.loads(raw_body)
-                except json.JSONDecodeError as exc:
+                    raw_text = raw_body.decode("utf-8") if isinstance(raw_body, (bytes, bytearray)) else raw_body
+                    body = json.loads(raw_text, object_pairs_hook=_reject_duplicate_json_keys)
+                except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, ValueError, TypeError) as exc:
                     request_trace["attempt_records"].append(_attempt_record(
                         attempt + 1, attempt_started, "invalid_response",
                         request_trace["status_code"], f"{type(exc).__name__}: {exc}"))
@@ -604,7 +605,7 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         if len(actions) == 1:
             request_trace["parsed_action"] = asdict(actions[0])
         return actions
-    except (KeyError, TypeError, ValueError, IndexError) as exc:
+    except (KeyError, TypeError, ValueError, IndexError, RecursionError) as exc:
         request_trace["error"] = str(exc)
         raise InvalidModelActionError(f"model returned an invalid action: {exc}") from exc
     finally:

@@ -15,7 +15,8 @@ from typing import Any
 from roboarm.scenarios import make_scenario
 from benchmarks.converted.common import validate_image_model, write_golden_sidecars
 from benchmarks.live_evaluation import IMAGE_INPUT_MODALITY, run_live_matrix
-from roboarm.settings import MODEL
+from roboarm.backends import resolve_sim_backend
+from roboarm.settings import MODEL, SIM_BACKENDS
 from roboarm import verification
 
 
@@ -121,6 +122,7 @@ def run_case(
     artifact_root: str | Path = "artifacts/live-evaluation/simpler-surrogates",
     modality: str = IMAGE_INPUT_MODALITY,
     episode_runner=None,
+    sim_backend: str | None = None,
 ):
     """Run one converted case through RoboArm's live LLM-action harness.
 
@@ -138,6 +140,7 @@ def run_case(
         model_ids_by_label={model_id: model_id},
         variation_cm=variation_cm,
         max_turns=max_turns,
+        sim_backend=sim_backend,
     )
     write_golden_sidecars(report, lambda _episode: golden_answer(source_task_id))
     return report
@@ -155,6 +158,8 @@ def main() -> None:
     parser.add_argument("--variation-cm", type=float, default=2.0)
     parser.add_argument("--max-turns", type=int, default=12)
     parser.add_argument("--artifact-root", default="artifacts/live-evaluation/simpler-surrogates")
+    parser.add_argument("--sim-backend", choices=list(SIM_BACKENDS), default=None,
+                        help="simulator backend (defaults to ROBOARM_SIM_BACKEND / pybullet)")
     args = parser.parse_args()
     if args.max_turns < 1 or not 0 <= args.variation_cm <= 6:
         parser.error("--max-turns must be positive and --variation-cm must be in [0, 6]")
@@ -163,13 +168,16 @@ def main() -> None:
     except ValueError as exc:
         parser.error(str(exc))
     case = get_case(args.case)
+    resolved = resolve_sim_backend(args.sim_backend)
+    scorer = "Bullet" if resolved == "pybullet" else resolved
     print(f"translated_task={case.source_task_id} model={args.model}")
     print(f"prompt={case.prompt}")
-    print("score=RoboArm Bullet oracle; not an official SIMPLER score")
+    print(f"score=RoboArm {scorer} oracle; not an official SIMPLER score")
     report = run_case(
         args.case, model_id=args.model, seed=args.seed, variation_cm=args.variation_cm,
         max_turns=args.max_turns, artifact_root=args.artifact_root,
         modality=modality,
+        sim_backend=args.sim_backend,
     )
     for episode in report.episodes:
         print(f"success={episode.success} error={episode.error} artifact_dir={episode.artifact_dir}")

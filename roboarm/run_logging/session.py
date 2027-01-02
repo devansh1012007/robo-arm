@@ -364,8 +364,9 @@ class RunLogger:
         labelled = label_diagnostic(diagnostic)
         if labelled is not None:
             event["diagnostic_ground_truth"] = labelled
+        event_line = json.dumps(sanitize(event), sort_keys=True, default=json_default, allow_nan=False) + "\n"
+        self._events.write(event_line)
         self._event_count += 1
-        self._events.write(json.dumps(sanitize(event), sort_keys=True, default=json_default, allow_nan=False) + "\n")
         self._sync_events()
 
     def _sync_events(self) -> None:
@@ -451,7 +452,7 @@ class RunLogger:
             "sensor_file": sensor_file,
             "sensor_error": sensor_error,
         }
-        self._turn_images[int(turn)] = images
+        self._turn_images[_safe_int(turn)] = images
         if isinstance(frame_id, int):
             self._images_by_frame[frame_id] = images
         self._append("observation", turn, event_payload, diagnostic)
@@ -785,7 +786,6 @@ class RunLogger:
                timings: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if self._finished and self._summary is not None:
             return self._summary
-        self._finished = True
         if isinstance(error, BaseException):
             error_type = type(error).__name__
             error_message = str(error)
@@ -872,14 +872,14 @@ class RunLogger:
         # its finally, so the file exists here exactly when teed).
         if (self.directory / "console.log").is_file():
             summary["console_file"] = "console.log"
-        self._summary = sanitize(summary)
-        try:
-            self._append("episode_end", None, self._summary)
-            _write_json(self.directory / "summary.json", self._summary)
-            (self.directory / "summary.md").write_text(
-                self._render_summary_markdown(self._summary), encoding="utf-8")
-        finally:
-            self.close()
+        sanitized_summary = sanitize(summary)
+        _write_json(self.directory / "summary.json", sanitized_summary)
+        (self.directory / "summary.md").write_text(
+            self._render_summary_markdown(sanitized_summary), encoding="utf-8")
+        self._append("episode_end", None, sanitized_summary)
+        self._summary = sanitized_summary
+        self._finished = True
+        self.close()
         return self._summary
 
     def _cost_summary(self) -> dict[str, Any]:
