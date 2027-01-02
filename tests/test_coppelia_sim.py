@@ -13,7 +13,7 @@ and step accounting.  The scripted ``evaluate_scenario`` episodes run end to end
 """
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import math
 import os
@@ -164,6 +164,7 @@ class _Obj:
         self.float_params: dict[int, float] = {}
         self.mass, self.color, self.sizes = 0.0, (0.5, 0.5, 0.5), (0.0, 0.0, 0.0)
         self.joint_type, self.interval, self.joint_pos, self.joint_target = None, (0.0, 1.0), 0.0, 0.0
+        self.cyclic = False
         self.joint_vel, self.velocity, self.free_velocity_z = 0.0, (np.zeros(3), np.zeros(3)), 0.0
         self.explicit, self.render_mode, self.image, self.depth = 0, 0, None, None
         self.res, self.near, self.far, self.angle = (256, 256), 0.01, 1.0, math.pi / 2
@@ -186,7 +187,15 @@ class _Obj:
 
 
 class _FakeSimIK:
-    """Damped-least-squares IK over the fake's Panda chain; never writes the scene."""
+    """Damped-least-squares IK over the fake's Panda chain; never writes the scene.
+
+    Like simIK, every step respects the joints' intervals.  Two knobs reproduce the
+    application's limit-saturated branch: ``ik_saturate_from_current`` freezes joint 2 at its
+    lower and joint 7 at its upper interval end whenever the solve is seeded from the scene's
+    own joint positions (the home-seeded solve lands there on the application and stops short
+    of the target); ``ik_pin_joint7_upper`` freezes joint 7 at its upper end for every seed
+    (the remaining six joints still converge, on a branch that rides the limit).
+    """
     constraint_pose, handle_world, method_damped_least_squares = 1, -1, 0
     result_success = 0
 
@@ -234,6 +243,15 @@ class _FakeSimIK:
             about_z = np.array([[math.cos(angle), -math.sin(angle), 0], [math.sin(angle), math.cos(angle), 0], [0, 0, 1]])
             R_target = about_z @ R_target
         q = dict(self.env.q)
+        arm = self.env.joints
+        seeded_from_scene = all(abs(q[j] - sim.objects[j].joint_pos) < 1e-12 for j in arm)
+        frozen = set()
+        if knobs.get("ik_saturate_from_current") and seeded_from_scene:
+            frozen |= {arm[1], arm[6]}
+        if knobs.get("ik_pin_joint7_upper"):
+            frozen.add(arm[6])
+        for j in frozen:
+            q[j] = sim.objects[j].interval[1] if j == arm[6] else sim.objects[j].interval[0]
         _method, damping, max_iterations = self.env.calc
         for _ in range(max_iterations):
             T = self._tip(q)
@@ -241,13 +259,15 @@ class _FakeSimIK:
             if np.linalg.norm(error[:3]) < 1e-6 and np.linalg.norm(error[3:]) < 1e-5:
                 break
             J = np.zeros((6, len(q)))
-            for i, j in enumerate(self.env.joints):
+            for i, j in enumerate(arm):
                 frame = sim.fk(j, q)
                 J[:3, i] = np.cross(frame[:3, 2], T[:3, 3] - frame[:3, 3])
                 J[3:, i] = frame[:3, 2]
             dq = J.T @ np.linalg.solve(J @ J.T + damping ** 2 * np.eye(6), error)
-            for j, step in zip(self.env.joints, np.clip(dq, -0.3, 0.3)):
-                q[j] = float(np.clip(q[j] + step, -3.5, 3.5))
+            for j, step in zip(arm, np.clip(dq, -0.3, 0.3)):
+                if j not in frozen:
+                    lower, upper = sim.objects[j].interval
+                    q[j] = float(np.clip(q[j] + step, lower, upper))
         self.env.q = q
         T = self._tip(q)
         return 0, 0, [float(np.linalg.norm(p_target - T[:3, 3])), 0.0]
@@ -274,11 +294,16 @@ class _FakeSim:
     """The remote ``sim`` namespace over an in-memory scene."""
     # Panda joint origins of pybullet_data's franka_panda/panda.urdf ((xyz), roll about x): each
     # joint frame is the child link's frame and the next link rides on the joint's Rz(q) motion.
-    _PANDA_JOINT_ORIGINS = (((0.0, 0.0, 0.333), 0.0), ((0.0, 0.0, 0.0), -math.pi / 2),
+    # Like the native model, the chain hangs off the root (the centre of the base pedestal) with
+    # joint 2 at root + (0.0413, 0, 0.263) instead of the URDF's base + (0, 0, 0.333).
+    _PANDA_JOINT_ORIGINS = (((0.0413, 0.0, 0.263), 0.0), ((0.0, 0.0, 0.0), -math.pi / 2),
                             ((0.0, -0.316, 0.0), math.pi / 2), ((0.0825, 0.0, 0.0), math.pi / 2),
                             ((-0.0825, 0.384, 0.0), -math.pi / 2), ((0.0, 0.0, 0.0), math.pi / 2),
                             ((0.088, 0.0, 0.0), math.pi / 2))
     _PANDA_FLANGE_IN_LAST_JOINT = (0.0, 0.0, 0.107)   # panda_joint8 (fixed)
+    # Joint intervals of the native model: the real Panda's, tighter than the URDF's (read on 4.10.0 rev0).
+    _PANDA_JOINT_INTERVALS = ((-2.8973, 2.8973), (-1.7628, 1.7628), (-2.8973, 2.8973), (-3.0718, -0.0698),
+                              (-2.8973, 2.8973), (-0.0175, 3.7525), (-2.8973, 2.8973))
 
     def __init__(self, client):
         self._client = client
@@ -485,6 +510,7 @@ class _FakeSim:
             link = self._new(_Obj(_Const.object_shape_type, f"link{index + 1}_resp", parent))
             joint = _Obj(_Const.object_joint_type, f"joint{index + 1}", link, xyz, _euler_quat((roll, 0, 0)))
             joint.joint_type = _Const.joint_revolute
+            joint.interval = self._PANDA_JOINT_INTERVALS[index]
             parent = self._new(joint)
         self._new(_Obj(_Const.object_forcesensor_type, "connection", parent, self._PANDA_FLANGE_IN_LAST_JOINT))
         return root
@@ -535,7 +561,7 @@ class _FakeSim:
 
     def getJointInterval(self, handle):
         o = self._get(handle)
-        return False, [o.interval[0], o.interval[1] - o.interval[0]]
+        return o.cyclic, [o.interval[0], o.interval[1] - o.interval[0]]
 
     def setJointMode(self, handle, mode):
         self._get(handle).int_params["mode"] = mode
@@ -742,6 +768,8 @@ def _logged(namespace, prefix, client):
             client.calls.append((_name, args))
             key = f"{prefix}.{_name}"
             client.call_counts[key] = client.call_counts.get(key, 0) + 1
+            if key in client.fail_always:
+                raise client.fail_always[key]
             if key in client.fail_on:
                 raise client.fail_on.pop(key)
             if key in client.fail_on_nth and client.call_counts[key] == client.fail_on_nth[key]:
@@ -762,8 +790,9 @@ class FakeRemoteClient:
     """``RemoteAPIClient`` stand-in: ``require("sim")``/``require("simIK")`` return logged fakes.
 
     ``knobs`` inject behaviour: ``ik_position_bias_m``, ``ik_orientation_bias_deg``, ``ik_fail``,
-    ``converge_rate``, ``stop_delay_polls``.  ``fail_on`` maps a remote call name
-    (``"sim.getObjectPose"``) to an exception raised on its next call; ``fail_on_nth`` maps a
+    ``ik_saturate_from_current``, ``ik_pin_joint7_upper``, ``converge_rate``, ``stop_delay_polls``.
+    ``fail_on`` maps a remote call name (``"sim.getObjectPose"``) to an exception raised on its
+    next call; ``fail_always`` does the same on every call; ``fail_on_nth`` maps a
     call name to the 1-based ordinal of the call that fails instead (the build and the teardown
     both call ``sim.stopSimulation``, for example); ``timeout_on`` lists call names that raise a
     zmq-style receive timeout once.
@@ -772,6 +801,7 @@ class FakeRemoteClient:
     def __init__(self, *, app_dir=None, **knobs):
         self.knobs = knobs
         self.fail_on: dict[str, Exception] = {}
+        self.fail_always: dict[str, Exception] = {}
         self.fail_on_nth: dict[str, int] = {}
         self.scene_level_at_failure: set[int] = set()   # filled when a fail_on_nth injection fires
         self.timeout_on: list[str] = []
@@ -1020,6 +1050,19 @@ class SessionConnectTests(unittest.TestCase):
         self.assertFalse(session.open)
         self.assertIn("Exception: boom", session._describe(Exception("boom")))
 
+    def test_joint_interval_reads_limits_and_cyclic_joints(self):
+        client = FakeRemoteClient()
+        session = cs._CoppeliaSession(client)
+        session.connect()
+        finger = client.sim.createJoint(_Const.joint_prismatic, _Const.jointmode_dynamic, 0, [0.1, 0.02])
+        client.sim.setJointInterval(finger, False, [0.0, 0.04])
+        self.assertEqual(session.joint_interval(finger), (0.0, 0.04))
+        client.sim.objects[finger].cyclic = True
+        self.assertEqual(session.joint_interval(finger), (-math.inf, math.inf))
+        client.fail_on["sim.getJointInterval"] = Exception("no such joint")
+        with self.assertRaisesRegex(RuntimeError, "remote call joint_interval failed: Exception: no such joint"):
+            session.joint_interval(finger)
+
 
 # --------------------------------------------------------------------------------------
 # Construction, scene and lifecycle
@@ -1119,7 +1162,15 @@ class ConstructionTests(unittest.TestCase):
         self.assertNotIn("Script", [o.alias for o in fake.objects.values()])
         self.assertEqual(len(self.sim.arm_joints), 7)
         self.assertTrue(all(fake.objects[j].joint_type == _Const.joint_revolute for j in self.sim.arm_joints))
-        np.testing.assert_allclose(fake.world_pose(self.sim.robot)[0], (0.0, -0.40, TABLE_Z_M), atol=1e-12)
+        # The model's root (the centre of its base pedestal) sits 4.13 cm behind and 7 cm above the URDF
+        # base, so joint 2 lands where pybullet_data's panda.urdf puts it.
+        np.testing.assert_allclose(cs.ROBOT_ROOT_M, (-0.0413, -0.40, TABLE_Z_M + 0.070), atol=1e-12)
+        np.testing.assert_allclose(fake.world_pose(self.sim.robot)[0], cs.ROBOT_ROOT_M, atol=1e-12)
+        np.testing.assert_allclose(fake.world_pose(self.sim.arm_joints[1])[0], (0.0, -0.40, TABLE_Z_M + 0.333), atol=1e-9)
+        np.testing.assert_allclose(self.sim._joint_limits, _FakeSim._PANDA_JOINT_INTERVALS, atol=1e-9)
+        self.assertAlmostEqual(self.sim._limit_margin(cs.HOME_JOINTS), -2.3 + 3.0718)   # joint 4 is the closest to a limit
+        self.assertAlmostEqual(self.sim._limit_margin((-2.8973, 0.0, 0.0, -3.1416, 0.0, 0.0, 2.8973)), -3.1416 + 3.0718)
+        self.assertIsNone(self.sim._ik_solution)
         hand_pos, hand_quat = fake.world_pose(self.sim.hand)
         np.testing.assert_allclose(fake.world_pose(self.sim.ee_link)[0] - hand_pos,
                                    _quat_to_mat(hand_quat) @ np.array([0, 0, 0.105]), atol=1e-9)
@@ -1145,6 +1196,25 @@ class ConstructionTests(unittest.TestCase):
         np.testing.assert_allclose([fake.objects[j].joint_pos for j in self.sim.gripper_joints], (0.04, 0.04), atol=1e-6)
         self.assertEqual(self.sim.step_count, 0)
         self.assertAlmostEqual(fake.time, 0.25)
+
+    def test_home_settle_blocks_until_home_and_is_capped(self):
+        """The reset steps 0.25 s blocks until every arm joint is within 0.02 rad of HOME_JOINTS
+        (a slow controller needs a second block) and never longer than RESET_SETTLE_MAX_S."""
+        slow, client = _build(FakeRemoteClient(converge_rate=0.05))   # 0.046 of the initial error after one block
+        try:
+            self.assertAlmostEqual(client.sim.time, 0.5)               # joint 4: 2.3 * 0.95^60 = 0.106 rad -> one more block
+            self.assertLess(slow._home_error_rad(), cs.RESET_JOINT_TOLERANCE_RAD)
+            self.assertEqual(slow.step_count, 0)                       # reset steps stay off the clock
+            self.assertEqual(slow.read_state().sim_time_s, 0.0)
+        finally:
+            slow.close()
+        stuck, client = _build(FakeRemoteClient(converge_rate=0.0))  # a controller that never moves
+        try:
+            self.assertAlmostEqual(client.sim.time, cs.RESET_SETTLE_MAX_S)
+            self.assertEqual(cs.RESET_SETTLE_MAX_S, 3 * cs.RESET_SETTLE_S)
+            self.assertAlmostEqual(stuck._home_error_rad(), 2.3)      # joint 4 never left the model's default pose
+        finally:
+            stuck.close()
 
 
 class LifecycleTests(unittest.TestCase):
@@ -1454,6 +1524,24 @@ class SteppingTests(unittest.TestCase):
         self.assertTrue(self.sim.grasp_constraint_active)
         np.testing.assert_allclose(state.finger_positions, (0.0, 0.0), atol=1e-6)
 
+    def test_read_state_reports_the_ee_in_pybullet_convention(self):
+        """``ee_quaternion_xyzw`` is the EE dummy's orientation composed with a 180 degree turn
+        about the approach axis, so a reached target reads PyBullet's (1, 0, 0, 0); the move
+        gate keeps judging the dummy's own orientation."""
+        turn = cs.EE_PYBULLET_FRAME_QUATERNION
+        np.testing.assert_allclose(cs.quat_to_matrix(turn), np.diag([-1.0, -1.0, 1.0]), atol=1e-12)   # x -> -x, y -> -y, z -> z
+        home = self.sim.read_state()
+        raw = self.client.sim.world_pose(self.sim.ee_link)[1]
+        np.testing.assert_allclose(home.ee_quaternion_xyzw, cs.quaternion_multiply(raw, turn), atol=1e-12)
+        np.testing.assert_allclose(home.ee_position_m, self.sim._ee_pose()[0], atol=1e-12)   # position unchanged
+        self.sim.execute(Action("move", 35, 16, 15.6))
+        state = self.sim.read_state()
+        raw = self.client.sim.world_pose(self.sim.ee_link)[1]
+        np.testing.assert_allclose(cs.quat_to_matrix(raw), cs.quat_to_matrix(self.sim._orientation), atol=1e-6)
+        np.testing.assert_allclose(cs.quat_to_matrix(state.ee_quaternion_xyzw), cs.quat_to_matrix((1.0, 0.0, 0.0, 0.0)), atol=1e-6)
+        dot = abs(sum(a * b for a, b in zip(state.ee_quaternion_xyzw, (1.0, 0.0, 0.0, 0.0))))
+        self.assertLess(math.degrees(2.0 * math.acos(min(1.0, dot))), 0.01)
+
 
 # --------------------------------------------------------------------------------------
 # Cameras
@@ -1608,10 +1696,14 @@ class MoveTests(unittest.TestCase):
             self.assertTrue(result.accepted, result.detail)
 
     def test_guard_failure_is_a_closed_rejection(self):
-        self.client.fail_on["simIK.getObjectPose"] = Exception("ik world vanished")
+        # An IK world that cannot be read scores no candidate; the fingertip guard, which needs the
+        # same read, then reports it as a closed rejection (the failure is persistent, as an
+        # unreadable IK world is on the application).
+        self.client.fail_always["simIK.getObjectPose"] = Exception("ik world vanished")
         result = self.sim.execute(Action("move", 35, 16, 15))
         self.assertEqual(result, ActionResult(False, "move rejected: fingertip clearance check failed (RuntimeError: "
                                                      "CoppeliaSim remote call ik_tip_pose failed: Exception: ik world vanished)"))
+        self.assertEqual(_steps(self.client), 60)   # nothing was commanded
 
     def test_position_bias_exhausts_rounds_and_stalls(self):
         sim, client = _build(FakeRemoteClient(ik_position_bias_m=(0.03, 0.0, 0.0)))
@@ -1653,6 +1745,135 @@ class MoveTests(unittest.TestCase):
             result = sim.execute(Action("move", 35, 16, 15.6))
             self.assertTrue(result.accepted, result.detail)
             self.assertIn(_steps(client) - before, (360, 540))   # more than one 0.75 s block
+        finally:
+            sim.close()
+
+
+# --------------------------------------------------------------------------------------
+# IK rounds: several seeds, scored by FK error and joint-limit margin
+# --------------------------------------------------------------------------------------
+
+class IKSeedingTests(unittest.TestCase):
+    """A round solves from every seed and keeps the best :class:`IKCandidate`."""
+
+    def test_candidate_rank(self):
+        near = cs.IKCandidate((0.0,), 0.004, 0.5, math.radians(3), 1.0)      # converged, clear, little travel
+        far = cs.IKCandidate((0.0,), 0.002, 0.5, math.radians(30), 5.0)      # converged, clear, large travel
+        exact_saturated = cs.IKCandidate((0.0,), 0.002, 0.5, 0.0, 0.5)
+        inexact_clear = cs.IKCandidate((0.0,), 0.05, 1.0, math.radians(30), 1.0)
+        inexact_saturated = cs.IKCandidate((0.0,), 0.012, 1.0, 0.0, 2.0)
+        self.assertTrue(near.converged and near.clear_of_limits)
+        self.assertTrue(exact_saturated.converged and not exact_saturated.clear_of_limits)
+        self.assertFalse(inexact_clear.converged or inexact_saturated.clear_of_limits)
+        self.assertLess(near.rank, far.rank)                             # continuity: least travel wins, even against a larger margin
+        self.assertLess(replace(far, holding=True).rank, replace(near, holding=True).rank)   # holding an object: the widest margin wins instead
+        self.assertLess(replace(far, holding=True).rank, replace(exact_saturated, holding=True).rank)   # saturated still loses while holding
+        self.assertLess(near.rank, exact_saturated.rank)                 # a valid alternative rejects a saturated branch
+        self.assertLess(exact_saturated.rank, inexact_saturated.rank)     # converged (even saturated) beats not converged
+        self.assertLess(inexact_saturated.rank, inexact_clear.rank)       # not converged: FK error decides (the move gate's metric)
+        ten, twenty = math.radians(10), math.radians(20)
+        self.assertLess(cs.IKCandidate((), 0.001, 0.0, ten, 2.0).rank, cs.IKCandidate((), 0.002, 0.0, ten, 2.0).rank)   # then FK error
+        self.assertLess(cs.IKCandidate((), 0.001, 0.0, twenty, 2.0).rank, cs.IKCandidate((), 0.001, 0.0, ten, 2.0).rank)  # then margin
+        self.assertLess(cs.IKCandidate((), 0.03, 0.0, 0.0, 1.0).rank, cs.IKCandidate((), 0.03, 0.0, twenty, 5.0).rank)   # not converged: travel, then margin
+        # tolerance edges: 1 cm / 5 degrees still converged, 2 degrees still clear of the limits
+        edge = cs.IK_SOLVE_TOLERANCE_M, cs.IK_SOLVE_TOLERANCE_DEG, cs.IK_MIN_LIMIT_MARGIN_RAD
+        self.assertTrue(cs.IKCandidate((), *edge, 0.0).converged)
+        self.assertTrue(cs.IKCandidate((), 0.0, 0.0, cs.IK_MIN_LIMIT_MARGIN_RAD, 0.0).clear_of_limits)
+        self.assertFalse(cs.IKCandidate((), cs.IK_SOLVE_TOLERANCE_M * 1.01, 0.0, 1.0, 0.0).converged)
+        self.assertFalse(cs.IKCandidate((), 0.0, cs.IK_SOLVE_TOLERANCE_DEG * 1.01, 1.0, 0.0).converged)
+        self.assertFalse(cs.IKCandidate((), 0.0, 0.0, cs.IK_MIN_LIMIT_MARGIN_RAD * 0.99, 0.0).clear_of_limits)
+
+    def test_candidate_travel_is_measured_from_the_current_joints(self):
+        sim, client = _build()
+        try:
+            env, _group, ik_joints, _tip, _target = sim._ik
+            current = [client.simIK.getJointPosition(env, j) for j in ik_joints]
+            client.simIK.setJointPosition(env, ik_joints[0], current[0] + 0.1)
+            client.simIK.setJointPosition(env, ik_joints[3], current[3] - 0.2)
+            candidate = sim._ik_candidate(sim._ee_pose()[0], sim._orientation, current)
+            self.assertAlmostEqual(candidate.travel_rad, 0.3)
+            self.assertAlmostEqual(candidate.joints[0], current[0] + 0.1)
+            self.assertFalse(candidate.holding)   # nothing is held in this scene
+            client.fail_always["simIK.getObjectPose"] = Exception("gone")
+            self.assertIsNone(sim._ik_candidate(sim._ee_pose()[0], sim._orientation, current))
+        finally:
+            sim.close()
+
+    def test_seeds_are_current_previous_home_then_fixed_without_duplicates(self):
+        sim, _client = _build()
+        try:
+            current = [0.1] * 7
+            self.assertEqual(sim._ik_seeds(current), [[0.1] * 7, list(cs.HOME_JOINTS)] + [list(seed) for seed in cs.IK_SEEDS])
+            sim._ik_solution = (0.2,) * 7
+            self.assertEqual(sim._ik_seeds(current)[1], [0.2] * 7)                 # the previous accepted solution seeds second
+            self.assertEqual(sim._ik_seeds([0.2] * 7), [[0.2] * 7, list(cs.HOME_JOINTS)] + [list(s) for s in cs.IK_SEEDS])  # == current: once
+            sim._ik_solution = cs.HOME_JOINTS
+            self.assertEqual(len(sim._ik_seeds(current)), 2 + len(cs.IK_SEEDS))  # previous == HOME: once
+            self.assertEqual(len(cs.IK_SEEDS), 2)
+            for seed in cs.IK_SEEDS:   # every fixed seed lies inside the model's joint intervals
+                self.assertGreaterEqual(sim._limit_margin(seed), cs.IK_MIN_LIMIT_MARGIN_RAD)
+        finally:
+            sim.close()
+
+    def test_round_solves_from_every_seed_and_rejects_the_saturated_branch(self):
+        """Seeded from the scene the solve saturates (joints 2 and 7 at their limits, short of the
+        target); the round commands the exact solution a fixed seed converges to instead."""
+        client = FakeRemoteClient(ik_saturate_from_current=True)
+        sim, client = _build(client)
+        try:
+            self.assertTrue(all(abs(client.sim.objects[j].joint_pos - q) < 1e-6 for j, q in zip(sim.arm_joints, cs.HOME_JOINTS)))
+            seeds = sim._ik_seeds([client.sim.objects[j].joint_pos for j in sim.arm_joints])
+            before_solves, before_sets = len(client.calls_named("handleGroup")), len(client.calls_named("setJointPosition"))
+            result = sim.execute(Action("move", 35, 16, 15.6))
+            self.assertTrue(result.accepted, result.detail)
+            self.assertEqual(result.detail, "Panda arm reached target (position error 0.0 cm, orientation error 0.0 deg)")
+            self.assertEqual(len(client.calls_named("handleGroup")) - before_solves, len(seeds))   # one solve per seed
+            self.assertEqual(len(client.calls_named("setJointPosition")) - before_sets, 7 * (len(seeds) + 2))   # each seed, the winner, the guard's read
+            commanded = [client.sim.objects[j].joint_target for j in sim.arm_joints]
+            lower2, upper2 = client.sim.objects[sim.arm_joints[1]].interval
+            upper7 = client.sim.objects[sim.arm_joints[6]].interval[1]
+            self.assertGreater(commanded[1], lower2 + math.radians(2))      # not the saturated branch
+            self.assertLess(commanded[6], upper7 - math.radians(2))
+            self.assertEqual(sim._ik_solution, tuple(commanded))
+        finally:
+            sim.close()
+
+    def test_saturated_but_exact_solution_is_used_without_an_alternative(self):
+        """When every seed rides a limit but converges, the exact solution is commanded (the
+        gate judges the reached pose, not the margin)."""
+        sim, client = _build(FakeRemoteClient(ik_pin_joint7_upper=True))
+        try:
+            result = sim.execute(Action("move", 35, 16, 15.6))
+            self.assertTrue(result.accepted, result.detail)
+            commanded = [client.sim.objects[j].joint_target for j in sim.arm_joints]
+            self.assertAlmostEqual(commanded[6], client.sim.objects[sim.arm_joints[6]].interval[1])
+            self.assertAlmostEqual(sim._limit_margin(commanded), 0.0)
+        finally:
+            sim.close()
+
+    def test_previous_accepted_solution_seeds_the_next_move_and_a_reset_clears_it(self):
+        sim, client = _build()
+        try:
+            self.assertTrue(sim.execute(Action("move", 35, 16, 15.6)).accepted)
+            self.assertEqual(sim._ik_solution, tuple(client.sim.objects[j].joint_target for j in sim.arm_joints))
+            self.assertFalse(sim.execute(Action("move", 61, 20, 5)).accepted)   # a rejected move keeps the last solution
+            self.assertEqual(sim._ik_solution, tuple(client.sim.objects[j].joint_target for j in sim.arm_joints))
+            sim.reset()
+            self.assertIsNone(sim._ik_solution)
+        finally:
+            sim.close()
+
+    def test_unscored_round_returns_the_first_seed_for_the_guard_to_report(self):
+        """No candidate can be scored (the IK world is unreadable): the round yields the first
+        seed unsolved, and the fingertip guard's own read reports the failure."""
+        sim, client = _build()
+        try:
+            client.fail_always["simIK.getObjectPose"] = Exception("gone")
+            env, _group, ik_joints, _tip, _target = sim._ik
+            current = client.simIK.getJointPosition(env, ik_joints[0])
+            joints = sim._solve_ik(cs.workspace_target_m(35, 16, 15.6, sim.table_z), sim._orientation)
+            self.assertEqual(len(joints), 7)
+            self.assertEqual(joints[0], current)
         finally:
             sim.close()
 
@@ -1748,6 +1969,64 @@ class GraspTests(unittest.TestCase):
         self.sim._release_grasp()
         self.assertIsNone(self.sim._grasp_constraint)
         self.assertEqual(self.client.sim.objects[blue.body_id].parent, -1)
+
+    def _grasp_blue(self):
+        self.sim.execute(Action("move", 35, 16, 15.6))
+        self.sim.execute(Action("move", 35, 16, 5.6))
+        self.assertEqual(self.sim.execute(Action("gripper", state="closed")),
+                         ActionResult(True, "parallel jaw gripper closed"))
+        self.assertIs(self.sim.held, self.sim.objects[0])
+
+    def _recorded_moves(self):
+        """Wrap ``_move_to`` so every target it is asked to reach is recorded."""
+        targets, original = [], self.sim._move_to
+
+        def record(target, orientation):
+            targets.append(tuple(float(v) for v in target))
+            return original(target, orientation)
+
+        self.sim._move_to = record
+        return targets
+
+    def test_transport_while_holding_lifts_in_place_first(self):
+        """A move that raises the held object is split into an in-place lift (current EE x/y,
+        target z) and the lateral move, so the object never drags along the table."""
+        self._grasp_blue()
+        targets = self._recorded_moves()
+        result = self.sim.execute(Action("move", 54, 8, 15))
+        self.assertTrue(result.accepted, result.detail)
+        grasp = cs.workspace_target_m(35, 16, 5.6, TABLE_Z_M)
+        self.assertEqual(len(targets), 2)
+        np.testing.assert_allclose(targets[0], (grasp[0], grasp[1], cs.workspace_target_m(54, 8, 15, TABLE_Z_M)[2]), atol=1e-6)
+        np.testing.assert_allclose(targets[1], cs.workspace_target_m(54, 8, 15, TABLE_Z_M), atol=1e-6)
+
+    def test_descent_while_holding_is_not_split(self):
+        self._grasp_blue()
+        self.sim.execute(Action("move", 54, 8, 15))
+        targets = self._recorded_moves()
+        result = self.sim.execute(Action("move", 54, 8, 5.6))
+        self.assertTrue(result.accepted, result.detail)
+        self.assertEqual(len(targets), 1)
+        np.testing.assert_allclose(targets[0], cs.workspace_target_m(54, 8, 5.6, TABLE_Z_M), atol=1e-6)
+
+    def test_move_with_empty_gripper_is_not_split(self):
+        targets = self._recorded_moves()
+        self.assertTrue(self.sim.execute(Action("move", 35, 16, 15.6)).accepted)
+        self.assertEqual(len(targets), 1)
+
+    def test_failed_lift_fails_the_move_before_the_lateral_stage(self):
+        self._grasp_blue()
+        calls = []
+
+        def fail_lift(target, orientation):
+            calls.append(tuple(target))
+            return ActionResult(False, "move failed: end-effector position error 9.9 cm exceeds 2.0 cm")
+
+        self.sim._move_to = fail_lift
+        result = self.sim.execute(Action("move", 54, 8, 15))
+        self.assertEqual(result, ActionResult(False, "move failed: end-effector position error 9.9 cm exceeds 2.0 cm"))
+        self.assertEqual(len(calls), 1)
+        self.assertIs(self.sim.held, self.sim.objects[0])
 
 
 class ScriptedEpisodeTests(unittest.TestCase):
