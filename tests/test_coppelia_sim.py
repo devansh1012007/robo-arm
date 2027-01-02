@@ -26,6 +26,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, patch
+import warnings
 
 import numpy as np
 
@@ -1208,12 +1209,41 @@ class ConstructionTests(unittest.TestCase):
             self.assertEqual(slow.read_state().sim_time_s, 0.0)
         finally:
             slow.close()
-        stuck, client = _build(FakeRemoteClient(converge_rate=0.0))  # a controller that never moves
+        with self.assertWarnsRegex(RuntimeWarning, "did not settle at the home pose"):
+            stuck, client = _build(FakeRemoteClient(converge_rate=0.0))  # a controller that never moves
         try:
             self.assertAlmostEqual(client.sim.time, cs.RESET_SETTLE_MAX_S)
             self.assertEqual(cs.RESET_SETTLE_MAX_S, 3 * cs.RESET_SETTLE_S)
             self.assertAlmostEqual(stuck._home_error_rad(), 2.3)      # joint 4 never left the model's default pose
         finally:
+            stuck.close()
+
+    def test_home_settle_outcome_is_recorded_and_warns_once_per_build(self):
+        """Reaching home within the cap sets ``home_settle_converged`` and warns nothing.  Hitting
+        the cap keeps the build (the simulator is usable, the clock untouched), records ``False``
+        and emits one ``RuntimeWarning`` naming the residual joint error per build -- not per read."""
+        home_warning = (RuntimeWarning, "CoppeliaSim arm did not settle at the home pose within 0.75 s "
+                                        "(max joint error 2.3 rad)")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            settled, _client = _build(FakeRemoteClient(converge_rate=0.05))   # settles on the second block
+            stuck, client = _build(FakeRemoteClient(converge_rate=0.0))
+        try:
+            self.assertTrue(settled.home_settle_converged)
+            self.assertFalse(stuck.home_settle_converged)
+            self.assertEqual([(type(w.message), str(w.message)) for w in caught], [home_warning])
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                self.assertEqual(stuck.read_state().step_count, 0)   # a read never warns again
+                self.assertEqual(caught, [])
+                stuck.reset()                                       # every build judges the settle afresh
+                self.assertEqual([(type(w.message), str(w.message)) for w in caught], [home_warning])
+                client.knobs["converge_rate"] = 0.5                 # a controller that settles in one block
+                stuck.reset()
+                self.assertTrue(stuck.home_settle_converged)
+                self.assertEqual(len(caught), 1)                    # and a settled build adds none
+        finally:
+            settled.close()
             stuck.close()
 
 
@@ -1739,7 +1769,9 @@ class MoveTests(unittest.TestCase):
             sim.close()
 
     def test_slow_convergence_needs_a_second_block(self):
-        sim, client = _build(FakeRemoteClient(converge_rate=0.01))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)   # home does not settle either; irrelevant here
+            sim, client = _build(FakeRemoteClient(converge_rate=0.01))
         try:
             before = _steps(client)
             result = sim.execute(Action("move", 35, 16, 15.6))
@@ -2048,6 +2080,34 @@ class GraspTests(unittest.TestCase):
         self.assertIn("exceeds 2.0 cm", result.detail)
         # Arm never executed the lateral stage toward (54, 8)
         self.assertLess(abs(self.sim._ee_pose()[0][0] - grasp_xy[0]), 0.10)
+
+    def test_pure_vertical_lift_while_holding_is_one_move(self):
+        """A target (nearly) straight above the EE is not split into a lift and a second stage
+        aiming at the same point: the commanded move already is the lift, so it costs one settle
+        block like PyBullet (0.75 s, not 1.50 s).  A target further to the side still lifts in
+        place first."""
+        self._grasp_blue()
+        targets = self._recorded_moves()
+        before = _steps(self.client)
+        result = self.sim.execute(Action("move", 35, 16, 15))          # straight up by 9.4 cm
+        self.assertTrue(result.accepted, result.detail)
+        self.assertEqual(targets, [cs.workspace_target_m(35, 16, 15, TABLE_Z_M)])
+        self.assertEqual(_steps(self.client) - before, 180)
+        self.assertGreater(self.sim.get_body_pose(self.sim.objects[0].body_id)[0][2], TABLE_Z_M + 0.05)
+        before, targets[:] = _steps(self.client), []
+        result = self.sim.execute(Action("move", 35.2, 16.3, 20))      # 3.6 mm to the side, 5 cm up
+        self.assertTrue(result.accepted, result.detail)
+        self.assertEqual(targets, [cs.workspace_target_m(35.2, 16.3, 20, TABLE_Z_M)])
+        self.assertEqual(_steps(self.client) - before, 180)
+        before, targets[:] = _steps(self.client), []
+        result = self.sim.execute(Action("move", 36.2, 16.3, 25))      # 1 cm to the side, 5 cm up
+        self.assertTrue(result.accepted, result.detail)
+        goal = cs.workspace_target_m(36.2, 16.3, 25, TABLE_Z_M)
+        lift = cs.workspace_target_m(35.2, 16.3, 25, TABLE_Z_M)
+        self.assertEqual(len(targets), 2)
+        np.testing.assert_allclose(targets[0], (lift[0], lift[1], goal[2]), atol=1e-4)
+        np.testing.assert_allclose(targets[1], goal, atol=1e-4)
+        self.assertEqual(_steps(self.client) - before, 360)
 
 
 class ScriptedEpisodeTests(unittest.TestCase):

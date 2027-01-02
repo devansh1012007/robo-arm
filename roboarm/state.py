@@ -48,12 +48,17 @@ class SimState:
     no clock of its own). ``joint_positions_rad`` holds the seven arm joints
     in radians in ``sim.arm_joints`` order and ``finger_positions`` the finger
     joints in metres in ``sim.gripper_joints`` order. ``ee_position_m`` and
-    ``ee_quaternion_xyzw`` are the world-frame pose of ``sim.ee_link``; every
-    backend reports the orientation in the PyBullet backend's EE-link
-    convention (the ``panda_grasptarget`` frame), so the same reached move
-    target reads the same quaternion under either backend -- the CoppeliaSim
-    backend composes its EE dummy's orientation with a 180 degree rotation
-    about the approach axis (see ``roboarm.coppelia_sim``).
+    ``ee_quaternion_xyzw`` are the world-frame pose of ``sim.ee_link``. For any
+    move target reached through the IK, every backend reports the orientation
+    in the PyBullet backend's EE-link frame convention (the ``panda_grasptarget``
+    frame's axis directions), so the same reached target reads the same
+    quaternion under either backend -- the CoppeliaSim backend composes its EE
+    dummy's orientation with a 180 degree rotation about the approach axis (see
+    ``roboarm.coppelia_sim``). That composition aligns axis directions only:
+    the native model's joint zero conventions differ from the URDF's, so
+    ``joint_positions_rad`` and the orientation reported at the home pose are
+    NOT comparable across backends (the CoppeliaSim home pose is about 135
+    degrees from the PyBullet one).
     ``objects`` lists every scene object in ``sim.objects`` order and
     ``held_id`` is the ``body_id`` of the held object or ``None``.
     """

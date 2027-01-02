@@ -36,11 +36,17 @@ robot placement, the IK and the reported end-effector frame:
   moving the arm least from its current joints while the gripper is empty and taking the
   widest limit margin while an object is held (see :class:`IKCandidate`).
 * **EE frame.**  The EE dummy has the hand frame's orientation.  :meth:`CoppeliaTableSim.read_state`
-  reports ``ee_quaternion_xyzw`` in PyBullet's EE-link convention -- the EE dummy's
+  reports ``ee_quaternion_xyzw`` in PyBullet's EE-link frame convention -- the EE dummy's
   orientation composed with a 180 degree rotation about the approach axis
-  (:data:`EE_PYBULLET_FRAME_QUATERNION`) -- so a reached move target reads the same
-  orientation (1, 0, 0, 0) as the PyBullet backend's ``panda_grasptarget``.  Control,
-  the move gate and the fingertip guard keep using the EE dummy's own orientation.
+  (:data:`EE_PYBULLET_FRAME_QUATERNION`) -- at every pose reached through the IK, so a reached
+  move target reads the same orientation (1, 0, 0, 0) as the PyBullet backend's
+  ``panda_grasptarget``.  The composition only fixes the axis directions of the dummy's frame;
+  it does not make joint-space values comparable: the native model's joint zero conventions
+  differ from the URDF's, so ``HOME_JOINTS`` puts its wrist about 45 degrees off PyBullet's and
+  the home-pose quaternion is about 135 degrees from the PyBullet backend's (measured on
+  4.10.0 rev0).  ``joint_positions_rad`` and the home-pose orientation are therefore
+  backend-specific; only a reached pose's ``ee_quaternion_xyzw`` is.  Control, the move gate
+  and the fingertip guard keep using the EE dummy's own orientation.
 """
 from __future__ import annotations
 
@@ -50,6 +56,7 @@ import math
 import os
 import socket
 import time
+import warnings
 
 import numpy as np
 
@@ -77,7 +84,9 @@ INSTALL_HINT = ("Install requirements-coppelia.txt (coppeliasim-zmqremoteapi-cli
 
 ENGINES = {"mujoco": 4, "bullet": 0}   # lower-case canonical names -> raw sim.intparam_dynamic_engine values (4.10.0 rev0)
 TIME_STEP_S = 1 / 240
-HOME_JOINTS = (0.0, -0.5, 0.0, -2.3, 0.0, 1.8, 0.8)   # TableSim._reset_arm initial pose
+HOME_JOINTS = (0.0, -0.5, 0.0, -2.3, 0.0, 1.8, 0.8)   # TableSim._reset_arm initial pose; the same joint
+                                                       # vector as PyBullet's, NOT the same wrist orientation
+                                                       # (the native model's joint zeros differ from the URDF's)
 ARM_MAX_FORCE_N = 120.0
 FINGER_MAX_FORCE_N = 40.0
 GRIPPER_OPEN_M = 0.04
@@ -86,7 +95,8 @@ RESET_SETTLE_S = 0.25       # TableSim._reset_arm steps 60 x 1/240 s: one home-s
 RESET_SETTLE_MAX_S = 0.75   # the home pose is settled in blocks for at most this long
 RESET_JOINT_TOLERANCE_RAD = 0.02   # home is reached when every arm joint is this close to HOME_JOINTS
 MOVE_BLOCK_S = 0.75         # TableSim move settle block: 180 steps
-LIFT_FIRST_MIN_RISE_M = 0.01   # a move while holding that raises the EE by at least this lifts in place first
+LIFT_FIRST_MIN_RISE_M = 0.01   # a move while holding that raises the EE by at least this lifts in place first ...
+LIFT_FIRST_MIN_LATERAL_M = 0.005   # ... unless the target is (nearly) straight above the EE: that move already is the lift
 GRIPPER_SETTLE_S = 0.5      # TableSim gripper settle: 120 steps
 IK_METHOD = "method_damped_least_squares"
 IK_DAMPING = 0.1
@@ -994,11 +1004,18 @@ class CoppeliaTableSim:
       mirror ``TableSim`` (``step_count`` counts the steps taken through ``_step`` -- the
       single stepping path used by ``_advance``, the ``p`` shim and the placement oracle --
       and ``sim_time_s`` is the application clock since the arm reset); ``ee_quaternion_xyzw``
-      is reported in PyBullet's EE-link convention (see the module docstring) while the
-      move gate and the fingertip guard judge the EE dummy's own orientation;
-    * every IK round solves from several seeds and keeps the candidate with the smallest
-      FK error that stays clear of the joint limits (:class:`IKCandidate`), because a solve
-      seeded only from the current joints saturates at the limits for most catalog targets;
+      follows PyBullet's EE-link frame convention at every pose reached through the IK, but
+      not at the home pose, and ``joint_positions_rad`` is the native model's (see the module
+      docstring), while the move gate and the fingertip guard judge the EE dummy's own
+      orientation;
+    * every IK round solves from several seeds and keeps the best candidate by
+      :attr:`IKCandidate.rank` -- a converged candidate clear of the joint limits, then the
+      least joint travel with an empty gripper or the widest limit margin while holding, the
+      FK error last -- because a solve seeded only from the current joints saturates at the
+      limits for most catalog targets;
+    * ``home_settle_converged`` records whether the arm reset reached ``HOME_JOINTS`` within
+      ``RESET_JOINT_TOLERANCE_RAD`` before the ``RESET_SETTLE_MAX_S`` cap; when it did not,
+      the build still proceeds and a ``RuntimeWarning`` names the residual joint error;
     * ``reset()`` rebuilds the scene; ``close()`` removes exactly the handles this instance
       created (the gripper rig's included), leaves the rest of the application's scene alone,
       and can be repeated after a failed cleanup.
@@ -1039,6 +1056,7 @@ class CoppeliaTableSim:
         self.simulator_version: str | None = None   # e.g. "4.10.0 rev0", read from the application
         self.step_count = 0
         self._clock_origin_s = 0.0         # app clock reading when the arm reset finished
+        self.home_settle_converged = False   # set by _reset_arm: every arm joint within RESET_JOINT_TOLERANCE_RAD of HOME_JOINTS
         self.robot = None
         self.ee_link = None
         self.arm_joints: list[int] = []
@@ -1218,8 +1236,11 @@ class CoppeliaTableSim:
         steps ``RESET_SETTLE_S`` blocks until every arm joint is within
         ``RESET_JOINT_TOLERANCE_RAD`` of ``HOME_JOINTS`` and at most ``RESET_SETTLE_MAX_S``
         (the model's position controller needed about 0.5 s in practice; 0.25 s left joint 4
-        0.23 rad short).  Like ``TableSim._reset_arm``, the reset steps bypass the
-        ``step_count`` clock, so a fresh simulator reports 0 steps and ``sim_time_s`` 0.
+        0.23 rad short).  Hitting the cap does not fail the build: the outcome is recorded
+        in ``home_settle_converged`` and, when the arm did not settle, a ``RuntimeWarning``
+        names the residual error once per build.  Like ``TableSim._reset_arm``, the reset
+        steps bypass the ``step_count`` clock, so a fresh simulator reports 0 steps and
+        ``sim_time_s`` 0.
         """
         for joint, q in zip(self.arm_joints, HOME_JOINTS):
             self._session.set_joint_target(joint, q)
@@ -1229,8 +1250,13 @@ class CoppeliaTableSim:
         while True:
             self._advance(RESET_SETTLE_S, self._raw_steps)
             settled_s += RESET_SETTLE_S
-            if self._home_error_rad() < RESET_JOINT_TOLERANCE_RAD or settled_s >= RESET_SETTLE_MAX_S - 1e-9:
+            error = self._home_error_rad()
+            if error < RESET_JOINT_TOLERANCE_RAD or settled_s >= RESET_SETTLE_MAX_S - 1e-9:
                 break
+        self.home_settle_converged = error < RESET_JOINT_TOLERANCE_RAD
+        if not self.home_settle_converged:
+            warnings.warn(f"CoppeliaSim arm did not settle at the home pose within {RESET_SETTLE_MAX_S:g} s "
+                          f"(max joint error {error:.3g} rad)", RuntimeWarning)
         self.step_count = 0
         self._clock_origin_s = self._session.simulation_time()
 
@@ -1265,9 +1291,12 @@ class CoppeliaTableSim:
         ``sim_time_s`` is the application's simulation clock (``sim.getSimulationTime()``)
         measured from the end of the arm reset, and ``step_count`` the steps taken through
         ``_step`` since then.  Poses and velocities are world-frame, JSON-plain tuples.
-        ``ee_quaternion_xyzw`` is the EE dummy's orientation in PyBullet's EE-link
-        convention: composed with a 180 degree rotation about the approach axis, so a
-        reached move target reads (1, 0, 0, 0) exactly like the PyBullet backend.
+        ``ee_quaternion_xyzw`` is the EE dummy's orientation composed with a 180 degree
+        rotation about the approach axis, which expresses it in PyBullet's EE-link frame
+        convention at every pose reached through the IK: a reached move target reads
+        (1, 0, 0, 0) exactly like the PyBullet backend.  At the home pose it is not
+        comparable with the PyBullet backend's (the two models' joint zeros differ; see
+        the module docstring).
         """
         position, quaternion = self._session.object_pose(self.ee_link)
         held_id = self.held.body_id if self.held is not None else None
@@ -1468,9 +1497,9 @@ class CoppeliaTableSim:
         return ActionResult(False, "unknown or malformed action")
 
     def _lift_before_transport(self, target) -> tuple[float, float, float] | None:
-        """While an object is held, a move that also raises the end-effector is executed as an
-        in-place lift to the target height first: ``(current EE x, current EE y, target z)``,
-        else ``None``.
+        """While an object is held, a move that raises the end-effector and moves it sideways
+        is executed as an in-place lift to the target height first: ``(current EE x, current EE
+        y, target z)``, else ``None``.
 
         The arm moves in joint space between IK solutions, and with the object rigidly attached
         a lateral move from a grasp pose can start by dragging it along the table; on MuJoCo the
@@ -1479,11 +1508,15 @@ class CoppeliaTableSim:
         move otherwise succeeding).  Lifting clear of the table first costs one extra settle
         per transport.  Descents and moves with an empty gripper are not split, so PyBullet's
         action semantics (one target, one acceptance gate) are unchanged: the lift target is
-        judged by the same gate, and a failed lift fails the move with the same detail strings."""
+        judged by the same gate, and a failed lift fails the move with the same detail strings.
+        A target (nearly) straight above the end-effector (lateral offset below
+        ``LIFT_FIRST_MIN_LATERAL_M``) is not split either: the commanded move already is the
+        lift, so the separate stage would only settle twice (1.50 s instead of 0.75 s)."""
         if self.held is None:
             return None
         position, _quaternion = self._ee_pose()
-        if target[2] - position[2] < LIFT_FIRST_MIN_RISE_M:
+        if (target[2] - position[2] < LIFT_FIRST_MIN_RISE_M
+                or math.hypot(target[0] - position[0], target[1] - position[1]) < LIFT_FIRST_MIN_LATERAL_M):
             return None
         return (position[0], position[1], target[2])
 
