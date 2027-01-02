@@ -270,9 +270,16 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "visible_px": getattr(o, "visible_px", 0),
         "depth_valid_fraction": round(getattr(o, "depth_valid_fraction", 1.0), 2),
         "median_surface_cm": _summary_median_surface_cm(o)} for o in observation.objects]
+    seg_scheme = getattr(frame.camera, "segmentation_scheme", "pybullet_body_link")
+    if seg_scheme == "pybullet_body_link":
+        seg_desc = "PyBullet body IDs; -1 background"
+    elif seg_scheme == "coded_handle":
+        seg_desc = "CoppeliaSim coded object handles; 16777215 background"
+    else:
+        seg_desc = f"{seg_scheme} segmentation IDs"
     camera = {"frame_id": frame.frame_id, "captured_at": frame.captured_at,
         "width_px": frame.camera.width, "height_px": frame.camera.height,
-        "depth_units": "metres camera-space Z", "segmentation_ids": "PyBullet body IDs; -1 background",
+        "depth_units": "metres camera-space Z", "segmentation_ids": seg_desc,
         "eye_m": frame.camera.eye_m, "target_m": frame.camera.target_m,
         "near_m": frame.camera.near_m, "far_m": frame.camera.far_m}
     auxiliary_frames = tuple(getattr(frame, "auxiliary_frames", ()))

@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 import numpy as np
 
 from roboarm.backends import resolve_sim_backend, simulator_metadata
+from roboarm.intent import PROMPT_VERSION
 from roboarm.run_logging.chat_history import (
     reasoning_format,
     reasoning_present,
@@ -518,7 +519,7 @@ def run_live_matrix(
                         "variation_cm": variation_cm,
                         "max_turns": max_turns,
                         "structured_output": structured.get(model, True),
-                        "prompt_version": "bounded-rgbd-next-action-v5",
+                        "prompt_version": PROMPT_VERSION,
                         "endpoint_host": urlparse(endpoint).hostname,
                         "git_revision": _git_revision(),
                         "versions": python_packages,
@@ -644,11 +645,10 @@ def _matrix_estimate(*, model_count, scenario_count, seed_count, max_turns, poli
 def main() -> None:
     """Paired image-conditioned pilot using catalog-discovered free vision models."""
     from benchmarks.model_catalog import ModelCandidate, discover_free_models
-    from roboarm.scenarios import make_scenario
+    from roboarm.scenarios import make_scenario, scenario_names
 
     parser = argparse.ArgumentParser(description="Paired live OpenCode Go model evaluation in RoboArm")
-    parser.add_argument("--scenario", action="append", choices=("two_object_sort", "four_object_clutter", "tall_and_short",
-                        "occluded_pair", "edge_to_edge", "dense_cluster", "height_variety"),
+    parser.add_argument("--scenario", action="append", choices=scenario_names(),
                         help="scenario to evaluate; repeat as needed")
     parser.add_argument("--repeats", type=int, default=3,
                         help="number of paired seeds per scenario (default: 3)")
@@ -751,10 +751,7 @@ def main() -> None:
             structured[model_id] = candidate.structured_output
             prices[model_id] = (candidate.input_price, candidate.output_price)
 
-    scenarios = tuple(args.scenario or (
-        "two_object_sort", "four_object_clutter", "tall_and_short", "occluded_pair",
-        "edge_to_edge", "dense_cluster", "height_variety",
-    ))
+    scenarios = tuple(args.scenario or scenario_names())
     seeds = tuple(range(args.seed_start, args.seed_start + args.repeats))
     policy = model_request_policy()
     estimate = _matrix_estimate(

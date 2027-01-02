@@ -12,6 +12,7 @@ from pathlib import Path
 from benchmarks.converted.common import validate_image_model, write_golden_sidecars
 from benchmarks.live_evaluation import IMAGE_INPUT_MODALITY, run_live_matrix
 from roboarm.settings import MODEL
+from roboarm.verification import STRICT_PLACEMENT_TOLERANCE_CM
 
 
 @dataclass(frozen=True)
@@ -23,7 +24,7 @@ class RoboArmGolden:
     requires_release: bool = True
     requires_on_table: bool = True
     requires_stationary: bool = True
-    tolerance_cm: float = 3.0
+    tolerance_cm: float = STRICT_PLACEMENT_TOLERANCE_CM
 
 
 @dataclass(frozen=True)

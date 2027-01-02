@@ -1312,7 +1312,7 @@ class ParityCliTests(unittest.TestCase):
             self.assertIn("unique integers", message)
             message = self.assert_exits(["record", "--scenario", "two_object_sort", "--seed", "0", "--out", out,
                                          "--engine", "ODE"], 2)
-            self.assertIn("invalid choice: 'ode' (choose from mujoco, bullet)", message)
+            self.assertRegex(message, r"invalid choice: 'ode' \(choose from '?mujoco'?, '?bullet'?\)")
             message = self.assert_exits(["compare", "--reference", str(Path(tempdir) / "missing.json"),
                                          "--candidate", str(Path(tempdir) / "missing.json")], 2)
             self.assertIn("No such file or directory", message)

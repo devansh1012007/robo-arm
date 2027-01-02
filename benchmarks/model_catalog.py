@@ -11,8 +11,7 @@ import json
 import urllib.request
 import warnings
 
-
-CATALOG_URL = "https://opencode.ai/inference/go/v1/models"
+from roboarm.settings import CATALOG_URL
 
 
 @dataclass(frozen=True)

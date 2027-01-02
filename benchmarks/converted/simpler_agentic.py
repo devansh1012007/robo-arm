@@ -16,6 +16,7 @@ from roboarm.scenarios import make_scenario
 from benchmarks.converted.common import validate_image_model, write_golden_sidecars
 from benchmarks.live_evaluation import IMAGE_INPUT_MODALITY, run_live_matrix
 from roboarm.settings import MODEL
+from roboarm.verification import STRICT_PLACEMENT_TOLERANCE_CM
 
 
 @dataclass(frozen=True)
@@ -105,7 +106,7 @@ def golden_answer(source_task_id: str) -> dict[str, Any]:
         "must_be_released": True,
         "must_be_on_table": True,
         "must_be_stationary": True,
-        "max_goal_distance_cm": 3.0,
+        "max_goal_distance_cm": STRICT_PLACEMENT_TOLERANCE_CM,
         "conversion_note": case.conversion_note,
     }
 

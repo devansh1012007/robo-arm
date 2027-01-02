@@ -81,7 +81,7 @@ def run(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the RoboArm simulation and modular agentic harness")
     parser.add_argument("task", nargs="?", default="pick up the blue cube and place it near x=54 cm, y=8 cm")
-    parser.add_argument("--gui", action="store_true", help="show the PyBullet 3D workspace window")
+    parser.add_argument("--gui", action="store_true", help="show the simulator 3D workspace window")
     parser.add_argument("--max-turns", type=int, default=24)
     parser.add_argument("--scenario", choices=scenario_names(), default="two_object_sort")
     parser.add_argument("--seed", type=int, default=0)
