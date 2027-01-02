@@ -1,6 +1,8 @@
+import io
 import json
 import sys
 import unittest
+from contextlib import redirect_stderr
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -9,13 +11,12 @@ import numpy as np
 from benchmarks import live_evaluation, model_catalog
 from benchmarks.converted import calvin_agentic, libero_agentic, simpler_agentic
 from roboarm import coppelia_sim as cs
-from roboarm import harness, intent, settings
+from roboarm import harness, intent, scenarios, settings, verification
 from roboarm.constants import TABLE_Z_M, WORKSPACE_ORIGIN_M
 from roboarm.types import CameraFrame, CameraInfo, ObjectEstimate, Observation
-from roboarm.verification import STRICT_PLACEMENT_TOLERANCE_CM
 
 
-def _make_observation(segmentation_scheme: str) -> Observation:
+def _make_observation(segmentation_scheme) -> Observation:
     cam = CameraInfo(
         width=4,
         height=4,
@@ -50,18 +51,43 @@ class BenchmarkConstantsSingleSourceTests(unittest.TestCase):
     def test_prompt_version_imported_by_live_evaluation(self):
         self.assertIs(live_evaluation.PROMPT_VERSION, intent.PROMPT_VERSION)
 
-    def test_converted_adapters_reference_verifier_tolerance(self):
-        self.assertEqual(libero_agentic.RoboArmGolden().tolerance_cm, STRICT_PLACEMENT_TOLERANCE_CM)
+    def test_converted_adapters_dynamically_reflect_verifier_tolerance(self):
+        tol = verification.STRICT_PLACEMENT_TOLERANCE_CM
+        self.assertEqual(libero_agentic.RoboArmGolden().tolerance_cm, tol)
         self.assertEqual(
             simpler_agentic.golden_answer("google_robot_pick_coke_can")["max_goal_distance_cm"],
-            STRICT_PLACEMENT_TOLERANCE_CM,
+            tol,
         )
-        calvin_rule = calvin_agentic.harness_gold("lift_blue_block_table")["adapted_success_rule"]
-        self.assertIn(f"within {STRICT_PLACEMENT_TOLERANCE_CM:g} cm", calvin_rule)
+        self.assertIn(
+            f"within {tol:g} cm",
+            calvin_agentic.harness_gold("lift_blue_block_table")["adapted_success_rule"],
+        )
+
+        with patch.object(verification, "STRICT_PLACEMENT_TOLERANCE_CM", 5.5):
+            self.assertEqual(libero_agentic.RoboArmGolden().tolerance_cm, 5.5)
+            self.assertEqual(
+                simpler_agentic.golden_answer("google_robot_pick_coke_can")["max_goal_distance_cm"],
+                5.5,
+            )
+            self.assertIn(
+                "within 5.5 cm",
+                calvin_agentic.harness_gold("lift_blue_block_table")["adapted_success_rule"],
+            )
+
+    def test_live_evaluation_cli_scenario_choices_match_scenario_names(self):
+        buf = io.StringIO()
+        with patch.object(sys, "argv", ["live_evaluation", "--scenario", "not_a_scenario"]), \
+                redirect_stderr(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                live_evaluation.main()
+        self.assertEqual(ctx.exception.code, 2)
+        err = buf.getvalue()
+        for name in scenarios.scenario_names():
+            self.assertIn(name, err)
 
 
 class BackendNeutralDiagnosticsAndIntentTests(unittest.TestCase):
-    def _captured_summary_for_scheme(self, scheme: str) -> dict:
+    def _captured_summary_for_scheme(self, scheme) -> dict:
         captured_payloads: list[dict] = []
 
         class _FakeResponse:
@@ -96,6 +122,9 @@ class BackendNeutralDiagnosticsAndIntentTests(unittest.TestCase):
         pybullet_summary = self._captured_summary_for_scheme("pybullet_body_link")
         self.assertEqual(pybullet_summary["camera"]["segmentation_ids"], "PyBullet body IDs; -1 background")
 
+        none_summary = self._captured_summary_for_scheme(None)
+        self.assertEqual(none_summary["camera"]["segmentation_ids"], "PyBullet body IDs; -1 background")
+
         coppelia_summary = self._captured_summary_for_scheme("coded_handle")
         self.assertEqual(
             coppelia_summary["camera"]["segmentation_ids"],
@@ -119,7 +148,7 @@ class BackendNeutralDiagnosticsAndIntentTests(unittest.TestCase):
             def getContactPoints(self, **kwargs):
                 return ()
 
-        class _NeutralSim:
+        class _NeutralTrueSim:
             p = _MinimalP()
             robot = 1
             client = 0
@@ -127,8 +156,24 @@ class BackendNeutralDiagnosticsAndIntentTests(unittest.TestCase):
             held = None
             grasp_constraint_active = True
 
-        gt = harness._capture_diagnostic_ground_truth(_NeutralSim(), None)
-        self.assertTrue(gt["grasp_constraint_active"])
+        self.assertTrue(
+            harness._capture_diagnostic_ground_truth(_NeutralTrueSim(), None)["grasp_constraint_active"]
+        )
+
+        class _NeutralFalseWinsOverStalePrivateSim:
+            p = _MinimalP()
+            robot = 1
+            client = 0
+            objects: tuple = ()
+            held = None
+            grasp_constraint_active = False
+            _grasp_constraint = 7
+
+        self.assertFalse(
+            harness._capture_diagnostic_ground_truth(
+                _NeutralFalseWinsOverStalePrivateSim(), None
+            )["grasp_constraint_active"]
+        )
 
         class _LegacySim:
             p = _MinimalP()
@@ -138,13 +183,29 @@ class BackendNeutralDiagnosticsAndIntentTests(unittest.TestCase):
             held = None
             _grasp_constraint = 7
 
-        legacy_gt = harness._capture_diagnostic_ground_truth(_LegacySim(), None)
-        self.assertTrue(legacy_gt["grasp_constraint_active"])
+        self.assertTrue(
+            harness._capture_diagnostic_ground_truth(_LegacySim(), None)["grasp_constraint_active"]
+        )
+
+        class _ExplodingPropertySim:
+            p = _MinimalP()
+            robot = 1
+            client = 0
+            objects: tuple = ()
+            held = None
+
+            @property
+            def grasp_constraint_active(self):
+                raise RuntimeError("backend disconnected")
+
+        gt = harness._capture_diagnostic_ground_truth(_ExplodingPropertySim(), None)
+        self.assertIsNone(gt["grasp_constraint_active"])
+        self.assertTrue(any("grasp_constraint_active: RuntimeError: backend disconnected" in e for e in gt["errors"]))
 
 
 class CoppeliaSessionConnectTeardownTests(unittest.TestCase):
-    def test_connect_closes_owned_client_when_rcvtimeo_raises(self):
-        closed = {"socket": False, "context": False}
+    def test_connect_closes_owned_client_and_terminates_proc_when_rcvtimeo_raises(self):
+        events = {"socket_closed": False, "context_termed": False, "proc_terminated": False}
 
         class _ExplodingSocket:
             def __setattr__(self, name, value):
@@ -153,39 +214,45 @@ class CoppeliaSessionConnectTeardownTests(unittest.TestCase):
                 super().__setattr__(name, value)
 
             def close(self):
-                closed["socket"] = True
+                events["socket_closed"] = True
 
         class _FakeContext:
             def term(self):
-                closed["context"] = True
+                events["context_termed"] = True
 
         fake_client = SimpleNamespace(socket=_ExplodingSocket(), context=_FakeContext())
         session = cs._CoppeliaSession(host="127.0.0.1", port=23000)
+        session._proc = SimpleNamespace(pid=99999)
+
+        def _fake_terminate():
+            events["proc_terminated"] = True
+            session._proc = None
+
         with patch.dict(sys.modules, {cs.CLIENT_PACKAGE: SimpleNamespace(RemoteAPIClient=lambda h, p: fake_client)}), \
-                patch.object(cs, "port_open", return_value=True):
+                patch.object(cs, "port_open", return_value=True), \
+                patch.object(session, "_terminate_proc", side_effect=_fake_terminate):
             with self.assertRaisesRegex(RuntimeError, "socket option failed"):
                 session.connect()
-        self.assertTrue(closed["socket"])
-        self.assertTrue(closed["context"])
+        self.assertTrue(events["socket_closed"])
+        self.assertTrue(events["context_termed"])
+        self.assertTrue(events["proc_terminated"])
         self.assertFalse(session._owns_client)
 
-    def test_connect_closes_owned_client_when_require_raises(self):
-        closed = {"socket": False, "context": False}
-
-        class _FakeSocket:
+    def test_connect_preserves_original_error_even_if_teardown_raises(self):
+        class _ExplodingTeardownSocket:
             RCVTIMEO = 0
 
             def close(self):
-                closed["socket"] = True
+                raise OSError("socket close boom")
 
-        class _FakeContext:
+        class _ExplodingTeardownContext:
             def term(self):
-                closed["context"] = True
+                raise OSError("context term boom")
 
         class _FailingClient:
             def __init__(self):
-                self.socket = _FakeSocket()
-                self.context = _FakeContext()
+                self.socket = _ExplodingTeardownSocket()
+                self.context = _ExplodingTeardownContext()
 
             def require(self, name):
                 raise RuntimeError(f"missing {name}")
@@ -196,14 +263,14 @@ class CoppeliaSessionConnectTeardownTests(unittest.TestCase):
                 patch.object(cs, "port_open", return_value=True):
             with self.assertRaisesRegex(RuntimeError, "could not provide the 'sim' namespace"):
                 session.connect()
-        self.assertTrue(closed["socket"])
-        self.assertTrue(closed["context"])
         self.assertFalse(session._owns_client)
 
     def test_connect_leaves_injected_client_open_when_require_raises(self):
         closed = {"socket": False, "context": False}
 
         class _FakeSocket:
+            RCVTIMEO = 0
+
             def close(self):
                 closed["socket"] = True
 

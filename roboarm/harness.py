@@ -41,7 +41,7 @@ from .settings import (
 # the PyBullet module global (design spec sections 3.7 and 7.10).
 from .sim import TableSim
 from .types import ActionResult
-from .verification import STRICT_PLACEMENT_TOLERANCE_CM, verify_placement
+from .verification import STRICT_PLACEMENT_TOLERANCE_CM, grasp_constraint_active, verify_placement
 
 # Cap recorded diagnostic contact points so a dense contact patch cannot
 # bloat run artifacts; ``contact_points_truncated`` flags any capping.
@@ -348,11 +348,11 @@ def _capture_diagnostic_ground_truth(sim, commanded_action) -> dict:
     held = getattr(sim, "held", None)
     held_object_id = getattr(held, "object_id", None) if held is not None else None
     gt["held_object_id"] = held_object_id
-    gt["grasp_constraint_active"] = (
-        bool(sim.grasp_constraint_active)
-        if hasattr(sim, "grasp_constraint_active")
-        else getattr(sim, "_grasp_constraint", None) is not None
-    )
+    try:
+        gt["grasp_constraint_active"] = grasp_constraint_active(sim)
+    except Exception as exc:
+        gt["grasp_constraint_active"] = None
+        errors.append(f"grasp_constraint_active: {type(exc).__name__}: {exc}")
 
     joint_positions: list[dict] = []
     for link in gripper_links:

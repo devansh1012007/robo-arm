@@ -36,6 +36,10 @@ _SESSION_ID = os.getenv("OPENCODE_SESSION_ID", "").strip() or str(uuid.uuid4())
 REQUEST_TIMEOUT_SECONDS = MODEL_REQUEST_TIMEOUT_SECONDS
 MAX_REQUEST_ATTEMPTS = MODEL_REQUEST_MAX_ATTEMPTS
 PROMPT_VERSION = "bounded-rgbd-next-action-v5"
+_SEGMENTATION_SCHEME_DESCRIPTIONS = {
+    "pybullet_body_link": "PyBullet body IDs; -1 background",
+    "coded_handle": "CoppeliaSim coded object handles; 16777215 background",
+}
 MAX_BATCH_ACTIONS = 5
 
 
@@ -270,13 +274,8 @@ def choose_actions(task: str, observation: Observation, history=(), *, model_id:
         "visible_px": getattr(o, "visible_px", 0),
         "depth_valid_fraction": round(getattr(o, "depth_valid_fraction", 1.0), 2),
         "median_surface_cm": _summary_median_surface_cm(o)} for o in observation.objects]
-    seg_scheme = getattr(frame.camera, "segmentation_scheme", "pybullet_body_link")
-    if seg_scheme == "pybullet_body_link":
-        seg_desc = "PyBullet body IDs; -1 background"
-    elif seg_scheme == "coded_handle":
-        seg_desc = "CoppeliaSim coded object handles; 16777215 background"
-    else:
-        seg_desc = f"{seg_scheme} segmentation IDs"
+    seg_scheme = getattr(frame.camera, "segmentation_scheme", None) or "pybullet_body_link"
+    seg_desc = _SEGMENTATION_SCHEME_DESCRIPTIONS.get(seg_scheme, f"{seg_scheme} segmentation IDs")
     camera = {"frame_id": frame.frame_id, "captured_at": frame.captured_at,
         "width_px": frame.camera.width, "height_px": frame.camera.height,
         "depth_units": "metres camera-space Z", "segmentation_ids": seg_desc,

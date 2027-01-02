@@ -539,16 +539,13 @@ class _CoppeliaSession:
             try:
                 self.client = RemoteAPIClient(self.host, self.port)
             except Exception as exc:
-                self._terminate_proc()
+                self._close_quietly()
                 raise RuntimeError(f"could not create the ZMQ remote API client for {self.host}:{self.port}: "
                                    f"{type(exc).__name__}: {exc}") from exc
             self._owns_client = True
-            try:
-                self.client.socket.RCVTIMEO = RECEIVE_TIMEOUT_MS
-            except Exception:
-                self._close_quietly()
-                raise
         try:
+            if self._owns_client:
+                self.client.socket.RCVTIMEO = RECEIVE_TIMEOUT_MS
             self.sim = self._require("sim")
             self.simIK = self._require("simIK")
         except Exception:

@@ -5,14 +5,14 @@ policy loaders and benchmark runtime are deliberately not imported here.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import argparse
 from pathlib import Path
 
 from benchmarks.converted.common import validate_image_model, write_golden_sidecars
 from benchmarks.live_evaluation import IMAGE_INPUT_MODALITY, run_live_matrix
 from roboarm.settings import MODEL
-from roboarm.verification import STRICT_PLACEMENT_TOLERANCE_CM
+from roboarm import verification
 
 
 @dataclass(frozen=True)
@@ -24,7 +24,7 @@ class RoboArmGolden:
     requires_release: bool = True
     requires_on_table: bool = True
     requires_stationary: bool = True
-    tolerance_cm: float = STRICT_PLACEMENT_TOLERANCE_CM
+    tolerance_cm: float = field(default_factory=lambda: verification.STRICT_PLACEMENT_TOLERANCE_CM)
 
 
 @dataclass(frozen=True)
@@ -35,7 +35,7 @@ class ConvertedLiberoCase:
     source_instruction: str
     adapted_instruction: str
     scenario: str = "two_object_sort"
-    golden: RoboArmGolden = RoboArmGolden()
+    golden: RoboArmGolden = field(default_factory=RoboArmGolden)
 
 
 @dataclass(frozen=True)

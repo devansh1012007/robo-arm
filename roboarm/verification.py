@@ -42,6 +42,13 @@ PLACEMENT_SETTLE_STEPS = 120  # 0.5 s at sim's 1/240 timestep, mirrors gripper-o
 _LEVEL_TOLERANCES_CM = {"strict": STRICT_PLACEMENT_TOLERANCE_CM, "catalog": CATALOG_PLACEMENT_TOLERANCE_CM}
 
 
+def grasp_constraint_active(sim) -> bool:
+    """Return whether ``sim`` currently holds an active grasp constraint."""
+    if hasattr(sim, "grasp_constraint_active"):
+        return bool(sim.grasp_constraint_active)
+    return getattr(sim, "_grasp_constraint", None) is not None
+
+
 def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, level: str = "strict",
                      tolerance_cm: float | None = None, height_tolerance_cm: float = 1.5,
                      max_linear_speed_m_s: float = 0.03,
@@ -91,11 +98,7 @@ def verify_placement(sim, object_id: str, target_xy_cm: tuple[float, float], *, 
         linear, angular = p.getBaseVelocity(obj.body_id, physicsClientId=sim.client)
     actual_xy_cm = ((pos[0] - WORKSPACE_ORIGIN_M[0]) * 100, (pos[1] - WORKSPACE_ORIGIN_M[1]) * 100)
     distance_cm = math.hypot(actual_xy_cm[0] - target_xy_cm[0], actual_xy_cm[1] - target_xy_cm[1])
-    constraint_active = (
-        bool(sim.grasp_constraint_active)
-        if hasattr(sim, "grasp_constraint_active")
-        else sim._grasp_constraint is not None
-    )
+    constraint_active = grasp_constraint_active(sim)
     released = sim.held is None and not constraint_active
     at_target = distance_cm <= resolved_tolerance_cm
     get_aabb = getattr(sim, "get_body_aabb", None)
