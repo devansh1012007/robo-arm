@@ -1,0 +1,211 @@
+{
+ "schema_version": 1,
+ "origin": "record",
+ "recorded_at": "2027-01-02T05:08:27+00:00",
+ "scenario": "two_object_sort",
+ "seed": 0,
+ "variation_cm": 2.0,
+ "max_actions": 6,
+ "environment": {"sim_backend": "coppeliasim", "simulator_version": "4.10.0 rev0", "physics_engine": "mujoco", "remote_api_version": "2.0.4", "numpy": "2.6.0", "pybullet": "3.2.7"},
+ "states": [
+  {
+   "backend": "coppeliasim",
+   "physics_engine": "mujoco",
+   "sim_time_s": 0.0,
+   "step_count": 0,
+   "joint_positions_rad": [3.8994091066974244e-08, -0.49973227107635065, -4.859346048842401e-08, -2.298139591229174, 3.5087959889219535e-08, 1.7999875090968895, 0.7987760462785707],
+   "finger_positions": [0.039996963506315764, 0.04000042357983078],
+   "ee_position_m": [0.40180799779445786, -0.39980219016214796, 1.056751183255658],
+   "ee_quaternion_xyzw": [0.3888545014588369, 0.9212988399784997, 0.000307255654410723, 0.0007278347567384004],
+   "objects": [
+    {"body_id": 16, "object_id": "blue-cube", "color": "blue", "position_m": [0.44126, -0.10417, 0.6498005399569118], "quaternion_xyzw": [4.0654508594830875e-17, 4.791074669825578e-18, 4.5061012008814594e-18, 1.0], "linear_velocity": [0.0, 0.0, 2.3891235922945953e-06], "angular_velocity": [0.0, -0.0, 0.0], "held": false},
+    {"body_id": 17, "object_id": "red-cube", "color": "red", "position_m": [0.62825, 0.13081, 0.6598005399569118], "quaternion_xyzw": [3.72747310648078e-17, 8.739228820877614e-19, -3.3082768310268943e-18, 1.0], "linear_velocity": [0.0, 0.0, 2.3891235922945953e-06], "angular_velocity": [0.0, -0.0, 0.0], "held": false}
+   ],
+   "held_id": null
+  },
+  {
+   "backend": "coppeliasim",
+   "physics_engine": "mujoco",
+   "sim_time_s": 1.4999999999999947,
+   "step_count": 360,
+   "joint_positions_rad": [0.4283030390778094, 0.25496034440138887, 0.16203054325056399, -2.290635483822895, -0.07204947797827826, 2.5412620692454486, -2.4964250551409926],
+   "finger_positions": [0.03999998963681752, 0.039999999614395564],
+   "ee_position_m": [0.4404777587797231, -0.1027224963407073, 0.7609060626523724],
+   "ee_quaternion_xyzw": [-0.9999999674966406, 0.0002518996894963664, -2.611703787973477e-05, 2.9515498746920985e-05],
+   "objects": [
+    {"body_id": 16, "object_id": "blue-cube", "color": "blue", "position_m": [0.44126, -0.10417, 0.6498006926964057], "quaternion_xyzw": [3.695227892230519e-17, 2.2035868708816403e-18, 3.633400588558843e-17, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [0.0, -0.0, 0.0], "held": false},
+    {"body_id": 17, "object_id": "red-cube", "color": "red", "position_m": [0.62825, 0.13081, 0.6598006926964057], "quaternion_xyzw": [3.4462061533437485e-17, 6.8185191899144555e-19, -2.9489295200705236e-17, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [0.0, -0.0, 0.0], "held": false}
+   ],
+   "held_id": null
+  },
+  {
+   "backend": "coppeliasim",
+   "physics_engine": "mujoco",
+   "sim_time_s": 2.250000000000032,
+   "step_count": 540,
+   "joint_positions_rad": [0.45900908215370745, 0.4958486532412511, 0.11746185943064076, -2.2612882305034203, -0.14664287248300267, 2.7505149392362855, -2.443442931556162],
+   "finger_positions": [0.04000000072633837, 0.039999996230292816],
+   "ee_position_m": [0.4404432587099317, -0.10280353020097224, 0.6610824182924342],
+   "ee_quaternion_xyzw": [-0.999999999169072, 4.477016142962775e-06, -7.095767962249805e-06, 3.98931399960523e-05],
+   "objects": [
+    {"body_id": 16, "object_id": "blue-cube", "color": "blue", "position_m": [0.44126, -0.10417, 0.6498006926964057], "quaternion_xyzw": [5.433804231009127e-17, -1.84129847330372e-18, 3.502210300431914e-17, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [-0.0, -0.0, 0.0], "held": false},
+    {"body_id": 17, "object_id": "red-cube", "color": "red", "position_m": [0.62825, 0.13081, 0.6598006926964057], "quaternion_xyzw": [4.026414311975277e-17, 1.2676683564348356e-18, -1.705473745650069e-17, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [0.0, -0.0, 0.0], "held": false}
+   ],
+   "held_id": null
+  },
+  {
+   "backend": "coppeliasim",
+   "physics_engine": "mujoco",
+   "sim_time_s": 2.750000000000057,
+   "step_count": 660,
+   "joint_positions_rad": [0.45807731694352194, 0.49598474178736207, 0.11589344660364269, -2.2623762967087138, -0.1466629571940119, 2.749791495036086, -2.4433505807067224],
+   "finger_positions": [0.02069519490474186, 0.008360537641851096],
+   "ee_position_m": [0.440568015042046, -0.10443223266800003, 0.6605592375101185],
+   "ee_quaternion_xyzw": [-0.9999987642789748, 0.0011669468302471528, 0.0006234176388793924, -0.0008491325376947402],
+   "objects": [
+    {"body_id": 16, "object_id": "blue-cube", "color": "blue", "position_m": [0.4419598514042517, -0.09574530382945431, 0.6508410800556068], "quaternion_xyzw": [0.025649778633113927, 0.005658616329081038, 0.014268335215515831, 0.9995531419226744], "linear_velocity": [0.0010456664592339848, 0.007302915366309559, -0.0032284574707475144], "angular_velocity": [-0.005358451702007279, 0.016718006190196213, -0.008544238164275469], "held": true},
+    {"body_id": 17, "object_id": "red-cube", "color": "red", "position_m": [0.62825, 0.13081, 0.6598006926964057], "quaternion_xyzw": [3.5327647256838745e-17, 2.9578928316814788e-18, -1.927926842908775e-17, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [0.0, -0.0, 0.0], "held": false}
+   ],
+   "held_id": 16
+  },
+  {
+   "backend": "coppeliasim",
+   "physics_engine": "mujoco",
+   "sim_time_s": 4.2500000000000515,
+   "step_count": 1020,
+   "joint_positions_rad": [-0.4041025093966102, 0.9870593067395519, 0.9091727038727082, -1.4618355893505308, -0.8287707984362193, 2.0372287135543212, -2.473761610105594],
+   "finger_positions": [0.020704429753815527, 0.008409692415510268],
+   "ee_position_m": [0.6897114121739059, -0.22011831682065652, 0.7549898771768899],
+   "ee_quaternion_xyzw": [-0.9999999997476035, 9.056962636854973e-06, -1.905477975180471e-05, -7.725295747046939e-06],
+   "objects": [
+    {"body_id": 16, "object_id": "blue-cube", "color": "blue", "position_m": [0.6910955852282388, -0.21141183408593087, 0.7452881377059817], "quaternion_xyzw": [0.026475031291267877, 0.005034120462524678, 0.015446951391709837, 0.9995174445911374], "linear_velocity": [0.00037980023973815946, -0.0001923557292782263, 0.00029785651489255827], "angular_velocity": [0.00012321745805292714, -0.0006747353169513026, -0.0005936694898917514], "held": true},
+    {"body_id": 17, "object_id": "red-cube", "color": "red", "position_m": [0.62825, 0.13081, 0.6598006926964073], "quaternion_xyzw": [3.6914320111824044e-17, 4.081507965794463e-18, -2.304385930577359e-17, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [0.0, -0.0, 0.0], "held": false}
+   ],
+   "held_id": 16
+  },
+  {
+   "backend": "coppeliasim",
+   "physics_engine": "mujoco",
+   "sim_time_s": 5.000000000000009,
+   "step_count": 1200,
+   "joint_positions_rad": [-0.39757235395628565, 1.1980633112053423, 0.9068565855829636, -1.4103472267695196, -1.019772605449242, 2.1039975922519596, -2.4138015154936103],
+   "finger_positions": [0.020704514646939474, 0.008409692415517244],
+   "ee_position_m": [0.6893805537607821, -0.22023343951949273, 0.6557319944625255],
+   "ee_quaternion_xyzw": [-0.9999998235328118, -0.0005635683580777157, -9.294374805897554e-05, -0.00016336006548026656],
+   "objects": [
+    {"body_id": 16, "object_id": "blue-cube", "color": "blue", "position_m": [0.690756190350121, -0.21152839692553133, 0.6460277488541752], "quaternion_xyzw": [0.02631543139222399, 0.004977836548272897, 0.01602046774776717, 0.9995129132868084], "linear_velocity": [0.0015517292914335457, 0.011610768585632592, 0.01410789331400153], "angular_velocity": [0.02405766357174192, 0.014808433163247892, -0.016318906054448516], "held": true},
+    {"body_id": 17, "object_id": "red-cube", "color": "red", "position_m": [0.62825, 0.13081, 0.6598006926964073], "quaternion_xyzw": [3.1392628057660964e-17, 7.615613686764747e-18, -5.3788018132040806e-17, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [0.0, -0.0, 0.0], "held": false}
+   ],
+   "held_id": 16
+  },
+  {
+   "backend": "coppeliasim",
+   "physics_engine": "mujoco",
+   "sim_time_s": 5.4999999999999805,
+   "step_count": 1320,
+   "joint_positions_rad": [-0.38764675765387224, 1.1802186035569953, 0.8903346357330076, -1.4225192973679213, -1.0203542753727584, 2.1101195600009186, -2.4141145305150866],
+   "finger_positions": [0.03990889403563367, 0.0399422799687452],
+   "ee_position_m": [0.6876934392224445, -0.21998034513791637, 0.6565771118526564],
+   "ee_quaternion_xyzw": [-0.9999270303685271, -0.007203313513524017, -0.003653663364217884, -0.008983148491781168],
+   "objects": [
+    {"body_id": 16, "object_id": "blue-cube", "color": "blue", "position_m": [0.6890241949892024, -0.21142975261755684, 0.6467303366416642], "quaternion_xyzw": [0.0174093897338244, 0.0017306238609906834, 0.022705610500735312, 0.9995891022524889], "linear_velocity": [0.02717496318297208, 0.025647832116675318, -0.0193504669783362], "angular_velocity": [0.46050572598401135, 0.15316916879599457, -0.2750306916910697], "held": false},
+    {"body_id": 17, "object_id": "red-cube", "color": "red", "position_m": [0.62825, 0.13081, 0.6598006926964073], "quaternion_xyzw": [3.999489099467738e-17, 5.032259233120637e-18, -7.397991465244632e-17, 1.0], "linear_velocity": [0.0, 0.0, 0.0], "angular_velocity": [0.0, -0.0, 0.0], "held": false}
+   ],
+   "held_id": null
+  },
+  {
+   "backend": "coppeliasim",
+   "physics_engine": "mujoco",
+   "sim_time_s": 5.999999999999952,
+   "step_count": 1440,
+   "joint_positions_rad": [-0.3961035665544894, 1.2006709448472501, 0.9066278055248382, -1.4069178013277845, -1.0202654338726385, 2.1036372467417395, -2.4135520718863877],
+   "finger_positions": [0.03999999737480484, 0.04000000027172132],
+   "ee_position_m": [0.6898342571286625, -0.22004766234171597, 0.6550270451472073],
+   "ee_quaternion_xyzw": [-0.9999999997668637, 1.3562660862180702e-06, -2.0204735207755812e-05, 7.496805955762062e-06],
+   "objects": [
+    {"body_id": 16, "object_id": "blue-cube", "color": "blue", "position_m": [0.6889209606417752, -0.21060359458869823, 0.6497987938118852], "quaternion_xyzw": [1.1194163384262152e-05, 1.145675036947172e-06, 0.0226710581726818, 0.9997429784673212], "linear_velocity": [-1.0905637459757145e-06, 8.702721776554512e-06, 2.970286773873454e-05], "angular_velocity": [-0.00034948914800198775, -4.379608535477655e-05, 4.0115286855963156e-10], "held": false},
+    {"body_id": 17, "object_id": "red-cube", "color": "red", "position_m": [0.62825, 0.13081, 0.6598006928831018], "quaternion_xyzw": [3.669790293000674e-17, 1.536567704769392e-19, -2.566766506831205e-18, 1.0], "linear_velocity": [0.0, 0.0, -2.9202507079162388e-09], "angular_velocity": [0.0, -0.0, 0.0], "held": false}
+   ],
+   "held_id": null
+  }
+ ],
+ "actions": [
+  {
+   "index": 0,
+   "action": {"kind": "move", "x_cm": 29.0675789274895, "y_cm": 19.743368202384648, "z_cm": 15.589983880735257},
+   "accepted": true,
+   "detail": "Panda arm reached target (position error 0.0 cm, orientation error 0.0 deg)",
+   "held_object_id": null,
+   "steps": 360,
+   "sim_time_s": 1.4999999999999947,
+   "before": 0,
+   "after": 1
+  },
+  {
+   "index": 1,
+   "action": {"kind": "move", "x_cm": 29.0675789274895, "y_cm": 19.743368202384648, "z_cm": 5.589983880735258},
+   "accepted": true,
+   "detail": "Panda arm reached target (position error 0.0 cm, orientation error 0.0 deg)",
+   "held_object_id": null,
+   "steps": 180,
+   "sim_time_s": 0.7500000000000373,
+   "before": 1,
+   "after": 2
+  },
+  {
+   "index": 2,
+   "action": {"kind": "gripper", "state": "closed"},
+   "accepted": true,
+   "detail": "parallel jaw gripper closed",
+   "held_object_id": "blue-cube",
+   "steps": 120,
+   "sim_time_s": 0.5000000000000249,
+   "before": 2,
+   "after": 3
+  },
+  {
+   "index": 3,
+   "action": {"kind": "move", "x_cm": 54.0, "y_cm": 8.0, "z_cm": 15},
+   "accepted": true,
+   "detail": "Panda arm reached target (position error 0.0 cm, orientation error 0.0 deg)",
+   "held_object_id": "blue-cube",
+   "steps": 360,
+   "sim_time_s": 1.4999999999999947,
+   "before": 3,
+   "after": 4
+  },
+  {
+   "index": 4,
+   "action": {"kind": "move", "x_cm": 54.0, "y_cm": 8.0, "z_cm": 5.0},
+   "accepted": true,
+   "detail": "Panda arm reached target (position error 0.1 cm, orientation error 0.1 deg)",
+   "held_object_id": "blue-cube",
+   "steps": 180,
+   "sim_time_s": 0.7499999999999574,
+   "before": 4,
+   "after": 5
+  },
+  {
+   "index": 5,
+   "action": {"kind": "gripper", "state": "open"},
+   "accepted": true,
+   "detail": "parallel jaw gripper open",
+   "held_object_id": null,
+   "steps": 120,
+   "sim_time_s": 0.4999999999999716,
+   "before": 5,
+   "after": 6
+  }
+ ],
+ "outcome": {"scenario": "two_object_sort", "seed": 0, "target_id": "blue-cube", "success": true, "grasped": true, "released": true, "placed": true, "terminated": true, "action_count": 6, "distance_cm": 0.9458158414307678, "detail": "grasped, released, and placed within tolerance"},
+ "placement": {"object_id": "blue-cube", "target_xy_cm": [54.0, 8.0], "actual_xy_cm": [53.89209606417752, 8.939640541130176], "distance_cm": 0.9458158414307678, "success": true, "released": true, "on_table": true, "stationary": true, "level": "catalog"},
+ "settled": 7,
+ "captures": [
+  {
+   "primary": {"shape": [240, 320, 3], "rgb": "d0d426461f1b9ee054beda23028eb85503de2ecffdc733c4afd83eec69024e1b", "depth_m": "cc95dfe22665e80c083be780cb3137f662142acc56f0457991df5a245027a2db", "segmentation_ids": "1be459f973fb26a7d36621a9356cec7e320db39668624b65ae63e7f22879ab37"},
+   "auxiliary": [
+    {"shape": [240, 320, 3], "rgb": "1e2e87181052ce2729287c6b76712d63b94f55d3bd186213faed44b35eb00f4b", "depth_m": "c86d1919f868e2d501457ce8c7442ca1582603ed570d2a7cfb09abc3f834cf1d", "segmentation_ids": "2ba3a014a7cda4f209aff4999bff908eb26b13b94340b369a86c3446f44e5b70"}
+   ]
+  }
+ ]
+}
