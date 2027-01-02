@@ -1,0 +1,26 @@
+# Optional SAM 2.1 RGB segmentation stack (roboarm/perception_sam2.py).
+# NEVER required by the default suite or CI: requirements.txt stays
+# numpy+pybullet only, and the SAM backend lazy-imports inside
+# roboarm/perception_sam2.py / perception_v2.Sam2Provider, failing
+# informatively when absent.
+#
+# Install (CPU wheels by default; swap the index for a CUDA build matching
+# your GPU/driver for GPU inference):
+#   .venv/bin/pip install -r requirements-sam2.txt
+#   # or (uv needs best-match across indexes: sam2 requires iopath>=0.1.10,
+#   # which only PyPI carries, while torch comes from the CPU index):
+#   uv pip install --python .venv/bin/python --index-strategy unsafe-best-match \
+#     -r requirements-sam2.txt
+# Checkpoint (never commit weights; *.pt and .cache/ are git-ignored):
+#   mkdir -p .cache/sam2
+#   curl -L https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_small.pt \
+#     -o .cache/sam2/sam2.1_hiera_small.pt
+#   # or set ROBOARM_SAM2_CHECKPOINT to any sam2.1_hiera_* checkpoint path.
+# Select it with ROBOARM_PERCEPTION_MODE=sam2 or --perception-mode sam2.
+--extra-index-url https://download.pytorch.org/whl/cpu
+# Pinned: SAM 2.1's transforms call torch.jit.script, removed in newer
+# torch (2.16 verified broken 2027-01-02). 2.5.1+cpu is SAM2's tested line.
+torch==2.5.1+cpu
+torchvision==0.20.1+cpu
+sam2>=1.0,<2.0
+pillow>=10.0,<14.0
