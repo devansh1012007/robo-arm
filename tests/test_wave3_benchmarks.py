@@ -14,6 +14,7 @@ import numpy as np
 from benchmarks import adapters, coppelia_smoke, evaluation as bench_eval, live_evaluation, smoke
 from benchmarks.converted import libero_agentic, simpler_agentic
 from roboarm import evaluation as core_eval
+from roboarm.settings import CoppeliaSettings
 
 
 class Wave3EvaluationTests(unittest.TestCase):
@@ -155,6 +156,49 @@ class Wave3EvaluationTests(unittest.TestCase):
                     modality="text-only",
                     episode_runner=lambda **_kw: {"success": True},
                 )
+
+
+    def test_live_evaluation_uses_explicit_coppelia_settings_over_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"ROBOARM_COPPELIA_ENGINE": "bullet"}, clear=False):
+                report = live_evaluation.run_live_matrix(
+                    models=("m",),
+                    scenarios=("two_object_sort",),
+                    seeds=(0,),
+                    modality_by_model={"m": live_evaluation.IMAGE_INPUT_MODALITY},
+                    artifact_root=tmp,
+                    task_factory=lambda _s, _seed: "task",
+                    sim_backend="coppeliasim",
+                    coppelia_settings=CoppeliaSettings(engine="mujoco"),
+                    episode_runner=lambda **_kw: {"success": True},
+                )
+            manifest_path = Path(report.episodes[0].artifact_dir) / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["sim_backend"], "coppeliasim")
+            self.assertEqual(manifest["physics_engine"], "mujoco")
+            self.assertIsNone(manifest["simulator_version"])
+
+    def test_live_evaluation_reconciles_manifest_from_outcome_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"ROBOARM_COPPELIA_ENGINE": "mujoco"}, clear=False):
+                report = live_evaluation.run_live_matrix(
+                    models=("m",),
+                    scenarios=("two_object_sort",),
+                    seeds=(0,),
+                    modality_by_model={"m": live_evaluation.IMAGE_INPUT_MODALITY},
+                    artifact_root=tmp,
+                    task_factory=lambda _s, _seed: "task",
+                    sim_backend="coppeliasim",
+                    episode_runner=lambda **_kw: {
+                        "success": True,
+                        "physics_engine": "bullet",
+                        "simulator_version": "4.10.0 rev0",
+                    },
+                )
+            manifest_path = Path(report.episodes[0].artifact_dir) / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["physics_engine"], "bullet")
+            self.assertEqual(manifest["simulator_version"], "4.10.0 rev0")
 
 
 if __name__ == "__main__":

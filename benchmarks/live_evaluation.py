@@ -347,6 +347,25 @@ class EpisodeArtifacts:
             "detail": result.detail,
         })
 
+    def record_simulator_metadata(self, outcome: Mapping[str, Any]) -> dict[str, str]:
+        """Reconcile manifest simulator fields with live metadata reported in ``outcome``."""
+        source: Mapping[str, Any] = (
+            outcome["simulator"]
+            if isinstance(outcome.get("simulator"), Mapping)
+            else outcome
+        )
+        updates: dict[str, str] = {}
+        for key in ("sim_backend", "physics_engine", "simulator_version"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                normalized = value.strip()
+                if self.manifest.get(key) != normalized:
+                    self.manifest[key] = normalized
+                    updates[key] = normalized
+        if updates:
+            _write_json(self.directory / "manifest.json", self.manifest)
+        return updates
+
     def finish(self, *, success: bool, outcome: Mapping[str, Any] | Any,
                error: str | None = None, wall_seconds: float | None = None) -> None:
         summary = {
@@ -463,6 +482,7 @@ def run_live_matrix(
     model_ids_by_label: Mapping[str, str] | None = None,
     continue_after_error: bool = True,
     sim_backend: str | None = None,
+    coppelia_settings=None,
 ) -> LiveMatrixReport:
     """Run paired model/scenario/seed episodes and preserve every artifact.
 
@@ -541,7 +561,7 @@ def run_live_matrix(
     if any(model in structured and not isinstance(structured[model], bool) for model in model_list):
         raise ValueError("structured_output_by_model values must be booleans")
     backend = resolve_sim_backend(sim_backend)
-    simulator = simulator_metadata(backend)
+    simulator = simulator_metadata(backend, settings=coppelia_settings)
 
     if episode_runner is None:
         def episode_runner(**kwargs):
@@ -654,6 +674,7 @@ def run_live_matrix(
                             outcome = {"value": returned}
                         success = bool(outcome.get("success", False))
                         error = None
+                        artifacts.record_simulator_metadata(outcome)
                         artifacts.finish(success=success, outcome=outcome,
                                          wall_seconds=time.perf_counter() - episode_started)
                         finished = True
