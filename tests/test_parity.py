@@ -227,6 +227,17 @@ def _after_perturbed(trace, index, object_id, **shift):
     return replace(trace, actions=tuple(actions))
 
 
+def _with_initial_ee(trace, *, dx_cm=0.0, tilt_deg=0.0):
+    """``trace`` whose initial end-effector is shifted and tilted, like another
+    backend's home joint configuration."""
+    initial = trace.initial
+    x, y, z = initial.ee_position_m
+    half = math.radians(tilt_deg) / 2
+    return replace(trace, initial=replace(
+        initial, ee_position_m=(x + dx_cm / 100, y, z),
+        ee_quaternion_xyzw=(math.cos(half), 0.0, 0.0, math.sin(half))))
+
+
 def _kinds(report):
     return [violation.kind for violation in report.violations]
 
@@ -313,7 +324,8 @@ def _assert_build_stable(test, name, fixture, trace, report):
     every action; (c) the final oracle booleans, outcome and placement; and
     (d) the end-effector trajectory within ``DEFAULT_TOLERANCES``.  Object
     position and orientation deltas are printed per fixture, not gated here.
-    ``compare_traces`` itself stays strict -- it is what ``python -m
+    ``compare_traces`` itself stays strict for every gated snapshot (the
+    initial state is reported, not gated) -- it is what ``python -m
     roboarm.parity compare`` applies, and the right comparison whenever both
     traces come from one build.
     """
@@ -649,16 +661,96 @@ class CompareTracesTests(unittest.TestCase):
         self.assertAlmostEqual(parity._quaternion_angle_deg((0.0, 0.0, 0.0, 1.0), (1.0, 0.0, 0.0, 0.0)), 180.0)
         self.assertAlmostEqual(parity._quaternion_angle_deg((0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 1.0, 0.0)), 180.0)
 
-    def test_settled_state_is_compared_and_initial_state_too(self):
+    def test_settled_state_is_gated_and_the_initial_state_is_reported_not_gated(self):
         candidate = replace(self.reference, settled=_with_object(self.reference.settled, "blue-cube", dx_cm=3.0))
         report = parity.compare_traces(self.reference, candidate)
         self.assertEqual([(v.kind, v.state, v.action_index) for v in report.violations], [("object_xy", "settled", None)])
         self.assertIn("settled blue-cube: XY error 3.000 cm exceeds 1.5 cm (reference (54.00, 8.00) cm, "
                       "candidate (57.00, 8.00) cm)", report.violations[0].message)
+        # The same shift before action 0 is a legitimate backend difference: reported with its
+        # exact numbers, never a violation.
         candidate = replace(self.reference, initial=_with_object(self.reference.initial, "blue-cube", dx_cm=3.0))
         report = parity.compare_traces(self.reference, candidate)
-        self.assertEqual((report.violations[0].kind, report.violations[0].state), ("object_xy", "initial"))
-        self.assertIn("initial blue-cube: XY error 3.000 cm", report.violations[0].message)
+        self.assertEqual(report.violations, ())
+        self.assertTrue(report.within_tolerance)
+        self.assertEqual([(v.kind, v.state) for v in report.initial_divergences], [("object_xy", "initial")])
+        self.assertIn("initial blue-cube: XY error 3.000 cm", report.initial_divergences[0].message)
+
+    def test_initial_state_is_reported_not_gated(self):
+        # Backends legitimately start differently (home joint configuration, how the scene
+        # settles): an initial end-effector 9 cm and 35 deg away is data for the report and
+        # never a violation, whatever the tolerances.
+        candidate = _with_initial_ee(self.reference, dx_cm=9.0, tilt_deg=35.0)
+        candidate = replace(candidate, initial=_with_object(candidate.initial, "red-cube", dx_cm=3.0, yaw_deg=20.0))
+        report = parity.compare_traces(self.reference, candidate)
+        self.assertTrue(report.within_tolerance)
+        self.assertEqual(report.violations, ())
+        # The exact deltas stay in the report's ``initial`` block ...
+        self.assertAlmostEqual(report.initial.ee_position_cm, 9.0)
+        self.assertAlmostEqual(report.initial.ee_orientation_deg, 35.0)
+        self.assertEqual([(e.object_id, round(e.xy_cm, 6), round(e.angle_deg, 6)) for e in report.initial.objects],
+                         [("blue-cube", 0.0, 0.0), ("red-cube", 3.0, 20.0)])
+        # ... and what the tolerances would have flagged is kept next to them, informational.
+        self.assertEqual([(v.kind, v.state, v.action_index, v.object_id) for v in report.initial_divergences],
+                         [("object_xy", "initial", None, "red-cube"), ("object_angle", "initial", None, "red-cube"),
+                          ("ee_position", "initial", None, None), ("ee_orientation", "initial", None, None)])
+        self.assertEqual([v.tolerance for v in report.initial_divergences], [1.5, 12.0, 2.0, 12.0])
+        self.assertEqual([round(v.error, 6) for v in report.initial_divergences], [3.0, 20.0, 9.0, 35.0])
+        self.assertAlmostEqual(report.initial_divergences[2].reference[0], report.initial_divergences[2].candidate[0] - 9.0)
+        text = parity.format_report(report)
+        self.assertIn("initial state differs between backends (not gated): red-cube: XY error 3.000 cm exceeds 1.5 cm "
+                      "(reference (46.00, 43.00) cm, candidate (49.00, 43.00) cm); red-cube: orientation error 20.00 "
+                      "deg exceeds 12.0 deg; end-effector position error 9.000 cm exceeds 2.0 cm; end-effector "
+                      "orientation error 35.00 deg exceeds 12.0 deg", text)
+        self.assertIn("| initial | 3.000 | 0.000 | 20.00 | 9.000 | 35.00 | - | - |", text)
+        self.assertIn("violations: none\nwithin_tolerance: True", text)
+        # The line sits with the other informational lines, before the table.
+        lines = text.splitlines()
+        self.assertTrue(lines[0].startswith("parity: scenario="))
+        self.assertEqual([line for line in lines if line.startswith("initial state differs")], [
+            "initial state differs between backends (not gated): red-cube: XY error 3.000 cm exceeds 1.5 cm "
+            "(reference (46.00, 43.00) cm, candidate (49.00, 43.00) cm); red-cube: orientation error 20.00 deg "
+            "exceeds 12.0 deg; end-effector position error 9.000 cm exceeds 2.0 cm; end-effector orientation "
+            "error 35.00 deg exceeds 12.0 deg"])
+        position = next(i for i, line in enumerate(lines) if line.startswith("initial state differs"))
+        self.assertLess(position, next(i for i, line in enumerate(lines) if line.startswith("| step |")))
+        # The very same perturbation after an action is gated exactly as before.
+        record = candidate.actions[3]
+        x, y, z = record.after.ee_position_m
+        tilted = replace(record.after, ee_position_m=(x + 0.09, y, z),
+                         ee_quaternion_xyzw=(math.cos(math.radians(17.5)), 0.0, 0.0, math.sin(math.radians(17.5))))
+        perturbed = replace(self.reference, actions=self.reference.actions[:3] + (replace(record, after=tilted),)
+                            + self.reference.actions[4:])
+        report = parity.compare_traces(self.reference, perturbed)
+        self.assertEqual([(v.kind, v.state) for v in report.violations],
+                         [("ee_position", "action 3"), ("ee_orientation", "action 3")])
+        self.assertFalse(report.within_tolerance)
+        # An initial state within the tolerances is reported in the ``initial`` block only: no line, nothing to flag.
+        report = parity.compare_traces(self.reference, _with_initial_ee(self.reference, dx_cm=1.0, tilt_deg=10.0))
+        self.assertEqual(report.initial_divergences, ())
+        self.assertAlmostEqual(report.initial.ee_position_cm, 1.0)
+        self.assertNotIn("initial state differs", parity.format_report(report))
+
+    def test_initial_object_set_differences_are_reported_not_gated(self):
+        # The whole initial snapshot is informational, the object set included; the first gated
+        # snapshot (after action 0) lists an object that is still missing.
+        fewer = tuple(o for o in self.reference.initial.objects if o.object_id != "red-cube")
+        intruder = replace(self.reference.initial.objects[0], object_id="green-cube", body_id=99)
+        for label, objects, kinds, line in (
+            ("missing", fewer, ["object_missing"], "object 'red-cube' missing in candidate"),
+            ("unexpected", self.reference.initial.objects + (intruder,), ["object_unexpected"],
+             "object 'green-cube' present only in candidate"),
+        ):
+            with self.subTest(difference=label):
+                report = parity.compare_traces(self.reference, replace(self.reference, initial=replace(
+                    self.reference.initial, objects=objects)))
+                self.assertEqual(report.violations, ())
+                self.assertEqual([v.kind for v in report.initial_divergences], kinds)
+                self.assertIn("initial state differs between backends (not gated): " + line, parity.format_report(report))
+        after = replace(self.reference.actions[0], after=replace(self.reference.actions[0].after, objects=fewer))
+        candidate = replace(self.reference, actions=(after,) + self.reference.actions[1:])
+        report = parity.compare_traces(self.reference, candidate)
+        self.assertEqual([(v.kind, v.state) for v in report.violations], [("object_missing", "action 0")])
 
     def test_final_outcome_booleans_are_gated_but_distances_and_timings_are_reported(self):
         replayed = replay_fake(self.reference, drop_xy=(40.0, 30.0))
@@ -729,6 +821,77 @@ class CompareTracesTests(unittest.TestCase):
                          parity.ActionDifference(4, None, self.reference.actions[4].action))
         self.assertIn("first difference at action 4: reference none (not issued), candidate ",
                       parity.format_report(reversed_report))
+
+    def test_stage_divergence_opens_the_report_with_the_first_differing_action_and_both_details(self):
+        # A replay that stops early (here: the candidate rejects action 3) makes every later row a
+        # consequence of that action, so the report opens with its index and what each backend said.
+        candidate = record_fake(reject_at=3)
+        report = parity.compare_traces(self.reference, candidate)
+        divergence = parity.StageDivergence(
+            index=3, kind="move", reference_accepted=True, candidate_accepted=False,
+            reference_held="blue-cube", candidate_held="blue-cube", reference_detail="accepted",
+            candidate_detail="move rejected: fake rejection at 3", reference_action_count=6, candidate_action_count=4)
+        self.assertEqual(report.first_stage_divergence, divergence)
+        # The stage facts stay gated exactly as before: they are violations and drive the exit code.
+        self.assertEqual([v.kind for v in report.violations if v.action_index == 3], ["stage_accepted"])
+        self.assertFalse(report.within_tolerance)
+        lines = parity.format_report(report).splitlines()
+        self.assertEqual(lines[:2], [
+            "stage divergence: first differing action index 3 (move): accepted reference=True, candidate=False "
+            "(reference 6 actions, candidate 4 actions)",
+            'stage divergence: action 3 detail reference="accepted" candidate="move rejected: fake rejection at 3"'])
+        self.assertTrue(lines[2].startswith("parity: scenario=two_object_sort seed=0 "))
+        self.assertEqual(sum(line.startswith("stage divergence:") for line in lines), 2)
+        # A rejection at the very first action, and the reference being the side that stopped early.
+        report = parity.compare_traces(self.reference, record_fake(reject_at=0))
+        self.assertEqual((report.first_stage_divergence.index, report.first_stage_divergence.reference_action_count,
+                          report.first_stage_divergence.candidate_action_count), (0, 6, 1))
+        self.assertEqual(parity.format_report(report).splitlines()[0],
+                         "stage divergence: first differing action index 0 (move): accepted reference=True, "
+                         "candidate=False (reference 6 actions, candidate 1 actions)")
+        reversed_report = parity.compare_traces(candidate, self.reference)
+        self.assertEqual(reversed_report.first_stage_divergence, replace(
+            divergence, reference_accepted=False, candidate_accepted=True,
+            reference_detail="move rejected: fake rejection at 3", candidate_detail="accepted",
+            reference_action_count=4, candidate_action_count=6))
+        self.assertEqual(parity.format_report(reversed_report).splitlines()[:2], [
+            "stage divergence: first differing action index 3 (move): accepted reference=False, candidate=True "
+            "(reference 4 actions, candidate 6 actions)",
+            'stage divergence: action 3 detail reference="move rejected: fake rejection at 3" candidate="accepted"'])
+        # A trace that simply ends earlier (no rejected action recorded) diverges where it ends.
+        truncated = replace(self.reference, actions=self.reference.actions[:2])
+        report = parity.compare_traces(self.reference, truncated)
+        self.assertEqual(report.first_stage_divergence, parity.StageDivergence(
+            2, "gripper", True, None, "blue-cube", None, "accepted", None, 6, 2))
+        self.assertEqual(parity.format_report(report).splitlines()[:2], [
+            "stage divergence: first differing action index 2 (gripper): issued in reference only "
+            "(reference 6 actions, candidate 2 actions)",
+            'stage divergence: action 2 detail reference="accepted" candidate=none (not issued)'])
+        self.assertEqual(parity.format_report(parity.compare_traces(truncated, self.reference)).splitlines()[:2], [
+            "stage divergence: first differing action index 2 (gripper): issued in candidate only "
+            "(reference 2 actions, candidate 6 actions)",
+            'stage divergence: action 2 detail reference=none (not issued) candidate="accepted"'])
+        # A held-object disagreement with both sides accepting is a stage divergence too.
+        record = self.reference.actions[3]
+        dropped = replace(self.reference, actions=self.reference.actions[:3] + (replace(record, held_object_id=None),)
+                          + self.reference.actions[4:])
+        report = parity.compare_traces(self.reference, dropped)
+        self.assertEqual(report.first_stage_divergence, replace(divergence, candidate_accepted=True,
+                                                               candidate_held=None, candidate_detail="accepted",
+                                                               candidate_action_count=6))
+        self.assertEqual(parity.format_report(report).splitlines()[:2], [
+            "stage divergence: first differing action index 3 (move): held reference='blue-cube', candidate=None "
+            "(reference 6 actions, candidate 6 actions)",
+            'stage divergence: action 3 detail reference="accepted" candidate="accepted"'])
+        # Without a stage divergence there is no such block: identical traces, metric-only violations,
+        # and a differing final verdict all keep opening with the header.
+        flipped = replace(self.reference, outcome=replace(self.reference.outcome, success=False))
+        for clean in (parity.compare_traces(self.reference, record_fake()),
+                      parity.compare_traces(self.reference, _after_perturbed(self.reference, 1, "blue-cube", dx_cm=1.6)),
+                      parity.compare_traces(self.reference, _with_initial_ee(self.reference, dx_cm=9.0)),
+                      parity.compare_traces(self.reference, flipped)):
+            self.assertIsNone(clean.first_stage_divergence)
+            self.assertTrue(parity.format_report(clean).splitlines()[0].startswith("parity: scenario="))
 
     def test_format_report_prints_tables_and_violations(self):
         clean = parity.format_report(parity.compare_traces(self.reference, record_fake()))
@@ -1253,6 +1416,64 @@ class ParityCliTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("first difference at action 0", stdout)
             self.assertIn("within_tolerance: False", stdout)
+
+    def test_compare_reports_a_differing_initial_state_without_failing(self):
+        with tempfile.TemporaryDirectory() as tempdir, self.stub_backend():
+            reference, other = Path(tempdir) / "ref.json", Path(tempdir) / "other.json"
+            self.run_main(["record", "--scenario", "two_object_sort", "--seed", "0", "--out", str(reference),
+                           "--sim-backend", "coppeliasim"])
+            data = json.loads(reference.read_text())
+            # states[0] is the initial state: the candidate starts with its end effector 9 cm away and
+            # turned 180 deg, like another backend's home configuration.
+            data["states"][0]["ee_position_m"][0] += 0.09
+            data["states"][0]["ee_quaternion_xyzw"] = [0.0, 0.0, 0.0, 1.0]
+            other.write_text(json.dumps(data))
+            code, stdout = self.run_main(["compare", "--reference", str(reference), "--candidate", str(other)])
+            self.assertEqual(code, 0, stdout)
+            self.assertIn("initial state differs between backends (not gated): end-effector position error 9.000 cm "
+                          "exceeds 2.0 cm; end-effector orientation error 180.00 deg exceeds 12.0 deg", stdout)
+            self.assertIn("| initial | 0.000 | 0.000 | 0.00 | 9.000 | 180.00 | - | - |", stdout)
+            self.assertIn("violations: none\nwithin_tolerance: True", stdout)
+            self.assertNotIn("- initial:", stdout)
+            # Agreeing initial states print no such line, and a divergence after an action is still
+            # gated (exit 1) next to a reported initial one.
+            code, stdout = self.run_main(["compare", "--reference", str(reference), "--candidate", str(reference)])
+            self.assertEqual(code, 0, stdout)
+            self.assertNotIn("initial state differs", stdout)
+            data["states"][1]["ee_position_m"][0] += 0.03  # states[1] is the after-state of action 0
+            other.write_text(json.dumps(data))
+            code, stdout = self.run_main(["compare", "--reference", str(reference), "--candidate", str(other)])
+            self.assertEqual(code, 1)
+            self.assertIn("initial state differs between backends (not gated)", stdout)
+            self.assertIn("- action 0: end-effector position error 3.000 cm exceeds 2.0 cm", stdout)
+            self.assertIn("within_tolerance: False", stdout)
+
+    def test_compare_and_replay_print_a_stage_divergence_first_and_still_exit_1(self):
+        record = []
+        stub = coppelia_stub(record, sim_for=lambda scene: FakeSim(scene, reject_at=3))
+        with tempfile.TemporaryDirectory() as tempdir, \
+                simulator_env(), patch.dict(sys.modules, {"roboarm.coppelia_sim": stub}), \
+                patch("roboarm.evaluation.perceive", return_value=SimpleNamespace(objects=(_ESTIMATE,))):
+            reference, stopped = Path(tempdir) / "ref.json", Path(tempdir) / "stopped.json"
+            parity.write_trace(record_fake(), reference)
+            parity.write_trace(record_fake(reject_at=3), stopped)
+            expected = [
+                "stage divergence: first differing action index 3 (move): accepted reference=True, candidate=False "
+                "(reference 6 actions, candidate 4 actions)",
+                'stage divergence: action 3 detail reference="accepted" candidate="move rejected: fake rejection at 3"',
+            ]
+            code, stdout = self.run_main(["compare", "--reference", str(reference), "--candidate", str(stopped)])
+            self.assertEqual(code, 1)
+            self.assertEqual(stdout.splitlines()[:3], expected + [
+                "parity: scenario=two_object_sort seed=0 reference=pybullet/Bullet "
+                + package_version("pybullet") + " candidate=pybullet/Bullet " + package_version("pybullet")])
+            self.assertIn("- action 3: reference accepted=True, candidate accepted=False", stdout)
+            self.assertIn("within_tolerance: False", stdout)
+            # The same block opens a replay whose candidate backend rejects the action.
+            code, stdout = self.run_main(["replay", "--reference", str(reference), "--sim-backend", "coppeliasim"])
+            self.assertEqual(code, 1)
+            self.assertEqual(stdout.splitlines()[:2], expected)
+            self.assertEqual(len(record), 1)
 
 
 # ---------------------------------------------------------------------------

@@ -17,6 +17,30 @@ conversion happens anywhere.
 * The remote client package is imported lazily inside :meth:`_CoppeliaSession.connect`,
   so ``import roboarm.coppelia_sim`` succeeds without it (CI installs neither the
   package nor the application).  The PyBullet backend remains the default.
+
+Three measured properties of the native ``FrankaEmikaPanda.ttm`` (4.10.0 rev0) shape the
+robot placement, the IK and the reported end-effector frame:
+
+* **Root placement.**  The model's root is the centre of its base pedestal, 4.13 cm
+  behind and 7.0 cm above joint 1's origin (joint 2 sits at root + (0.0413, 0, 0.263)
+  where pybullet_data's ``panda.urdf`` has it at base + (0, 0, 0.333)).  The model is
+  therefore placed at :data:`ROBOT_ROOT_M`, which puts joint 2 where the URDF puts it:
+  the pedestal stands on the table and forward kinematics at :data:`HOME_JOINTS` gives
+  PyBullet's EE position (0.402, -0.400, 1.056) to within 0.1 cm.
+* **IK seeding.**  The model carries the real Panda joint intervals (tighter than the
+  URDF's), and a damped-least-squares solve seeded from the home pose converges to a
+  branch with joints 2 and 7 pinned at their limits, 3-16 cm short of the target, for
+  most of the catalog's targets.  Every IK round therefore solves from several seeds
+  (:data:`IK_SEEDS`, the current joints, the home pose and the previous accepted
+  solution) and keeps the candidate that converged and stays clear of the joint limits,
+  moving the arm least from its current joints while the gripper is empty and taking the
+  widest limit margin while an object is held (see :class:`IKCandidate`).
+* **EE frame.**  The EE dummy has the hand frame's orientation.  :meth:`CoppeliaTableSim.read_state`
+  reports ``ee_quaternion_xyzw`` in PyBullet's EE-link convention -- the EE dummy's
+  orientation composed with a 180 degree rotation about the approach axis
+  (:data:`EE_PYBULLET_FRAME_QUATERNION`) -- so a reached move target reads the same
+  orientation (1, 0, 0, 0) as the PyBullet backend's ``panda_grasptarget``.  Control,
+  the move gate and the fingertip guard keep using the EE dummy's own orientation.
 """
 from __future__ import annotations
 
@@ -58,16 +82,41 @@ ARM_MAX_FORCE_N = 120.0
 FINGER_MAX_FORCE_N = 40.0
 GRIPPER_OPEN_M = 0.04
 GRIPPER_CLOSED_M = 0.0
-RESET_SETTLE_S = 0.25       # TableSim._reset_arm steps 60 x 1/240 s
+RESET_SETTLE_S = 0.25       # TableSim._reset_arm steps 60 x 1/240 s: one home-settle block
+RESET_SETTLE_MAX_S = 0.75   # the home pose is settled in blocks for at most this long
+RESET_JOINT_TOLERANCE_RAD = 0.02   # home is reached when every arm joint is this close to HOME_JOINTS
 MOVE_BLOCK_S = 0.75         # TableSim move settle block: 180 steps
+LIFT_FIRST_MIN_RISE_M = 0.01   # a move while holding that raises the EE by more than this lifts in place first
 GRIPPER_SETTLE_S = 0.5      # TableSim gripper settle: 120 steps
 IK_METHOD = "method_damped_least_squares"
 IK_DAMPING = 0.1
 IK_MAX_ITERATIONS = 200
+# Every IK round solves from the current joints, the previous accepted solution, HOME_JOINTS and
+# these fixed seeds, then keeps the best candidate (IKCandidate.rank).  The seeds differ in the
+# wrist: seeded with joint 7 above zero (HOME_JOINTS has 0.8) the damped least squares walks
+# joint 7 up to its limit and stops 3-16 cm short of most catalog targets, whereas a wrist at
+# zero or unwound to -1.5 rad converges exactly (measured on 4.10.0 rev0 over the catalog).
+IK_SEEDS = (
+    (0.0, 1.0, 0.0, -2.3, 0.0, 1.8, 0.0),     # shoulder forward, wrist at zero: the widest limit margins
+    (0.0, -0.5, 0.0, -2.3, 0.0, 1.8, -1.5),   # wrist unwound: converges where the others saturate
+)
+IK_SOLVE_TOLERANCE_M = 0.01              # a candidate converged when its IK-world FK error is within this ...
+IK_SOLVE_TOLERANCE_DEG = 5.0             # ... and its FK orientation error within this
+IK_MIN_LIMIT_MARGIN_RAD = math.radians(2.0)   # and stays clear of the limits when every joint is this far inside
 
 PANDA_MODEL_ENV = "ROBOARM_COPPELIA_PANDA_MODEL"
 PANDA_MODEL_RELATIVE_PATH = os.path.join("models", "robots", "non-mobile", "FrankaEmikaPanda.ttm")
-ROBOT_BASE_M = (0.0, -0.40, TABLE_Z_M)   # TableSim mounts the arm at the near table edge
+ROBOT_BASE_M = (0.0, -0.40, TABLE_Z_M)   # TableSim mounts the arm at the near table edge (URDF base frame)
+# The native model's root is the centre of its base pedestal: joint 2 sits at root + (0.0413, 0, 0.263)
+# where the URDF has it at base + (0, 0, 0.333) (measured on 4.10.0 rev0).  Placing the root at this
+# offset puts joint 2 where pybullet_data's panda.urdf puts it, so the pedestal stands on the table
+# and FK at HOME_JOINTS gives PyBullet's EE position (0.402, -0.400, 1.056) to within 0.1 cm.
+PANDA_ROOT_IN_URDF_BASE_M = (-0.0413, 0.0, 0.070)
+ROBOT_ROOT_M = tuple(base + offset for base, offset in zip(ROBOT_BASE_M, PANDA_ROOT_IN_URDF_BASE_M))
+
+# PyBullet's EE-link convention for ``read_state()``: the EE dummy's orientation composed (right
+# multiplied) with a 180 degree rotation about the local approach axis, x -> -x, y -> -y, z -> z.
+EE_PYBULLET_FRAME_QUATERNION = (0.0, 0.0, 1.0, 0.0)
 
 TABLE_SIZES_M = (0.60, 0.60, 0.05)      # full extents; top face at 0.625 m = TABLE_Z_M
 TABLE_CENTRE_M = (0.45, 0.0, 0.600)
@@ -537,6 +586,15 @@ class _CoppeliaSession:
         return float(self.sim.getJointVelocity(int(handle)))
 
     @_remote
+    def joint_interval(self, handle: int) -> tuple[float, float]:
+        """``(lower, upper)`` position limits of a non-cyclic joint (``sim.getJointInterval``
+        returns ``[lower, range]``); a cyclic joint reports ``(-inf, inf)``."""
+        cyclic, interval = self.sim.getJointInterval(int(handle))
+        if cyclic:
+            return (-math.inf, math.inf)
+        return (float(interval[0]), float(interval[0]) + float(interval[1]))
+
+    @_remote
     def load_model(self, path: str) -> int:
         return int(self.sim.loadModel(path))
 
@@ -857,6 +915,51 @@ class _Camera:
     frame_id: int = 0
 
 
+@dataclass(frozen=True)
+class IKCandidate:
+    """One IK solution with its quality: the forward kinematics of the solution (in the IK
+    world) against the target, its distance from the joint limits and from the arm's current
+    joints.
+
+    :attr:`rank` orders the candidates of one round, lower is better.  A converged candidate
+    (FK error within ``IK_SOLVE_TOLERANCE_M`` and ``IK_SOLVE_TOLERANCE_DEG``) comes before any
+    that did not converge; among converged candidates one that stays clear of the limits (every
+    joint at least ``IK_MIN_LIMIT_MARGIN_RAD`` inside its interval) comes before a saturated
+    one.  Then, with an empty gripper, the candidate that moves the arm least from its current
+    joints wins -- consecutive moves stay on one IK branch, so the open fingers descend onto
+    the target instead of sweeping through it.  While an object is held (``holding``) the
+    widest limit margin wins instead: the held body is rigidly attached and on MuJoCo the
+    fingers' squeeze leaves the pads sunk into it, so a lift whose joint path starts by
+    dragging it along the table stalls the arm, whereas the wide-margin branch lifts cleanly
+    (measured over the catalog).  The remaining keys are the FK error and the travel.  A
+    candidate that did not converge is ranked by its FK position error alone, which is what
+    the move gate judges.
+    """
+
+    joints: tuple[float, ...]
+    position_error_m: float
+    orientation_error_deg: float
+    limit_margin_rad: float
+    travel_rad: float
+    holding: bool = False
+
+    @property
+    def converged(self) -> bool:
+        return (self.position_error_m <= IK_SOLVE_TOLERANCE_M
+                and self.orientation_error_deg <= IK_SOLVE_TOLERANCE_DEG)
+
+    @property
+    def clear_of_limits(self) -> bool:
+        return self.limit_margin_rad >= IK_MIN_LIMIT_MARGIN_RAD
+
+    @property
+    def rank(self) -> tuple[int, int, float, float, float]:
+        if not self.converged:
+            return (1, 0, self.position_error_m, self.travel_rad, -self.limit_margin_rad)
+        continuity = (-self.limit_margin_rad, self.travel_rad) if self.holding else (self.travel_rad, -self.limit_margin_rad)
+        return (0, 0 if self.clear_of_limits else 1, *continuity, self.position_error_m)
+
+
 # ----------------------------------------------------------------------------------------
 # The backend
 # ----------------------------------------------------------------------------------------
@@ -878,7 +981,12 @@ class CoppeliaTableSim:
     * ``read_state()``/``get_body_pose``/``get_body_velocity``/``grasp_constraint_active``
       mirror ``TableSim`` (``step_count`` counts the steps taken through ``_step`` -- the
       single stepping path used by ``_advance``, the ``p`` shim and the placement oracle --
-      and ``sim_time_s`` is the application clock since the arm reset);
+      and ``sim_time_s`` is the application clock since the arm reset); ``ee_quaternion_xyzw``
+      is reported in PyBullet's EE-link convention (see the module docstring) while the
+      move gate and the fingertip guard judge the EE dummy's own orientation;
+    * every IK round solves from several seeds and keeps the candidate with the smallest
+      FK error that stays clear of the joint limits (:class:`IKCandidate`), because a solve
+      seeded only from the current joints saturates at the limits for most catalog targets;
     * ``reset()`` rebuilds the scene; ``close()`` removes exactly the handles this instance
       created (the gripper rig's included), leaves the rest of the application's scene alone,
       and can be repeated after a failed cleanup.
@@ -922,6 +1030,8 @@ class CoppeliaTableSim:
         self.robot = None
         self.ee_link = None
         self.arm_joints: list[int] = []
+        self._joint_limits: list[tuple[float, float]] = []   # (lower, upper) per arm joint
+        self._ik_solution: tuple[float, ...] | None = None    # joints of the last accepted move
         self.gripper_joints: list[int] = []
         self.pads: list[int] = []
         self.hand = None
@@ -1005,11 +1115,13 @@ class CoppeliaTableSim:
         if len(arm) != len(HOME_JOINTS):
             raise RuntimeError(f"expected {len(HOME_JOINTS)} revolute arm joints in the Panda model, found {len(arm)}")
         self.arm_joints = arm
+        self._joint_limits = [session.joint_interval(j) for j in arm]   # the IK candidates' limit margins
+        self._ik_solution = None
         flange = [h for h in session.tree_objects(self.robot, sim.object_forcesensor_type)
                   if session.alias(h).endswith("connection")]
         if len(flange) != 1:
             raise RuntimeError(f"expected one flange force sensor ending in 'connection', found {len(flange)}")
-        session.set_object_position(self.robot, ROBOT_BASE_M)
+        session.set_object_position(self.robot, ROBOT_ROOT_M)   # joint 2 where the URDF base puts it
         # The rig's objects are tracked from creation: until each is parented into the model tree
         # it sits at scene level, so a failure in between must still let the teardown remove it.
         hand = session.create_cuboid(HAND_SIZES_M, HAND_COLOR_RGB, static=False, respondable=False,
@@ -1082,17 +1194,31 @@ class CoppeliaTableSim:
             WORKSPACE_ORIGIN_M, segmentation_scheme="coded_handle",
             instance_colors=tuple((o.body_id, o.color) for o in self.objects))
 
-    def _reset_arm(self) -> None:
-        """Drive the arm to the home pose with open fingers and let it settle (0.25 s).
+    def _home_error_rad(self) -> float:
+        """Largest distance of any arm joint from ``HOME_JOINTS``."""
+        return max(abs(self._session.joint_position(j) - q) for j, q in zip(self.arm_joints, HOME_JOINTS))
 
-        Like ``TableSim._reset_arm``, the reset steps bypass the ``step_count`` clock, so a
-        fresh simulator reports 0 steps and ``sim_time_s`` 0.
+    def _reset_arm(self) -> None:
+        """Drive the arm to the home pose with open fingers and let it settle there.
+
+        ``TableSim._reset_arm`` writes the pose directly and steps 60 x 1/240 s; here the
+        position controller carries the arm from the model's default pose, so the reset
+        steps ``RESET_SETTLE_S`` blocks until every arm joint is within
+        ``RESET_JOINT_TOLERANCE_RAD`` of ``HOME_JOINTS`` and at most ``RESET_SETTLE_MAX_S``
+        (the model's position controller needed about 0.5 s in practice; 0.25 s left joint 4
+        0.23 rad short).  Like ``TableSim._reset_arm``, the reset steps bypass the
+        ``step_count`` clock, so a fresh simulator reports 0 steps and ``sim_time_s`` 0.
         """
         for joint, q in zip(self.arm_joints, HOME_JOINTS):
             self._session.set_joint_target(joint, q)
         for joint in self.gripper_joints:
             self._session.set_joint_target(joint, GRIPPER_OPEN_M)
-        self._advance(RESET_SETTLE_S, self._raw_steps)
+        settled_s = 0.0
+        while True:
+            self._advance(RESET_SETTLE_S, self._raw_steps)
+            settled_s += RESET_SETTLE_S
+            if self._home_error_rad() < RESET_JOINT_TOLERANCE_RAD or settled_s >= RESET_SETTLE_MAX_S - 1e-9:
+                break
         self.step_count = 0
         self._clock_origin_s = self._session.simulation_time()
 
@@ -1127,6 +1253,9 @@ class CoppeliaTableSim:
         ``sim_time_s`` is the application's simulation clock (``sim.getSimulationTime()``)
         measured from the end of the arm reset, and ``step_count`` the steps taken through
         ``_step`` since then.  Poses and velocities are world-frame, JSON-plain tuples.
+        ``ee_quaternion_xyzw`` is the EE dummy's orientation in PyBullet's EE-link
+        convention: composed with a 180 degree rotation about the approach axis, so a
+        reached move target reads (1, 0, 0, 0) exactly like the PyBullet backend.
         """
         position, quaternion = self._session.object_pose(self.ee_link)
         held_id = self.held.body_id if self.held is not None else None
@@ -1144,7 +1273,7 @@ class CoppeliaTableSim:
             joint_positions_rad=tuple(self._session.joint_position(j) for j in self.arm_joints),
             finger_positions=tuple(self._session.joint_position(j) for j in self.gripper_joints),
             ee_position_m=tuple(float(v) for v in position),
-            ee_quaternion_xyzw=tuple(float(v) for v in quaternion),
+            ee_quaternion_xyzw=quaternion_multiply(quaternion, EE_PYBULLET_FRAME_QUATERNION),
             objects=tuple(objects),
             held_id=held_id,
         )
@@ -1213,14 +1342,60 @@ class CoppeliaTableSim:
     def _ee_pose(self):
         return self._session.object_pose(self.ee_link)
 
+    def _limit_margin(self, joints) -> float:
+        """Smallest distance of any arm joint in ``joints`` to an end of its interval
+        (negative when outside; a cyclic joint's interval is infinite)."""
+        return min(min(float(q) - lower, upper - float(q)) for q, (lower, upper) in zip(joints, self._joint_limits))
+
+    def _ik_seeds(self, current) -> list[list[float]]:
+        """The seeds of one IK round in tie-break order: the current joints, the previous
+        accepted solution, ``HOME_JOINTS`` and ``IK_SEEDS``; a seed equal to an earlier one
+        is skipped."""
+        seeds = [[float(v) for v in current]]
+        earlier = (self._ik_solution,) if self._ik_solution is not None else ()
+        for seed in earlier + (HOME_JOINTS,) + IK_SEEDS:
+            candidate = [float(v) for v in seed]
+            if candidate not in seeds:
+                seeds.append(candidate)
+        return seeds
+
+    def _ik_candidate(self, target, orientation, current) -> IKCandidate | None:
+        """Score the IK world's current joint vector against the target (forward kinematics
+        in the IK world) and its travel from ``current``.  ``None`` when the IK world cannot
+        be read: the fingertip guard, which needs the same read, then reports the failure as
+        a closed rejection."""
+        env, _group, ik_joints, ik_tip, _ik_target = self._ik
+        joints = tuple(self._session.ik_joint_positions(env, ik_joints))
+        try:
+            position, quaternion = self._session.ik_tip_pose(env, ik_tip)
+        except RuntimeError:
+            return None
+        travel = sum(abs(float(q) - float(c)) for q, c in zip(joints, current))
+        return IKCandidate(joints, math.dist(position, target), _orientation_error_deg(quaternion, orientation),
+                           self._limit_margin(joints), travel, holding=self.held is not None)
+
     def _solve_ik(self, target, orientation) -> list[float]:
-        """One damped-least-squares IK round seeded from the CURRENT joint state (the IK world
-        is synced from the scene first); returns the arm joint positions it found."""
+        """One IK round: solve from every seed (:meth:`_ik_seeds`, the IK world is synced
+        from the scene first) and return the best candidate's arm joint positions
+        (:attr:`IKCandidate.rank`).  When no candidate could be scored the first seed is
+        returned unsolved.  The scene is never written by IK; the IK world is left at the
+        returned solution."""
         env, group, ik_joints, _ik_tip, ik_target = self._ik
         self._session.ik_sync(env, group)
+        current = self._session.ik_joint_positions(env, ik_joints)
         self._session.ik_set_target_pose(env, ik_target, tuple(target) + tuple(orientation))
-        self._session.ik_handle_group(env, group)
-        return self._session.ik_joint_positions(env, ik_joints)
+        best: IKCandidate | None = None
+        first_seed: list[float] | None = None
+        for seed in self._ik_seeds(current):
+            first_seed = seed if first_seed is None else first_seed
+            self._session.ik_set_joint_positions(env, ik_joints, seed)
+            self._session.ik_handle_group(env, group)
+            candidate = self._ik_candidate(target, orientation, current)
+            if candidate is not None and (best is None or candidate.rank < best.rank):
+                best = candidate
+        joints = list(best.joints) if best is not None else list(first_seed)
+        self._session.ik_set_joint_positions(env, ik_joints, [float(q) for q in joints])
+        return joints
 
     def _predicted_min_tip_z_above_table_cm(self, joints) -> float:
         """Lowest pad corner (cm above the table) at the IK candidate pose.
@@ -1246,50 +1421,12 @@ class CoppeliaTableSim:
                                            f"{WORKSPACE_MAX_Z_CM:g} cm workspace")
             target = workspace_target_m(x, y, z, self.table_z)
             orientation = self._orientation
-            prev_round_err_m = None
-            error = math.inf
-            orientation_error = math.inf
-            for _round in range(self.move_max_rounds):
-                joints = self._solve_ik(target, orientation)
-                if len(joints) >= len(self.arm_joints):
-                    try:
-                        min_tip_cm = self._predicted_min_tip_z_above_table_cm(joints)
-                    except Exception as exc:  # fail closed: the guard is a safety invariant
-                        return ActionResult(False, f"move rejected: fingertip clearance check failed "
-                                                   f"({type(exc).__name__}: {exc})")
-                    if min_tip_cm < self.min_tip_clearance_cm:
-                        return ActionResult(False,
-                            f"move rejected before execution: predicted fingertip height {min_tip_cm:.2f} cm "
-                            f"above the table (minimum {self.min_tip_clearance_cm:.2f} cm); increase z_cm")
-                for joint, q in zip(self.arm_joints, joints[:len(self.arm_joints)]):
-                    self._session.set_joint_target(joint, q)
-                prev_block_err_m = None
-                for _block in range(self.move_settle_blocks):
-                    self._advance(MOVE_BLOCK_S)   # first block == the pre-rounds behaviour
-                    position, quaternion = self._ee_pose()
-                    error = math.dist(position, target)
-                    orientation_error = _orientation_error_deg(quaternion, orientation)
-                    # Both gates must pass; orientation is judged only when position passes.
-                    if _move_accepted(error, orientation_error, self.move_tolerance_m,
-                                      self.move_orientation_tolerance_deg):
-                        return ActionResult(True, f"Panda arm reached target (position error {error * 100:.1f} cm, "
-                                                  f"orientation error {orientation_error:.1f} deg)")
-                    if error <= self.move_tolerance_m:
-                        break  # position passes, orientation fails -> next re-IK round
-                    if prev_block_err_m is not None and (prev_block_err_m - error) * 100 < self.move_stall_cm:
-                        break  # settling stalled -> fresh IK round
-                    prev_block_err_m = error
-                if error <= self.move_tolerance_m:
-                    continue  # orientation-only failure: all rounds before terminal reject
-                if prev_round_err_m is not None and (prev_round_err_m - error) * 100 < self.move_stall_cm:
-                    break  # re-IK stopped helping -> reject below
-                prev_round_err_m = error
-            if error > self.move_tolerance_m:
-                return ActionResult(False, f"move failed: end-effector position error {error * 100:.1f} cm "
-                                           f"exceeds 2.0 cm")
-            return ActionResult(False, f"move failed: end-effector orientation error {orientation_error:.1f} deg "
-                                       f"exceeds {self.move_orientation_tolerance_deg:.1f} deg "
-                                       f"(position error {error * 100:.1f} cm)")
+            lift = self._lift_before_transport(target)
+            if lift is not None:
+                result = self._move_to(lift, orientation)
+                if not result.accepted:
+                    return result
+            return self._move_to(target, orientation)
         if action.kind == "gripper" and action.state in ("open", "closed"):
             if action.state == "closed" and (self.held is not None or self._grasp_constraint is not None):
                 held_id = self.held.object_id if self.held is not None else "an object"
@@ -1317,6 +1454,74 @@ class CoppeliaTableSim:
                 self._release_grasp()   # fingers open while still attached, then the object is released
             return ActionResult(True, "parallel jaw gripper " + action.state)
         return ActionResult(False, "unknown or malformed action")
+
+    def _lift_before_transport(self, target) -> tuple[float, float, float] | None:
+        """While an object is held, a move that also raises the end-effector is executed as an
+        in-place lift to the target height first: ``(current EE x, current EE y, target z)``,
+        else ``None``.
+
+        The arm moves in joint space between IK solutions, and with the object rigidly attached
+        a lateral move from a grasp pose can start by dragging it along the table; on MuJoCo the
+        position controller then stalls and the move ends tens of centimetres short (measured on
+        4.10.0 rev0: ``edge_to_edge`` seeds 0 and 2, 40 cm, with every grasp and every later
+        move otherwise succeeding).  Lifting clear of the table first costs one extra settle
+        per transport.  Descents and moves with an empty gripper are not split, so PyBullet's
+        action semantics (one target, one acceptance gate) are unchanged: the lift target is
+        judged by the same gate, and a failed lift fails the move with the same detail strings."""
+        if self.held is None or target[2] - self._ee_pose()[0][2] < LIFT_FIRST_MIN_RISE_M:
+            return None
+        position, _quaternion = self._ee_pose()
+        return (position[0], position[1], target[2])
+    def _move_to(self, target, orientation) -> ActionResult:
+        """The four-round IK move of ``TableSim.execute`` (tip guard, settle blocks, dual gate,
+        stall rule, terminal rejects) toward one world-frame ``target``; the detail strings are
+        ``TableSim``'s.  Called once per move, or twice when :meth:`_lift_before_transport`
+        splits a move while holding into an in-place lift and the lateral move."""
+        prev_round_err_m = None
+        error = math.inf
+        orientation_error = math.inf
+        for _round in range(self.move_max_rounds):
+            joints = self._solve_ik(target, orientation)
+            if len(joints) >= len(self.arm_joints):
+                try:
+                    min_tip_cm = self._predicted_min_tip_z_above_table_cm(joints)
+                except Exception as exc:  # fail closed: the guard is a safety invariant
+                    return ActionResult(False, f"move rejected: fingertip clearance check failed "
+                                               f"({type(exc).__name__}: {exc})")
+                if min_tip_cm < self.min_tip_clearance_cm:
+                    return ActionResult(False,
+                        f"move rejected before execution: predicted fingertip height {min_tip_cm:.2f} cm "
+                        f"above the table (minimum {self.min_tip_clearance_cm:.2f} cm); increase z_cm")
+            for joint, q in zip(self.arm_joints, joints[:len(self.arm_joints)]):
+                self._session.set_joint_target(joint, q)
+            prev_block_err_m = None
+            for _block in range(self.move_settle_blocks):
+                self._advance(MOVE_BLOCK_S)   # first block == the pre-rounds behaviour
+                position, quaternion = self._ee_pose()
+                error = math.dist(position, target)
+                orientation_error = _orientation_error_deg(quaternion, orientation)
+                # Both gates must pass; orientation is judged only when position passes.
+                if _move_accepted(error, orientation_error, self.move_tolerance_m,
+                                  self.move_orientation_tolerance_deg):
+                    self._ik_solution = tuple(float(q) for q in joints[:len(self.arm_joints)])   # a seed for later rounds
+                    return ActionResult(True, f"Panda arm reached target (position error {error * 100:.1f} cm, "
+                                              f"orientation error {orientation_error:.1f} deg)")
+                if error <= self.move_tolerance_m:
+                    break  # position passes, orientation fails -> next re-IK round
+                if prev_block_err_m is not None and (prev_block_err_m - error) * 100 < self.move_stall_cm:
+                    break  # settling stalled -> fresh IK round
+                prev_block_err_m = error
+            if error <= self.move_tolerance_m:
+                continue  # orientation-only failure: all rounds before terminal reject
+            if prev_round_err_m is not None and (prev_round_err_m - error) * 100 < self.move_stall_cm:
+                break  # re-IK stopped helping -> reject below
+            prev_round_err_m = error
+        if error > self.move_tolerance_m:
+            return ActionResult(False, f"move failed: end-effector position error {error * 100:.1f} cm "
+                                       f"exceeds 2.0 cm")
+        return ActionResult(False, f"move failed: end-effector orientation error {orientation_error:.1f} deg "
+                                   f"exceeds {self.move_orientation_tolerance_deg:.1f} deg "
+                                   f"(position error {error * 100:.1f} cm)")
 
     def _grasp_candidates(self) -> list[SimObject]:
         """Scene objects contacted by BOTH pads (a single pad touching is not a grasp)."""
@@ -1420,6 +1625,7 @@ class CoppeliaTableSim:
         self.held = self._grasp_constraint = self._attached_body_id = None
         self.ee_link = self.hand = self.table = None
         self.arm_joints, self.gripper_joints, self.pads = [], [], []
+        self._joint_limits, self._ik_solution = [], None
         self.camera = self.wrist_camera = None
         self.simulator_version = None
         if close_session and not errors:

@@ -20,7 +20,7 @@ This module is that separation for the scripted baseline
    test gates only the build-stable measures (the action list, the accepted
    and held flags, the oracle booleans, and the end-effector trajectory) and
    prints the object deltas, while :func:`compare_traces` itself compares
-   everything, strictly.
+   every gated snapshot strictly (the initial state is reported, never gated).
    ``variation_cm`` is part of every trace, and :func:`compare_traces` (so the
    ``compare`` and ``replay`` commands) refuses traces whose variation
    differs: a trace recorded at another variation is another scene.
@@ -36,7 +36,17 @@ This module is that separation for the scripted baseline
    position/orientation error, stage agreement (accepted flag, held object),
    the final outcome booleans, the distance to goal per backend, and the mean
    sim/wall time per action.  Divergence is data: every violation is listed
-   with its exact numbers and the ``compare`` command exits 1.
+   with its exact numbers and the ``compare`` command exits 1.  Two rules
+   keep a cross-backend report readable.  The initial state (before action
+   0) is measured and printed with the same tolerances but never counts as a
+   violation: backends legitimately start differently (home joint
+   configuration, how the scene settles), and gating that would fail every
+   cross-backend report whatever the actions do -- the per-action and
+   settled snapshots are what decide.  A stage divergence (one trace stops
+   early, or an action's accepted flag or held object differs) is gated like
+   any violation, and the printed report opens with its first differing
+   action index and both backends' ``detail`` strings, because every later
+   row follows from it.
 
 The tolerances (:data:`DEFAULT_TOLERANCES`) are *characterization*
 tolerances -- the band inside which two backends are considered to have
@@ -103,9 +113,12 @@ class Tolerances:
     """Characterization tolerances for :func:`compare_traces` (gap analysis 3.1).
 
     Object and end-effector poses are compared after every action and after
-    the release settle.  These are *not* task-oracle thresholds: the oracle's
-    2 cm IK bound, 3/5 cm placement tolerance, 1.5 cm height, and velocity
-    gates stay untouched on every backend.
+    the release settle.  The initial snapshot (before action 0) is measured
+    with the same tolerances but only reported, never gated: backends
+    legitimately start differently (home joint configuration, settle).  These
+    are *not* task-oracle thresholds: the oracle's 2 cm IK bound, 3/5 cm
+    placement tolerance, 1.5 cm height, and velocity gates stay untouched on
+    every backend.
     """
     object_xy_cm: float = 1.5
     object_z_cm: float = 1.0
@@ -535,6 +548,9 @@ class Violation:
     outcome boolean; ``reference``/``candidate`` are the two values).
     ``state`` names the snapshot (``initial``, ``action <i>``, ``settled``,
     or ``final``) and ``action_index`` the action for action-scoped kinds.
+    A divergence at ``initial`` is informational only -- it is reported
+    through ``ParityReport.initial_divergences``, never gated -- because
+    backends legitimately start differently; every other snapshot is gated.
     Positions in ``reference``/``candidate`` are workspace cm (Z above the
     table); ``object_z`` carries the Z component and ``object_xy`` the
     ``(X, Y)`` pair.
@@ -567,6 +583,33 @@ class ActionDifference:
 
 
 @dataclass(frozen=True)
+class StageDivergence:
+    """The first action at which the two traces' stages diverged.
+
+    That is the action of the first stage violation (``stage_accepted``,
+    ``stage_held``, or ``action_missing``): one backend rejected a move the
+    other accepted, grasped (or released) where the other did not, or stopped
+    there so that every later action was issued on one side only.  ``index``
+    is that action and ``kind`` its action kind; the ``reference_*`` and
+    ``candidate_*`` fields carry each trace's accepted flag, held object, and
+    ``ActionResult.detail`` string for it (``None`` for a trace that did not
+    issue it) and its total number of actions.  The facts are gated through
+    :attr:`ParityReport.violations` as before; the report repeats them first
+    because every later row is a consequence of this action.
+    """
+    index: int
+    kind: str
+    reference_accepted: bool | None
+    candidate_accepted: bool | None
+    reference_held: str | None
+    candidate_held: str | None
+    reference_detail: str | None
+    candidate_detail: str | None
+    reference_action_count: int
+    candidate_action_count: int
+
+
+@dataclass(frozen=True)
 class FinalComparison:
     """Outcome, distance, and timing of both traces (wall times are ``None``
     for a trace read from a file, which does not store them)."""
@@ -592,13 +635,23 @@ class ParityReport:
     """Result of :func:`compare_traces`: every error, every violation, and
     ``within_tolerance`` (True iff there are no violations).
 
-    ``frame_hashes_identical`` compares the recorded camera-frame hashes
-    (``None`` when either trace has no captures; ``captures`` holds the
-    per-trace counts).  It is informational only -- different renderers never
-    produce the same pixels, so it never contributes to ``within_tolerance``.
+    ``violations`` are gated: they decide ``within_tolerance`` and so the
+    ``compare``/``replay`` exit code.  ``initial_divergences`` is what the
+    initial snapshot (before action 0) would have contributed -- the same
+    :class:`Violation` records with their exact numbers -- but it is
+    informational only, like ``frame_hashes_identical`` (``None`` when either
+    trace has no captures; ``captures`` holds the per-trace counts; different
+    renderers never produce the same pixels): backends legitimately start
+    differently (home joint configuration, settle), so gating the initial
+    state would fail every cross-backend report whatever the actions do.  The
+    initial deltas stay visible in ``initial`` and in the printed report.
     ``first_action_difference`` is likewise informational: the first index at
     which the two traces issued different ``Action`` values (``None`` when the
     lists are identical); the report prints it as a warning.
+    ``first_stage_divergence`` is the first action whose stage flags differ
+    (see :class:`StageDivergence`; ``None`` when every action agrees on
+    acceptance and held object and both traces issued the same actions); the
+    printed report opens with it.
     """
     scenario: str
     seed: int
@@ -607,7 +660,9 @@ class ParityReport:
     tolerances: Tolerances
     within_tolerance: bool
     violations: tuple[Violation, ...]
+    initial_divergences: tuple[Violation, ...]
     first_action_difference: ActionDifference | None
+    first_stage_divergence: StageDivergence | None
     initial: StateComparison
     actions: tuple[ActionComparison, ...]
     settled: StateComparison | None
@@ -697,44 +752,52 @@ def compare_traces(reference: Trace, candidate: Trace, *, tolerances: Tolerances
     Both traces must describe the same scenario, seed, and variation.  States
     are compared at the initial snapshot, after every action both traces
     issued, and after the release settle; objects are matched by
-    ``object_id``.  An action one trace issued and the other did not (one
-    backend rejected earlier) is reported as a stage divergence through
-    ``action_missing``, never as a crash.  ``within_tolerance`` is True only
-    when there are no violations at all.  A difference between the two
-    ``Action`` lists is not a violation (two ``record`` traces reflect their
-    own backends' perception); it is reported through
-    ``first_action_difference``.
+    ``object_id``.  The initial snapshot is reported, not gated: backends
+    legitimately start differently (home joint configuration, settle), so
+    its deltas are listed in ``initial_divergences`` and never among the
+    violations; the per-action and settled snapshots are gated.  An action
+    one trace issued and the other did not (one backend rejected earlier) is
+    reported as a stage divergence through ``action_missing``, never as a
+    crash, and ``first_stage_divergence`` names the first action at which the
+    stages differ.  ``within_tolerance`` is True only when there are no
+    violations at all.  A difference between the two ``Action`` lists is not
+    a violation (two ``record`` traces reflect their own backends'
+    perception); it is reported through ``first_action_difference``.
     """
     _require_same_episode(reference, candidate)
     violations: list[Violation] = []
-    initial, found = _compare_state("initial", None, reference.initial, candidate.initial, tolerances)
-    violations += found
+    initial, initial_divergences = _compare_state("initial", None, reference.initial, candidate.initial, tolerances)
     actions: list[ActionComparison] = []
+    stage_divergence: StageDivergence | None = None
     for index in range(max(len(reference.actions), len(candidate.actions))):
         ref = reference.actions[index] if index < len(reference.actions) else None
         cand = candidate.actions[index] if index < len(candidate.actions) else None
+        stage_found: list[Violation] = []
         if ref is None or cand is None:
             issued_in = "reference" if cand is None else "candidate"
-            violations.append(Violation(
+            stage_found.append(Violation(
                 "action_missing", f"action {index}", index, None, None, None, len(reference.actions),
                 len(candidate.actions),
                 f"action {index}: issued in {issued_in} only (reference {len(reference.actions)} actions, "
                 f"candidate {len(candidate.actions)} actions)"))
             actions.append(ActionComparison(index, (ref or cand).action.kind, None, None, None, None, None))
-            continue
-        if ref.accepted != cand.accepted:
-            violations.append(Violation(
-                "stage_accepted", f"action {index}", index, None, None, None, ref.accepted, cand.accepted,
-                f"action {index}: reference accepted={ref.accepted}, candidate accepted={cand.accepted}"))
-        if ref.held_object_id != cand.held_object_id:
-            violations.append(Violation(
-                "stage_held", f"action {index}", index, None, None, None, ref.held_object_id, cand.held_object_id,
-                f"action {index}: held object reference={ref.held_object_id!r}, "
-                f"candidate={cand.held_object_id!r}"))
-        after, found = _compare_state(f"action {index}", index, ref.after, cand.after, tolerances)
-        violations += found
-        actions.append(ActionComparison(index, ref.action.kind, ref.accepted, cand.accepted, ref.held_object_id,
-                                        cand.held_object_id, after))
+            violations += stage_found
+        else:
+            if ref.accepted != cand.accepted:
+                stage_found.append(Violation(
+                    "stage_accepted", f"action {index}", index, None, None, None, ref.accepted, cand.accepted,
+                    f"action {index}: reference accepted={ref.accepted}, candidate accepted={cand.accepted}"))
+            if ref.held_object_id != cand.held_object_id:
+                stage_found.append(Violation(
+                    "stage_held", f"action {index}", index, None, None, None, ref.held_object_id, cand.held_object_id,
+                    f"action {index}: held object reference={ref.held_object_id!r}, "
+                    f"candidate={cand.held_object_id!r}"))
+            after, found = _compare_state(f"action {index}", index, ref.after, cand.after, tolerances)
+            violations += stage_found + found
+            actions.append(ActionComparison(index, ref.action.kind, ref.accepted, cand.accepted, ref.held_object_id,
+                                            cand.held_object_id, after))
+        if stage_divergence is None and stage_found:
+            stage_divergence = _stage_divergence(index, reference, candidate, ref, cand)
     settled = None
     if reference.settled is not None and candidate.settled is not None:
         settled, found = _compare_state("settled", None, reference.settled, candidate.settled, tolerances)
@@ -756,9 +819,27 @@ def compare_traces(reference: Trace, candidate: Trace, *, tolerances: Tolerances
         scenario=reference.scenario, seed=reference.seed, reference=_backend_label(reference.environment),
         candidate=_backend_label(candidate.environment), tolerances=tolerances,
         within_tolerance=not violations, violations=tuple(violations),
-        first_action_difference=_first_action_difference(reference, candidate), initial=initial,
+        initial_divergences=tuple(initial_divergences),
+        first_action_difference=_first_action_difference(reference, candidate),
+        first_stage_divergence=stage_divergence, initial=initial,
         actions=tuple(actions), settled=settled, final=final, frame_hashes_identical=identical,
         frames_compared=frames, captures=(len(reference.captures), len(candidate.captures)))
+
+
+def _stage_divergence(index: int, reference: Trace, candidate: Trace, ref: ActionRecord | None,
+                      cand: ActionRecord | None) -> StageDivergence:
+    """The :class:`StageDivergence` for action ``index``: each side's stage
+    facts as it recorded them (``None`` for a side that did not issue the
+    action), with both traces' action counts."""
+    return StageDivergence(
+        index=index, kind=(ref or cand).action.kind,
+        reference_accepted=None if ref is None else ref.accepted,
+        candidate_accepted=None if cand is None else cand.accepted,
+        reference_held=None if ref is None else ref.held_object_id,
+        candidate_held=None if cand is None else cand.held_object_id,
+        reference_detail=None if ref is None else ref.detail,
+        candidate_detail=None if cand is None else cand.detail,
+        reference_action_count=len(reference.actions), candidate_action_count=len(candidate.actions))
 
 
 _EPISODE_FIELDS = ("scenario", "seed", "variation_cm")
@@ -814,11 +895,68 @@ def _state_row(label: str, state: StateComparison, ref_accepted: bool | None, ca
             f"| {accepted} | {held} |")
 
 
+def _without_label(message: str, state: str) -> str:
+    """A violation message without its leading snapshot label (``initial:`` or
+    ``initial <object>:``, ``action 3:`` ...), for lines that name the
+    snapshot themselves."""
+    return message[len(state):].lstrip(": ")
+
+
+def _detail_text(detail: str | None) -> str:
+    return "none (not issued)" if detail is None else json.dumps(detail)
+
+
+def _stage_divergence_lines(divergence: StageDivergence | None) -> list[str]:
+    """The lines that open the report when the traces' stages diverged: the
+    first differing action index with how the stages differ, and both
+    backends' ``detail`` strings for that action.  Nothing when they do not."""
+    if divergence is None:
+        return []
+    reasons: list[str] = []
+    if divergence.reference_accepted is None or divergence.candidate_accepted is None:
+        reasons.append("issued in candidate only" if divergence.reference_accepted is None
+                       else "issued in reference only")
+    else:
+        if divergence.reference_accepted != divergence.candidate_accepted:
+            reasons.append(f"accepted reference={divergence.reference_accepted}, "
+                           f"candidate={divergence.candidate_accepted}")
+        if divergence.reference_held != divergence.candidate_held:
+            reasons.append(f"held reference={divergence.reference_held!r}, candidate={divergence.candidate_held!r}")
+    index = divergence.index
+    counts = (f"(reference {divergence.reference_action_count} actions, "
+              f"candidate {divergence.candidate_action_count} actions)")
+    return [
+        f"stage divergence: first differing action index {index} ({divergence.kind}): {'; '.join(reasons)} {counts}",
+        f"stage divergence: action {index} detail reference={_detail_text(divergence.reference_detail)} "
+        f"candidate={_detail_text(divergence.candidate_detail)}",
+    ]
+
+
+def _initial_difference_line(report: ParityReport) -> str | None:
+    """The line reporting a differing initial state (``None`` when the initial
+    snapshots agree within the tolerances).  It is informational: backends
+    legitimately start differently, so the initial state is never gated."""
+    if not report.initial_divergences:
+        return None
+    described = "; ".join(_without_label(divergence.message, divergence.state)
+                          for divergence in report.initial_divergences)
+    return f"initial state differs between backends (not gated): {described}"
+
+
 def format_report(report: ParityReport) -> str:
-    """The parity report as a markdown document (tables plus the violation list)."""
+    """The parity report as a markdown document (tables plus the violation list).
+
+    A stage divergence (one trace stopped early, or an action's accepted flag
+    or held object differs) opens the document -- the first differing action
+    index and both backends' ``detail`` strings come first, because every
+    later row follows from that action -- followed by the header, the
+    informational lines (differing action lists; a differing initial state,
+    reported but not gated), the tables, and the violations.
+    """
     tol = report.tolerances
     final = report.final
-    lines = [
+    lines = _stage_divergence_lines(report.first_stage_divergence)
+    lines += [
         f"parity: scenario={report.scenario} seed={report.seed} reference={report.reference} "
         f"candidate={report.candidate}",
         f"tolerances (characterization, not the task oracle): object XY {tol.object_xy_cm} cm, "
@@ -830,6 +968,9 @@ def format_report(report: ParityReport) -> str:
         lines.append(f"warning: the traces issued different actions (informational, not gated); first difference at "
                      f"action {difference.index}: reference {_action_text(difference.reference)}, "
                      f"candidate {_action_text(difference.candidate)}")
+    initial_line = _initial_difference_line(report)
+    if initial_line is not None:
+        lines.append(initial_line)
     lines += [
         "",
         "| step | max object XY (cm) | max object Z (cm) | max object angle (deg) | EE position (cm) "
